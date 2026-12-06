@@ -80,11 +80,16 @@ class TelegramAPI:
     def __enter__(self) -> TelegramAPI:
         return self
 
-    def __exit__(self, *_: object) -> None:
-        self.submit(self._close()).result()
-        self._loop.call_soon_threadsafe(self._loop.stop)
-        self._thread.join()
-        self._loop.close()
+    def __exit__(self, _type: object, error: object, _traceback: object) -> None:
+        try:
+            self.submit(self._close()).result()
+        except Exception:
+            if error is None:
+                raise TelegramError("transport_shutdown_failed") from None
+        finally:
+            self._loop.call_soon_threadsafe(self._loop.stop)
+            self._thread.join()
+            self._loop.close()
 
     def submit[T](self, coroutine: Coroutine[Any, Any, T]) -> Future[T]:
         return asyncio.run_coroutine_threadsafe(coroutine, self._loop)

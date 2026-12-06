@@ -310,3 +310,27 @@ def test_network_poll_recovery_and_conflict_stops_polling():
         for _ in range(5):
             assert provider.receive(None, 20) == []
         assert calls == ["getUpdates"] * 3
+
+
+def test_transport_close_failure_stops_the_worker_without_leaking_token():
+    class FailingClose(httpx.MockTransport):
+        async def aclose(self):
+            raise OSError(TOKEN)
+
+    api = TelegramAPI(SecretStr(TOKEN), transport=FailingClose(lambda _: success(True)))
+    with pytest.raises(TelegramError, match="transport_shutdown_failed") as error, api:
+        assert api.call("getWebhookInfo") is True
+    assert TOKEN not in str(error.value)
+    assert not api._thread.is_alive()
+    assert api._loop.is_closed()
+
+
+def test_transport_close_failure_does_not_mask_validation_failure():
+    class FailingClose(httpx.MockTransport):
+        async def aclose(self):
+            raise OSError(TOKEN)
+
+    api = TelegramAPI(SecretStr(TOKEN), transport=FailingClose(lambda _: success(True)))
+    with pytest.raises(TelegramError, match="invalid_bot_identity"), api:
+        verify_bot(api)
+    assert not api._thread.is_alive()
