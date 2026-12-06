@@ -40,3 +40,8 @@ One advisory-lock holder per communication account processes inbox and outbox ro
 are durable and completion checks the claim ID. A returned provider receipt records acceptance
 by the provider. Ambiguous or abandoned deliveries are retained as unknown and receive no
 automatic replay. Retry and account-level sending schedules survive application restart.
+
+The [Telegram provider](../operations/telegram-setup.md) uses an independent asynchronous
+receive operation while the communication engine continues delivering pending messages.
+[ADR 0019](../adr/0019-telegram-polling-delivery.md) and
+[ADR 0020](../adr/0020-local-telegram-pairing.md) cover cursor recovery and owner pairing.

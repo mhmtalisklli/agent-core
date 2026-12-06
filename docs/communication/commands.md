@@ -34,3 +34,7 @@ Run and approval IDs are UUIDs. Spaces separate the command, workflow ID and JSO
 Malformed commands return fixed Turkish guidance. Free-form text returns an explanation that
 natural-language reasoning is unavailable. Run outputs can be shortened to fit the current
 message limit. Artifact references carry scoped metadata; this version does not fetch files.
+
+The Telegram transport also exposes `/report <run-id>` with the `runs` capability.
+It generates a bounded text attachment from a successful run owned by the requesting operator.
+Source file paths and arbitrary file names are not accepted.

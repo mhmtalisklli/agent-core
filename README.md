@@ -162,3 +162,10 @@ commands, verified workflow notifications, interactive approval, duplicate rejec
 restart recovery. See the [command reference](docs/communication/commands.md) and
 [communication architecture](docs/communication/architecture.md). Telegram and natural-language
 model integration are separate future tasks.
+
+## Telegram and the local service
+
+Use the [Telegram setup guide](docs/operations/telegram-setup.md) to configure a private bot
+and pair an operator. The [local management CLI](docs/operations/local-service.md) initializes
+and manages only AgentCore's dedicated services. On macOS, the
+[LaunchAgent template](docs/operations/launchd.md) supports optional login-time startup.

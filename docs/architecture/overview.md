@@ -52,3 +52,7 @@ with a mock transport. Operator scope, conversation and delivery records remain 
 domain workflows. ADRs [0016](../adr/0016-durable-communication.md),
 [0017](../adr/0017-operator-identity.md) and [0018](../adr/0018-typed-master-intents.md)
 describe persistence, authorization and the future intent interpreter boundary.
+
+TASK-005 adds Telegram as a transport adapter through the existing Master Agent and
+[local service management](../operations/local-service.md). No inbound HTTP listener is needed
+for Telegram long polling.

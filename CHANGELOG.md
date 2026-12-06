@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add secure Telegram long polling, local pairing, callback approvals and authorized report attachments.
+- Add the private local service controller, operational diagnostics and opt-in LaunchAgent template.
+
 - Add a Turkish deterministic Master Agent and a provider-independent local mock transport.
 - Persist operator bindings, conversation history, inbox/cursor, outbox and delivery attempts.
 - Project verified execution notifications and route interactive approvals through RunService.
