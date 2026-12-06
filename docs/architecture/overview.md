@@ -6,35 +6,43 @@ flowchart LR
     subgraph AgentCore[AgentCore modular monolith]
         API --> Services[Run and approval services]
         Worker[Single database-locked worker] --> Services
-        Worker --> Graph[LangGraph workflows]
-        Graph --> Executor[Agent executor]
-        Executor --> Registry[Versioned agent registry]
+        Worker --> Graph[Dynamic LangGraph]
+        Graph --> Executor[Typed node executor]
+        Executor --> Registries[Trusted agent and schema registries]
         Executor --> Services
         Services --> Repository[PostgreSQL repository]
-        Provider[Mock provider] -. optional integration .-> Services
         Graph --> Saver[PostgreSQL checkpointer]
     end
-    Config[Agent TOML and environment] --> Registry
+    TOML[Agent and workflow TOML] --> Registries
+    TOML --> Services
+    Examples[Arithmetic and document examples] --> Registries
     Repository --> DB[(PostgreSQL)]
     Saver --> DB
 ```
 
-One process hosts the API and one worker thread. The worker uses a PostgreSQL advisory lock
-and claims queued runs transactionally. It reconciles abandoned running attempts and runs
-on startup. A completed agent attempt stores its result before the graph advances so recovery
-can reuse the result. The graph uses durable synchronous checkpoints. Decision recording and
-run re-queuing share a transaction. An identical repeat returns the existing decision.
+One process hosts the API and has at most one active worker for a database. A PostgreSQL
+advisory lock controls acquisition. A run-level claim token fences application writes after
+reconciliation. A disconnected worker attempts bounded recovery, and a worker waiting on
+another owner's advisory lock stays unready until it can acquire it.
 
-The initial stages validate input, compute a permission-checked integer sum, and verify the
-result. These stages are deterministic and safe to replay after interruption. Future
-side-effecting tools need their own durable idempotency guarantees. The timeout is cooperative
-and applies to each attempt. A hung synchronous CPU operation requires process isolation
-before it can be supported.
+The worker compiles the persisted workflow snapshot. Each node maps the run input or previous
+output to its registered input schema and validates output before writing a completed attempt.
+A committed result is reusable under the exact run and node identity; the graph checkpoints
+its progress separately. On recovery an interrupted attempt consumes its budget; a prior
+retryable failure retains its retry deadline. An approval is recorded transactionally before
+the run becomes eligible to resume.
 
-Runtime tables contain input and results. The local bearer token restricts all versioned API
-routes to one operator. The service emits predefined log fields and codes with no payloads or
-exception texts. PostgreSQL timestamps use UTC and the API can render a configured timezone.
+Cancellation records an operator event and reaches a terminal state at a safe boundary.
+Timeouts are cooperative; a synchronous CPU-bound agent can exceed its budget. Claim fencing
+applies to application records. External effects and independently saved graph checkpoints
+do not participate in that transaction, so external operations need their own idempotency
+and stronger isolation before use.
 
-The mock provider supplies a structured response and usage metadata. Usage can be stored with
-the run. The deterministic workflows make no provider calls. Future providers, operators,
-scheduling, retention, and domain code are outside the foundation.
+The local operator token protects execution payloads and administrative routes. Logs use
+predefined fields and codes. Migration credentials own the application and checkpoint schema
+objects, and the runtime uses explicitly granted data access. The runtime can record mock
+provider usage; tracing is disabled and no external model is required.
+
+The approved future owner communication boundary is documented in
+[ADR 0015](../adr/0015-master-agent-communication.md). The diagrams and operational commands
+above describe the implemented local engine.

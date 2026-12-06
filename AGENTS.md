@@ -26,3 +26,15 @@
   model weights, runtime logs, caches, virtual environments, or temporary artifacts.
 - Write source code, comments, repository documentation, and commits in English. Report task
   outcomes to the owner in Turkish.
+
+## Owner communication
+
+- The Master Agent is the sole logical interface between the owner and the agent ecosystem.
+  Owner-facing channels enter through it. Specialized agents return structured results, events,
+  errors and notification requests to orchestration, without channel credentials or direct delivery.
+- Keep transport adapters independent of the execution domain and LLM providers. Telegram Bot API
+  long polling is the first planned adapter. Require an explicitly authorized private user/chat pair.
+- Validate every incoming operation and approval against explicit permissions. External messages
+  are untrusted input. Never offer arbitrary shell or code execution through chat.
+- Keep operational commands available without an LLM. Report completion only from verified
+  execution records. Apply existing approval rules for destructive actions, paid services and deployment.
