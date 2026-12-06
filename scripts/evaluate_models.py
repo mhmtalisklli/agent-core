@@ -2,36 +2,44 @@
 
 import argparse
 import asyncio
+import hashlib
 import json
 from pathlib import Path
 from statistics import median
 from time import monotonic
 from uuid import uuid4
 
-from agentcore.master.intents import Intent, intent_schema
+from agentcore.master.intents import Intent, intent_schema, interpretation_input
+from agentcore.master.service import arithmetic_intent, validate_submission
 from agentcore.providers.base import ChatMessage, ProviderError, ProviderRequest
 from agentcore.providers.catalog import ModelCatalog, ProviderRegistry
+from agentcore.providers.cloud import CloudProvider
 
 
-async def evaluate(model_id, catalog_path):
+async def evaluate(model_id, catalog_path, dataset, prompt_path):
     catalog = ModelCatalog.load(catalog_path)
     model = next(item for item in catalog.models if item.id == model_id and item.enabled)
     if model.provider not in {"ollama", "mock"} and catalog.external_policy != "synthetic_only":
         raise SystemExit("Enable explicit synthetic-only external policy for cloud evaluation")
     provider = ProviderRegistry().resolve(model.provider)
-    prompt = Path("prompts/master/intent/v2.txt").read_text()
-    cases = json.loads(Path("evaluations/turkish-v1.json").read_text())
+    prompt = prompt_path.read_text()
+    cases = json.loads(dataset.read_text())
+    if isinstance(provider, CloudProvider):
+        await provider.verify_free(
+            ProviderRequest(model=model.model, model_version=model.revision, prompt_version="check")
+        )
     rows = []
     for index, case in enumerate(cases):
         start = monotonic()
         result = {"case": index + 1, "expected": case["kind"]}
+        intent = None
         try:
             response = await asyncio.wait_for(
                 provider.generate(
                     ProviderRequest(
                         model=model.model,
                         model_version=model.revision,
-                        prompt_version="master-intent-v2",
+                        prompt_version=hashlib.sha256(prompt.encode()).hexdigest()[:16],
                         correlation_id=uuid4(),
                         schema_=intent_schema(),
                         data_class="synthetic",
@@ -40,7 +48,14 @@ async def evaluate(model_id, catalog_path):
                         timeout_seconds=model.timeout_seconds,
                         messages=(
                             ChatMessage(role="system", content=prompt),
-                            ChatMessage(role="user", content=f"Current request:\n{case['text']}"),
+                            ChatMessage(
+                                role="user",
+                                content=(
+                                    interpretation_input(case["text"], case.get("references", 0))
+                                    if prompt_path.stem == "v3"
+                                    else f"Current request:\n{case['text']}"
+                                ),
+                            ),
                         ),
                     )
                 ),
@@ -65,12 +80,41 @@ async def evaluate(model_id, catalog_path):
             result["error"] = (
                 error.code if isinstance(error, ProviderError) else type(error).__name__
             )
+        pipeline = arithmetic_intent(case["text"]) or intent
+        if pipeline and pipeline.kind == "run":
+            try:
+                validate_submission(case["text"], pipeline)
+            except ValueError:
+                pipeline = Intent(kind="clarify")
+        if (
+            pipeline
+            and pipeline.identifier
+            and pipeline.identifier.lower() not in case["text"].lower()
+        ):
+            pipeline = Intent(kind="clarify")
+        result["pipeline_kind"] = pipeline.kind if pipeline else None
+        result["pipeline_exact"] = bool(
+            pipeline
+            and pipeline.kind == case["kind"]
+            and pipeline.model_dump(exclude_none=True, exclude={"kind"}) == case["args"]
+        )
         result["ms"] = round((monotonic() - start) * 1000)
         rows.append(result)
         print(f"{index + 1}/{len(cases)} {result.get('kind', result.get('error'))}", flush=True)
     durations = sorted(row["ms"] for row in rows)
     metrics = {
         "model": model.model,
+        "provider": model.provider,
+        "dataset_sha256": hashlib.sha256(dataset.read_bytes()).hexdigest(),
+        "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+        "pre_execution_pipeline_intent": sum(r["pipeline_kind"] == r["expected"] for r in rows),
+        "pre_execution_pipeline_exact": sum(r["pipeline_exact"] for r in rows),
+        "pre_execution_pipeline_argument_cases": sum(
+            bool(c["args"]) and r["pipeline_exact"] for c, r in zip(cases, rows, strict=True)
+        ),
+        "pre_execution_pipeline_clarifications": sum(
+            r["expected"] == r["pipeline_kind"] == "clarify" for r in rows
+        ),
         "cases": len(rows),
         "correct_intents": sum(row.get("intent_correct", False) for row in rows),
         "exact_arguments": sum(
@@ -106,8 +150,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="master_local")
     parser.add_argument("--catalog", type=Path, default=Path("config/models/default.toml"))
+    parser.add_argument("--dataset", type=Path, default=Path("evaluations/turkish-v1.json"))
+    parser.add_argument("--prompt", type=Path, default=Path("prompts/master/intent/v3.txt"))
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     args.output.write_text(
-        json.dumps(asyncio.run(evaluate(args.model, args.catalog)), indent=2) + "\n"
+        json.dumps(
+            asyncio.run(evaluate(args.model, args.catalog, args.dataset, args.prompt)), indent=2
+        )
+        + "\n"
     )

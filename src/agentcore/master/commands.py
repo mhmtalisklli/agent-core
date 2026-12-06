@@ -5,6 +5,7 @@ from pydantic import ValidationError
 
 from agentcore.communication.contracts import Capability, NotificationPriority
 from agentcore.contracts import Contract, Payload, StartRun
+from agentcore.master.delegation import DelegationRequest
 
 
 class CommandName(StrEnum):
@@ -16,6 +17,9 @@ class CommandName(StrEnum):
     TASKS = "tasks"
     TASK = "task"
     RUN = "run"
+    BATCH = "batch"
+    BATCHSTATUS = "batchstatus"
+    CAPABILITIES = "capabilities"
     CANCEL = "cancel"
     APPROVALS = "approvals"
     APPROVE = "approve"
@@ -38,6 +42,9 @@ CAPABILITIES = {
     CommandName.TASK: Capability.RUNS,
     CommandName.REPORT: Capability.RUNS,
     CommandName.RUN: Capability.SUBMIT,
+    CommandName.BATCH: Capability.SUBMIT,
+    CommandName.BATCHSTATUS: Capability.RUNS,
+    CommandName.CAPABILITIES: Capability.STATUS,
     CommandName.CANCEL: Capability.CANCEL,
     CommandName.APPROVALS: Capability.APPROVALS,
     CommandName.APPROVE: Capability.DECIDE,
@@ -57,6 +64,7 @@ class Command(Contract):
     identifier: UUID | None = None
     workflow: str | None = None
     payload: Payload | None = None
+    delegation: DelegationRequest | None = None
     priority: NotificationPriority | None = None
 
     limit: int | None = None
@@ -74,6 +82,22 @@ def parse(message: str) -> Command | None:
     arguments = arguments.strip()
     try:
         command = CommandName(name[1:])
+        if command == CommandName.BATCH:
+            if len(arguments) > 4096:
+                raise InvalidCommand("En fazla üç iş ve 4096 karakter kullanın.")
+            raw = _json(arguments)
+            if not isinstance(raw, list) or any(
+                not isinstance(item, dict) or set(item) != {"workflow_id", "input"} for item in raw
+            ):
+                raise InvalidCommand("Kullanım: /batch [{workflow_id, input}, ...]")
+            return Command(
+                name=command,
+                delegation=DelegationRequest.model_validate(
+                    {
+                        "tasks": [dict(item, idempotency_key="validation") for item in raw],
+                    }
+                ),
+            )
         if command == CommandName.RUN:
             workflow, _, payload = arguments.partition(" ")
             if not workflow or not payload.strip():
@@ -88,6 +112,7 @@ def parse(message: str) -> Command | None:
             return Command(name=command, workflow=workflow, payload=validated.input)
         if command in {
             CommandName.TASK,
+            CommandName.BATCHSTATUS,
             CommandName.REPORT,
             CommandName.CANCEL,
             CommandName.APPROVE,

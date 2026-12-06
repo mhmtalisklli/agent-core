@@ -4,6 +4,7 @@ from typing import Annotated
 from pydantic import Field, StrictInt
 
 from agentcore.agents.registry import AgentRegistry, SchemaRegistry, typed_agent
+from agentcore.agents.tools import Tool, ToolRegistry
 from agentcore.contracts import AgentContext, Contract
 
 BoundedInt = Annotated[StrictInt, Field(ge=-1_000_000, le=1_000_000)]
@@ -66,6 +67,20 @@ async def report(context: AgentContext, data: DocumentAnalysis) -> DocumentRepor
 
 
 def load_agents(path: Path) -> AgentRegistry:
+    tools = ToolRegistry()
+    arithmetic = tools.register(
+        Tool("sum", "compute:sum", "read_only", ArithmeticInput, ArithmeticOutput, process)
+    )
+    document = tools.register(
+        Tool(
+            "document_analysis",
+            "document:analyze",
+            "read_only",
+            DocumentInput,
+            DocumentAnalysis,
+            analyze,
+        )
+    )
     schemas = SchemaRegistry(
         [
             ("arithmetic.input@1", ArithmeticInput),
@@ -80,10 +95,11 @@ def load_agents(path: Path) -> AgentRegistry:
         path,
         {
             ("input_validation", "1.0.0"): typed_agent(ArithmeticInput, validate_input),
-            ("processing", "1.0.0"): typed_agent(ArithmeticInput, process),
+            ("processing", "1.0.0"): typed_agent(ArithmeticInput, arithmetic.call),
             ("result_validation", "1.0.0"): typed_agent(ArithmeticCheck, validate_result),
             ("document_normalize", "1.0.0"): typed_agent(DocumentInput, normalize),
             ("document_analyze", "1.0.0"): typed_agent(DocumentInput, analyze),
+            ("document_analyze", "1.0.1"): typed_agent(DocumentInput, document.call),
             ("document_report", "1.0.0"): typed_agent(DocumentAnalysis, report),
         },
         schemas,

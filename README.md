@@ -176,3 +176,6 @@ Configure the [local Ollama runtime](docs/models/local.md) and see the
 [Turkish command guide](docs/models/natural-language.md). Model routing is FREE_ONLY
 and private chat stays local. The [model catalog](docs/models/catalog.md) explains
 explicit synthetic-only evaluation with eligible cloud providers.
+
+TASK-007 adds owner-scoped batch delegation, disabled-by-default model discovery and a frozen Turkish
+evaluation set. See [TASK-007](docs/tasks/TASK-007.md) for commands and provider onboarding.

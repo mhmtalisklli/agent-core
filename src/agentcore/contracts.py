@@ -85,6 +85,7 @@ class AgentDefinition(Contract):
 
 class AgentContext(Contract):
     run_id: UUID
+    workflow_id: str = ""
     correlation_id: UUID
     permissions: frozenset[str]
     provider: ProviderConfiguration | None = None
@@ -127,6 +128,21 @@ class StartRun(Contract):
     idempotency_key: str = Field(min_length=1, max_length=128)
 
     _validate_json = field_validator("input")(finite_json)
+
+
+class TaskPlan(Contract):
+    task_id: UUID
+    request_id: UUID
+    owner_id: UUID
+    objective: str = Field(min_length=1, max_length=160)
+    workflow: str
+    version: str
+    input: Payload
+    dependencies: tuple[str, ...]
+    max_nodes: int = Field(gt=0, le=16)
+    group_size: int = Field(ge=1, le=3)
+    output_contracts: tuple[str, ...] = Field(min_length=1)
+    completion: Literal["validated_terminal_output"] = "validated_terminal_output"
 
 
 class WorkflowRun(Contract):

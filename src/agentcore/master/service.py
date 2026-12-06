@@ -19,6 +19,7 @@ from agentcore.communication.contracts import (
 )
 from agentcore.contracts import ApprovalDecision, RunStatus, StartRun
 from agentcore.master.commands import CAPABILITIES, Command, CommandName, InvalidCommand, parse
+from agentcore.master.delegation import prepare
 from agentcore.master.intents import Intent, TurkishInterpreter
 from agentcore.services.runs import Conflict, InvalidInput, NotFound, RunService
 
@@ -128,13 +129,27 @@ class MasterAgent:
             return Reply("İşlem bu kaydın mevcut durumuyla uyuşmuyor.")
 
     def _intent_command(self, context: CommandContext, message: str, intent: Intent) -> Command:
+        if len(message) > 850:
+            raise InvalidCommand("İsteği 850 karakterden kısa ve tek işlem olarak gönderin.")
+        if intent.identifier and intent.identifier.lower() not in message.lower():
+            raise InvalidCommand("Çalıştırma kimliğini açıkça belirtir misiniz?")
         identifier = UUID(intent.identifier) if intent.identifier else None
         if intent.reference:
             if Capability.RUNS not in context.operator.capabilities:
                 raise NotFound
-            identifier = next(
-                (item.run_id for item in reversed(context.recent) if item.run_id), None
-            )
+            batch_correlations = {
+                item.correlation_id
+                for item in context.recent
+                if item.direction == "inbound" and (item.content.text or "").startswith("/batch ")
+            }
+            for item in reversed(context.recent):
+                if item.correlation_id in batch_correlations:
+                    raise InvalidCommand(
+                        "Bu istekte birden fazla iş olabilir. Çalıştırma kimliğini belirtin."
+                    )
+                if item.run_id:
+                    identifier = item.run_id
+                    break
             if identifier is None:
                 owned = self.runs.owned_runs(context.operator.id)
                 identifier = owned[0].id if owned else None
@@ -229,6 +244,34 @@ class MasterAgent:
                 for item in items
             ]
             return Reply("\n".join(lines) or "Eşleşen çalıştırma yok.")
+        if name == CommandName.CAPABILITIES:
+            return Reply(
+                "İşlemler: "
+                + ", ".join(
+                    f"/{item}" for item, permission in CAPABILITIES.items() if permission in caps
+                )
+            )
+        if name == CommandName.BATCHSTATUS and command.identifier:
+            children = self.runs.owned_delegation(command.identifier, owner)
+            return Reply(
+                "\n".join(
+                    f"{run.id} · {run.workflow_id} · {STATUS[run.status]}" for run in children
+                )
+            )
+        if name == CommandName.BATCH and command.delegation:
+            if any(
+                task.workflow_id not in context.operator.workflows
+                for task in command.delegation.tasks
+            ):
+                return Reply("Bu iş akışlarından en az biri için yetkiniz yok.")
+            plan = prepare(self.runs, command.delegation, context.inbox_id, owner)
+            children = self.runs.submit_plan(context.inbox_id, owner, context.correlation_id, plan)
+            return Reply(
+                f"İstek: {context.inbox_id}\n"
+                + "\n".join(
+                    f"{run.id} · {run.workflow_id} · {STATUS[run.status]}" for run in children
+                )
+            )
         if name == CommandName.RUN:
             if command.workflow not in context.operator.workflows:
                 return Reply("Bu iş akışını başlatma yetkiniz yok.")

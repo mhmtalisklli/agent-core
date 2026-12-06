@@ -1,3 +1,4 @@
+import json
 from collections.abc import Sequence
 from hashlib import sha256
 from typing import Literal
@@ -125,15 +126,8 @@ class TurkishInterpreter:
         correlation: UUID,
         history: Sequence[HistoryMessage],
     ) -> Intent:
-        # Send a small window of operator text locally; references are resolved independently.
-        previous = [
-            item.content.text[:180]
-            for item in history
-            if item.direction == "inbound"
-            and item.content.text is not None
-            and not item.content.text.startswith("/")
-        ][-3:]
-        context = "\n".join(previous)
+        # Context for operations is resolved from durable run links in the Master Agent.
+        references = len({item.run_id for item in history if item.run_id})
         request = ProviderRequest(
             model="",
             model_version="",
@@ -144,7 +138,7 @@ class TurkishInterpreter:
                 ChatMessage(role="system", content=self.prompt),
                 ChatMessage(
                     role="user",
-                    content=f"Recent untrusted context:\n{context}\n"
+                    content=f"Recent owned run references: {min(3, references)}\n"
                     f"Current request:\n{message[:850]}",
                 ),
             ),
@@ -152,3 +146,10 @@ class TurkishInterpreter:
         return await self.router.interpret(
             owner, request, lambda value: Intent.model_validate(value, strict=True)
         )
+
+
+def interpretation_input(message: str, references: int) -> str:
+    return json.dumps(
+        {"GÜNCEL": message[:850], "yakın_çalıştırma_sayısı": min(3, references)},
+        ensure_ascii=False,
+    )

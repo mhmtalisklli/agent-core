@@ -513,3 +513,38 @@ def test_restarted_interpreter_resolves_stored_owner_run_reference(service, harn
         assert wait_until(restarted.process_next) and restarted.deliver_next()
     assert str(run.id) in provider.delivered[-1].content.text
     assert "iptal edildi" in provider.delivered[-1].content.text
+
+
+def test_batch_permissions_and_ambiguous_follow_up(service, harness):
+    from agentcore.master.intents import Intent
+
+    _, operator, _, provider, _ = harness
+    first = '{"workflow_id":"deterministic","input":{"values":[2,3]}}'
+    unauthorized = '{"workflow_id":"document","input":{"text":"synthetic"}}'
+    say(harness, f"/batch [{first},{unauthorized}]")
+    initial = communication(service, harness)
+    with initial.start():
+        drain(initial)
+    assert "yetkiniz yok" in provider.delivered[-1].content.text
+    assert service.owned_runs(operator.id) == []
+
+    say(harness, f"/batch [{first},{first}]")
+    with initial.start():
+        drain(initial)
+    assert len(service.owned_runs(operator.id)) == 2
+
+    class InterpretReference:
+        async def interpret(self, message, owner, correlation, history):
+            return Intent(kind="report", reference="recent")
+
+    say(harness, "Bunun raporunu getir.")
+    restarted = communication(service, harness)
+    restarted.master.interpreter = InterpretReference()
+    with restarted.start():
+        assert restarted.poll() == 1
+        assert restarted.process_next()
+        wait_until(restarted.process_next)
+        assert restarted.deliver_next()
+    reply = provider.delivered[-1].content
+    assert "Çalıştırma kimliğini belirtin" in reply.text
+    assert not reply.artifacts

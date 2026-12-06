@@ -1,7 +1,7 @@
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
@@ -20,6 +20,7 @@ from agentcore.contracts import (
     RunEvent,
     RunStatus,
     StartRun,
+    TaskPlan,
     WorkflowRun,
 )
 from agentcore.persistence.models import ApprovalRow, RunEventRow, RunRow, UsageRow
@@ -110,57 +111,117 @@ class RunService:
         origin_ref: UUID | None = None,
     ) -> WorkflowRun:
         with self.transaction() as repo:
-            existing = repo.by_key(data.idempotency_key)
-            if existing is not None:
-                return self._repeat(existing, data, owner_id)
-            try:
-                workflow = self.workflows.resolve(data.workflow_id, data.workflow_version)
-            except KeyError:
-                raise NotFound("Workflow version not found") from None
-            definitions = {
-                (node.agent, node.agent_version): self.registry.resolve(
-                    node.agent or "",
-                    node.agent_version or "",
-                )
-                for node in workflow.nodes
-                if node.kind == "agent"
-            }
-            if not all(item.active for item in definitions.values()):
-                raise Conflict("A workflow agent version is inactive")
-            entry = next(node for node in workflow.nodes if node.id == workflow.entrypoint)
-            if entry.kind == "agent":
-                try:
-                    definition = definitions[entry.agent, entry.agent_version]
-                    self.registry.schemas.validate(
-                        definition.input_schema,
-                        mapped_input(entry, data.input, {}),
+            return self._submit(repo, data, actor, correlation_id, owner_id, origin_ref)
+
+    def submit_plan(
+        self, request_id: UUID, owner: UUID, correlation: UUID, tasks: tuple[TaskPlan, ...]
+    ) -> list[WorkflowRun]:
+        if not 1 <= len(tasks) <= 3 or any(task.owner_id != owner for task in tasks):
+            raise InvalidInput("Invalid delegation boundary")
+        with self.transaction() as repo:
+            results = []
+            for index, task in enumerate(tasks):
+                child_id = uuid5(request_id, str(index))
+                if (
+                    task.task_id != child_id
+                    or task.request_id != request_id
+                    or task.group_size != len(tasks)
+                ):
+                    raise InvalidInput("Invalid child identity")
+                results.append(
+                    self._submit(
+                        repo,
+                        StartRun(
+                            workflow_id=task.workflow,
+                            workflow_version=task.version,
+                            input=task.input,
+                            idempotency_key=f"delegation:{child_id}",
+                        ),
+                        str(owner),
+                        correlation,
+                        owner,
+                        request_id,
+                        task,
                     )
-                except ValueError:
-                    raise InvalidInput("Input failed workflow entrypoint validation") from None
-            now = datetime.now(UTC)
-            run_id = uuid4()
-            row = repo.insert_run(
-                RunRow(
-                    id=run_id,
-                    correlation_id=correlation_id or uuid4(),
-                    owner_id=owner_id,
-                    origin_ref=origin_ref,
-                    workflow_id=workflow.id,
-                    workflow_version=workflow.version,
-                    workflow_definition=workflow.model_dump(mode="json"),
-                    agent_definitions=[
-                        item.model_dump(mode="json") for item in definitions.values()
-                    ],
-                    status=RunStatus.QUEUED,
-                    input=data.input,
-                    idempotency_key=data.idempotency_key,
-                    created_at=now,
-                    updated_at=now,
                 )
+            return results
+
+    def owned_delegation(self, request_id: UUID, owner: UUID) -> list[WorkflowRun]:
+        with self.transaction() as repo:
+            rows = repo.delegation(request_id, owner)
+            if not rows:
+                raise NotFound("Delegation not found")
+            return [WorkflowRun.model_validate(row) for row in rows]
+
+    def _submit(
+        self,
+        repo: Repository,
+        data: StartRun,
+        actor: str,
+        correlation_id: UUID | None,
+        owner_id: UUID | None,
+        origin_ref: UUID | None,
+        task: TaskPlan | None = None,
+    ) -> WorkflowRun:
+        existing = repo.by_key(data.idempotency_key)
+        if existing is not None:
+            self._verify_plan(existing, task, correlation_id)
+            return self._repeat(existing, data, owner_id)
+        try:
+            workflow = self.workflows.resolve(data.workflow_id, data.workflow_version)
+        except KeyError:
+            raise NotFound("Workflow version not found") from None
+        definitions = {
+            (node.agent, node.agent_version): self.registry.resolve(
+                node.agent or "",
+                node.agent_version or "",
             )
-            if row.id == run_id:
-                event(repo, row, "submitted", actor)
-            return self._repeat(row, data, owner_id)
+            for node in workflow.nodes
+            if node.kind == "agent"
+        }
+        if not all(item.active for item in definitions.values()):
+            raise Conflict("A workflow agent version is inactive")
+        entry = next(node for node in workflow.nodes if node.id == workflow.entrypoint)
+        if entry.kind == "agent":
+            try:
+                definition = definitions[entry.agent, entry.agent_version]
+                self.registry.schemas.validate(
+                    definition.input_schema,
+                    mapped_input(entry, data.input, {}),
+                )
+            except ValueError:
+                raise InvalidInput("Input failed workflow entrypoint validation") from None
+        now = datetime.now(UTC)
+        run_id = uuid4()
+        row = repo.insert_run(
+            RunRow(
+                id=run_id,
+                correlation_id=correlation_id or uuid4(),
+                owner_id=owner_id,
+                origin_ref=origin_ref,
+                delegation=task.model_dump(mode="json") if task else None,
+                workflow_id=workflow.id,
+                workflow_version=workflow.version,
+                workflow_definition=workflow.model_dump(mode="json"),
+                agent_definitions=[item.model_dump(mode="json") for item in definitions.values()],
+                status=RunStatus.QUEUED,
+                input=data.input,
+                idempotency_key=data.idempotency_key,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        if row.id == run_id:
+            event(repo, row, "submitted", actor)
+        self._verify_plan(row, task, correlation_id)
+        return self._repeat(row, data, owner_id)
+
+    @staticmethod
+    def _verify_plan(row: RunRow, task: TaskPlan | None, correlation: UUID | None) -> None:
+        if task is not None and (
+            row.delegation != task.model_dump(mode="json") or row.correlation_id != correlation
+        ):
+            raise Conflict("Delegation identity or plan differs")
 
     @staticmethod
     def _repeat(row: RunRow, data: StartRun, owner_id: UUID | None) -> WorkflowRun:

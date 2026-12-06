@@ -60,6 +60,7 @@ class AgentExecutor:
             ) or "attempt_budget_exhausted"
         context = AgentContext(
             run_id=run.id,
+            workflow_id=run.workflow_id,
             correlation_id=run.correlation_id,
             permissions=definition.permissions,
             provider=definition.provider,

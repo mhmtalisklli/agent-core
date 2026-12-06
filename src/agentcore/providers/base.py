@@ -33,6 +33,14 @@ class ChatMessage(Contract):
     content: str
 
 
+class DataClass(StrEnum):
+    PUBLIC = "public"
+    SYNTHETIC = "synthetic"
+    INTERNAL = "internal"
+    PRIVATE = "private"
+    SECRET = "secret"
+
+
 class ProviderRequest(Contract):
     model: str
     model_version: str
@@ -40,13 +48,21 @@ class ProviderRequest(Contract):
     messages: tuple[ChatMessage, ...] = ()
     schema_: dict[str, JsonValue] | None = None
     correlation_id: UUID | None = None
-    data_class: Literal["private", "synthetic"] = "private"
+    data_class: DataClass = DataClass.PRIVATE
+    public_sharing_approved: bool = False
+    required_capabilities: frozenset[Literal["structured"]] = frozenset({"structured"})
     explicit_model: str | None = None
     temperature: float = Field(default=0, ge=0, le=1)
     context_limit: int = Field(default=4096, ge=512, le=8192)
     output_limit: int = Field(default=256, ge=32, le=1024)
     timeout_seconds: float = Field(default=20, gt=0, le=60)
     prompt_version: str
+
+    @property
+    def externally_shareable(self) -> bool:
+        return self.data_class == DataClass.SYNTHETIC or (
+            self.data_class == DataClass.PUBLIC and self.public_sharing_approved
+        )
 
 
 class ProviderResponse(Contract):

@@ -33,6 +33,7 @@ class ModelRouter:
         )
         self._slot = BoundedSemaphore(1)
         self.last_health = "bilinmiyor"
+        self.latency_ms: dict[str, int] = {}
 
     def _boundaries(self, now: datetime) -> tuple[datetime, datetime]:
         current = now.astimezone(ZoneInfo(self.settings.presentation_timezone))
@@ -116,7 +117,7 @@ class ModelRouter:
         try:
             models = self.candidates(agent, request)
             last = ProviderErrorCode.UNAVAILABLE
-            for index in range(min(2, len(models) + 1)):
+            for index in range(min(2 if self.catalog.fallback_enabled else 1, len(models) + 1)):
                 if not models:
                     break
                 model = models[min(index, len(models) - 1)]
@@ -125,6 +126,7 @@ class ModelRouter:
                     ProviderErrorCode.TIMEOUT,
                     ProviderErrorCode.UNAVAILABLE,
                     ProviderErrorCode.RATE_LIMITED,
+                    ProviderErrorCode.UNAUTHORIZED,
                 }:
                     break
                 if index and len(models) == 1 and last != ProviderErrorCode.INVALID_OUTPUT:
@@ -177,7 +179,9 @@ class ModelRouter:
                     self._record(reservation, usage, int((monotonic() - start) * 1000), last)
                 else:
                     self.last_health = "hazır"
-                    self._record(reservation, usage, int((monotonic() - start) * 1000), "validated")
+                    elapsed = int((monotonic() - start) * 1000)
+                    self.latency_ms[model.id] = elapsed
+                    self._record(reservation, usage, elapsed, "validated")
                     return result
             raise ProviderError(last)
         finally:
@@ -187,14 +191,25 @@ class ModelRouter:
         local = {"ollama", "mock"}
         strategy = self.catalog.strategy
         allow_external = (
-            request.data_class == "synthetic"
-            and self.catalog.external_policy == "synthetic_only"
+            request.externally_shareable
+            and (
+                self.catalog.external_policy == "synthetic_and_approved_public"
+                or (
+                    self.catalog.external_policy == "synthetic_only"
+                    and request.data_class == "synthetic"
+                )
+            )
             and strategy != "LOCAL_ONLY"
         )
         items = [
             model
             for model in self.catalog.for_agent(agent)
-            if model.provider in local or allow_external
+            if (model.provider in local or allow_external)
+            and request.required_capabilities <= model.capabilities
+            and (
+                model.provider in local
+                or self.registry.cloud[model.provider].blocked_until <= monotonic()
+            )
         ]
         if strategy == "EXPLICIT_MODEL":
             return tuple(model for model in items if model.id == request.explicit_model)
@@ -204,7 +219,10 @@ class ModelRouter:
             )
         if strategy == "PERFORMANCE_BASED":
             items.sort(
-                key=lambda model: model.quality_score if model.quality_score is not None else -1,
+                key=lambda model: (
+                    model.quality_score if model.quality_score is not None else -1,
+                    -self.latency_ms.get(model.id, 60_000),
+                ),
                 reverse=True,
             )
         return tuple(items)

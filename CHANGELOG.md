@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Persist bounded, owner-scoped task delegations and audit typed deterministic tools.
+- Classify provider data, discover disabled catalog candidates and record independent Turkish evaluations.
+
 - Add local Ollama inference and a FREE_ONLY hybrid provider catalog.
 - Interpret Turkish intents without blocking Telegram or bypassing authorization.
 - Persist model usage reservations and add synthetic evaluation and diagnostics.

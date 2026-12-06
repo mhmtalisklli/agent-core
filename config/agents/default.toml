@@ -35,6 +35,14 @@ input_schema = "document.input@1"
 output_schema = "document.analysis@1"
 
 [[agents]]
+id = "document_analysis"
+version = "1.0.1"
+implementation = "document_analyze"
+input_schema = "document.input@1"
+output_schema = "document.analysis@1"
+permissions = ["document:analyze"]
+
+[[agents]]
 id = "report_generation"
 version = "1.0.0"
 implementation = "document_report"

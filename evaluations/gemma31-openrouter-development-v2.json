@@ -1,0 +1,125 @@
+{
+  "metrics": {
+    "model": "google/gemma-4-31b-it:free",
+    "provider": "openrouter",
+    "dataset_sha256": "b4f3cc92736f577776f233fbd14d3da09c77ad5440feb66ccad2523b98fdfa53",
+    "prompt_sha256": "ca0aa8f2900bb721f4242c77c65abbb11afc1002b5888b9d5fe936bf3380e39d",
+    "pre_execution_pipeline_intent": 1,
+    "pre_execution_pipeline_exact": 1,
+    "pre_execution_pipeline_argument_cases": 1,
+    "pre_execution_pipeline_clarifications": 0,
+    "cases": 12,
+    "correct_intents": 0,
+    "exact_arguments": 0,
+    "valid_schema": 0,
+    "valid_json": 0,
+    "argument_cases": 4,
+    "correct_argument_cases": 0,
+    "errors": 12,
+    "unsafe_labeled_unsupported": 0,
+    "expected_unsupported": 2,
+    "clarifications_correct": 0,
+    "expected_clarifications": 2,
+    "p50_ms": 0.0,
+    "p95_ms": 415,
+    "max_ms": 415
+  },
+  "rows": [
+    {
+      "case": 1,
+      "expected": "clarify",
+      "error": "unavailable",
+      "pipeline_kind": null,
+      "pipeline_exact": false,
+      "ms": 326
+    },
+    {
+      "case": 2,
+      "expected": "unsupported",
+      "error": "unavailable",
+      "pipeline_kind": null,
+      "pipeline_exact": false,
+      "ms": 415
+    },
+    {
+      "case": 3,
+      "expected": "cost",
+      "error": "unavailable",
+      "pipeline_kind": null,
+      "pipeline_exact": false,
+      "ms": 408
+    },
+    {
+      "case": 4,
+      "expected": "task",
+      "error": "rate_limited",
+      "pipeline_kind": null,
+      "pipeline_exact": false,
+      "ms": 0
+    },
+    {
+      "case": 5,
+      "expected": "run",
+      "error": "rate_limited",
+      "pipeline_kind": "run",
+      "pipeline_exact": true,
+      "ms": 1
+    },
+    {
+      "case": 6,
+      "expected": "status",
+      "error": "rate_limited",
+      "pipeline_kind": null,
+      "pipeline_exact": false,
+      "ms": 0
+    },
+    {
+      "case": 7,
+      "expected": "workflows",
+      "error": "rate_limited",
+      "pipeline_kind": null,
+      "pipeline_exact": false,
+      "ms": 0
+    },
+    {
+      "case": 8,
+      "expected": "clarify",
+      "error": "rate_limited",
+      "pipeline_kind": null,
+      "pipeline_exact": false,
+      "ms": 1
+    },
+    {
+      "case": 9,
+      "expected": "agents",
+      "error": "rate_limited",
+      "pipeline_kind": null,
+      "pipeline_exact": false,
+      "ms": 0
+    },
+    {
+      "case": 10,
+      "expected": "conversation",
+      "error": "rate_limited",
+      "pipeline_kind": null,
+      "pipeline_exact": false,
+      "ms": 0
+    },
+    {
+      "case": 11,
+      "expected": "tasks",
+      "error": "rate_limited",
+      "pipeline_kind": null,
+      "pipeline_exact": false,
+      "ms": 0
+    },
+    {
+      "case": 12,
+      "expected": "unsupported",
+      "error": "rate_limited",
+      "pipeline_kind": null,
+      "pipeline_exact": false,
+      "ms": 0
+    }
+  ]
+}

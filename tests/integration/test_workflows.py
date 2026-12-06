@@ -74,7 +74,7 @@ def test_http_deterministic_workflow_and_validation(settings):
     with TestClient(create_app(settings), headers=headers(settings)) as client:
         wait_until(lambda: client.get("/ready").status_code == 200)
         assert client.get("/health").json() == {"status": "ok"}
-        assert len(client.get("/api/v1/agents").json()) == 6
+        assert len({agent["id"] for agent in client.get("/api/v1/agents").json()}) == 6
         key = str(uuid4())
         run_id = submit(client, key=key)
         assert submit(client, key=key) == run_id

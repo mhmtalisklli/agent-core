@@ -29,6 +29,7 @@ from agentcore.local.service import database_for, diagnostics, runs_for, serve
 from agentcore.master.service import MasterAgent
 from agentcore.providers.base import ProviderError, ProviderRequest
 from agentcore.providers.catalog import ModelCatalog, ProviderRegistry
+from agentcore.providers.discovery import discover_openrouter
 from agentcore.settings import Settings
 from agentcore.telegram.api import TelegramAPI, TelegramError, read_token, token_value
 from agentcore.telegram.pairing import PairingChallenge
@@ -363,7 +364,13 @@ def main() -> None:
     )
     model = commands.add_parser("model").add_subparsers(dest="action", required=True)
     model.add_parser("status")
-    model.add_parser("key").add_argument("provider", choices=["gemini", "groq", "openrouter"])
+    discovery = model.add_parser("discover")
+    discovery.add_argument("--free", action="store_true")
+    model.add_parser("verify-openrouter").add_argument("model")
+    model.add_parser("check-key").add_argument("provider", choices=["gemini", "groq"])
+    model.add_parser("key").add_argument(
+        "provider", choices=["gemini", "groq", "openrouter", "deepseek", "bedrock", "huggingface"]
+    )
     arguments = parser.parse_args()
     command = arguments.command
     if command == "setup":
@@ -388,6 +395,39 @@ def main() -> None:
     elif command == "model":
         if arguments.action == "key":
             model_key(arguments.provider)
+        elif arguments.action == "discover":
+            print(
+                json.dumps(
+                    [
+                        item.model_dump(mode="json")
+                        for item in discover_openrouter(free_only=arguments.free)
+                    ],
+                    indent=2,
+                )
+            )
+        elif arguments.action == "check-key":
+            provider = ProviderRegistry().cloud[arguments.provider]
+            try:
+                asyncio.run(provider.check_catalog_access())
+            except ProviderError as error:
+                raise SystemExit(f"Model catalog authentication: {error.code}") from None
+            print("Model catalog authentication verified. FREE_ONLY inference remains blocked.")
+        elif arguments.action == "verify-openrouter":
+            try:
+                asyncio.run(
+                    ProviderRegistry()
+                    .cloud["openrouter"]
+                    .verify_free(
+                        ProviderRequest(
+                            model=arguments.model,
+                            model_version="unverified",
+                            prompt_version="diagnostic",
+                        )
+                    )
+                )
+            except ProviderError as error:
+                raise SystemExit(f"OpenRouter eligibility: {error.code}") from None
+            print("OpenRouter free account and zero-price model verified. No inference sent.")
         else:
             model_status()
     elif arguments.action == "setup":

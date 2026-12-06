@@ -25,6 +25,7 @@ class RunRow(Base):
     correlation_id: Mapped[UUID]
     owner_id: Mapped[UUID | None] = mapped_column(index=True)
     origin_ref: Mapped[UUID | None] = mapped_column(index=True)
+    delegation: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     workflow_id: Mapped[str] = mapped_column(String(64))
     workflow_version: Mapped[str] = mapped_column(String(32))
     workflow_definition: Mapped[dict[str, Any] | None] = mapped_column(JSONB)

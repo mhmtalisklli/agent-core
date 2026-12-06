@@ -15,13 +15,17 @@ from agentcore.providers.base import (
     ProviderRequest,
     ProviderResponse,
 )
+from agentcore.providers.discovery import price
 from agentcore.providers.ollama import InvalidModelOutput, payload_schema
 
-type CloudName = Literal["gemini", "groq", "openrouter"]
+type CloudName = Literal["gemini", "groq", "openrouter", "deepseek", "bedrock", "huggingface"]
 ENDPOINTS = {
     "gemini": "https://generativelanguage.googleapis.com",
     "groq": "https://api.groq.com",
     "openrouter": "https://openrouter.ai",
+    "deepseek": "https://api.deepseek.com",
+    "bedrock": "https://bedrock-runtime.us-east-1.amazonaws.com",
+    "huggingface": "https://router.huggingface.co",
 }
 
 
@@ -85,7 +89,8 @@ class CloudProvider:
                     raw = response.headers.get(name, "")
                     if raw.isascii() and raw.isdecimal() and len(raw) <= 12:
                         self.quota[name] = int(raw)
-                if response.status_code == 429:
+                request_limit = response.headers.get("x-ratelimit-remaining-requests")
+                if response.status_code == 429 or (method == "POST" and request_limit == "0"):
                     retry = response.headers.get("retry-after", "")
                     self.blocked_until = monotonic() + (
                         min(int(retry), 86400) if retry.isdecimal() and len(retry) < 8 else 60
@@ -111,6 +116,15 @@ class CloudProvider:
             raise ProviderError(ProviderErrorCode.INVALID_OUTPUT)
         return value
 
+    async def check_catalog_access(self) -> None:
+        if self.provider not in {"gemini", "groq"}:
+            raise ProviderError(ProviderErrorCode.INVALID_REQUEST)
+        path = "/v1beta/models" if self.provider == "gemini" else "/openai/v1/models"
+        result = await self._request("GET", path, timeout=8)
+        key = "models" if self.provider == "gemini" else "data"
+        if not isinstance(result.get(key), list):
+            raise ProviderError(ProviderErrorCode.INVALID_OUTPUT)
+
     async def verify_free(self, request: ProviderRequest) -> None:
         # Gemini and Groq inference keys do not prove the billing tier in their documented APIs.
         if self.provider != "openrouter" or not request.model.endswith(":free"):
@@ -133,7 +147,7 @@ class CloudProvider:
                     and ("structured_outputs" in features or "response_format" in features)
                 ):
                     if {"prompt", "completion"} <= pricing.keys() and all(
-                        str(value) in {"0", "0.0", "0.00"} for value in pricing.values()
+                        price(value) == 0 for value in pricing.values()
                     ):
                         return
         raise ProviderError(ProviderErrorCode.UNAUTHORIZED)
@@ -143,6 +157,20 @@ class CloudProvider:
             character in request.model for character in ("?", "#", "%", "\\")
         ):
             raise ProviderError(ProviderErrorCode.INVALID_REQUEST)
+        if self.provider == "bedrock":
+            text = [{"text": m.content} for m in request.messages if m.role == "system"]
+            return f"/model/{request.model}/converse", {
+                "system": text,
+                "messages": [
+                    {"role": m.role, "content": [{"text": m.content}]}
+                    for m in request.messages
+                    if m.role != "system"
+                ],
+                "inferenceConfig": {
+                    "maxTokens": request.output_limit,
+                    "temperature": request.temperature,
+                },
+            }
         if self.provider == "gemini":
             return f"/v1beta/models/{request.model}:generateContent", {
                 "systemInstruction": {
@@ -187,16 +215,23 @@ class CloudProvider:
                 "require_parameters": True,
                 "max_price": {"prompt": 0, "completion": 0, "request": 0},
             }
-        path = (
-            "/api/v1/chat/completions"
-            if self.provider == "openrouter"
-            else "/openai/v1/chat/completions"
-        )
+        paths = {
+            "openrouter": "/api/v1/chat/completions",
+            "groq": "/openai/v1/chat/completions",
+            "deepseek": "/chat/completions",
+            "huggingface": "/v1/chat/completions",
+        }
+        if self.provider == "deepseek":
+            body["response_format"] = {"type": "json_object"}
+            body["max_tokens"] = body.pop("max_completion_tokens")
+        path = paths[self.provider]
         return path, body
 
     async def generate(self, request: ProviderRequest) -> ProviderResponse:
-        if request.data_class != "synthetic" or monotonic() < self.blocked_until:
+        if not request.externally_shareable:
             raise ProviderError(ProviderErrorCode.UNAUTHORIZED)
+        if monotonic() < self.blocked_until:
+            raise ProviderError(ProviderErrorCode.RATE_LIMITED)
         try:
             await self.verify_free(request)
             path, body = self.wire_request(request)
@@ -219,20 +254,33 @@ class CloudProvider:
             value = metrics.get(key)
             return value if type(value) is int and value >= 0 else None
 
+        bedrock = self.provider == "bedrock"
         usage = ProviderUsage(
             provider=self.provider,
             model=request.model,
             model_version=request.model_version,
             prompt_version=request.prompt_version,
-            input_tokens=metric("promptTokenCount" if gemini else "prompt_tokens"),
-            output_tokens=metric("candidatesTokenCount" if gemini else "completion_tokens"),
+            input_tokens=metric(
+                "inputTokens" if bedrock else "promptTokenCount" if gemini else "prompt_tokens"
+            ),
+            output_tokens=metric(
+                "outputTokens"
+                if bedrock
+                else "candidatesTokenCount"
+                if gemini
+                else "completion_tokens"
+            ),
             api_cost_usd=0,
         )
         try:
             content = (
                 reply["candidates"][0]["content"]["parts"][0]["text"]
                 if gemini
-                else (reply["choices"][0]["message"]["content"])
+                else (
+                    reply["output"]["message"]["content"][0]["text"]
+                    if bedrock
+                    else reply["choices"][0]["message"]["content"]
+                )
             )
             parsed = payload_schema.validate_python(json.loads(content))
         except (KeyError, IndexError, TypeError, ValueError):

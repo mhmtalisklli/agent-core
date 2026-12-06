@@ -43,7 +43,7 @@ def test_invalid_agent_input(values):
 
 def test_registry_validates_duplicates_and_activation(tmp_path):
     registry = load_agents(Path("config/agents/default.toml"))
-    assert len(registry.list()) == 6
+    assert len({agent.id for agent in registry.list()}) == 6
     assert registry.resolve("processing").permissions == {"compute:sum"}
     config = tmp_path / "agents.toml"
     row = (

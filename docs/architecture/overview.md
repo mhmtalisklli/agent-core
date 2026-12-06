@@ -61,3 +61,9 @@ TASK-006 adds a bounded model interpretation worker, a FREE_ONLY provider router
 PostgreSQL model-call records. The Master Agent continues to execute through the existing
 typed capability and ownership boundary. See the [model architecture](../models/catalog.md)
 and [intent ADR](../adr/0022-typed-model-intent.md).
+
+Task delegation links independently verified registered workflow runs to one owner request. The
+Master Agent validates workflow allowlists and submits typed plans atomically. Provider discovery
+produces reviewable observations independently of runtime routing and control. See
+[controlled delegation](../adr/0025-controlled-delegation.md) and
+[model data classification](../adr/0024-model-data-classification.md).

@@ -12,6 +12,7 @@ from agentcore.persistence.models import ApprovalRow, AttemptRow, RunEventRow, R
 
 
 class Repository(Protocol):
+    def delegation(self, request_id: UUID, owner_id: UUID) -> Sequence[RunRow]: ...
     def owned_runs(self, owner_id: UUID, *, failed: bool = False) -> Sequence[RunRow]: ...
     def owned_approvals(self, owner_id: UUID) -> Sequence[ApprovalRow]: ...
     def owned_usage(self, owner_id: UUID) -> Sequence[UsageRow]: ...
@@ -36,6 +37,17 @@ class Repository(Protocol):
 class PostgresRepository:
     def __init__(self, session: Session) -> None:
         self.session = session
+
+    def delegation(self, request_id: UUID, owner_id: UUID) -> Sequence[RunRow]:
+        return self.session.scalars(
+            select(RunRow)
+            .where(
+                RunRow.origin_ref == request_id,
+                RunRow.owner_id == owner_id,
+                RunRow.delegation["task_id"].astext.is_not(None),
+            )
+            .order_by(RunRow.created_at, RunRow.id)
+        ).all()
 
     def owned_runs(self, owner_id: UUID, *, failed: bool = False) -> Sequence[RunRow]:
         query = select(RunRow).where(RunRow.owner_id == owner_id)

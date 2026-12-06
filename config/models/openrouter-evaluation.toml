@@ -1,0 +1,33 @@
+# Evaluation-only catalog. Do not assign this catalog to Telegram.
+policy = "FREE_ONLY"
+strategy = "EXPLICIT_MODEL"
+external_policy = "synthetic_only"
+fallback_enabled = false
+
+[routes]
+evaluation = ["liquid_openrouter_eval"]
+
+[[models]]
+id = "gemma_openrouter_eval"
+manufacturer = "Google"
+provider = "openrouter"
+model = "google/gemma-4-26b-a4b-it:free"
+revision = "unversioned"
+agents = ["evaluation"]
+capabilities = ["structured"]
+context_limit = 4096
+output_limit = 256
+timeout_seconds = 20
+
+
+[[models]]
+id = "liquid_openrouter_eval"
+manufacturer = "Liquid AI"
+provider = "openrouter"
+model = "liquid/lfm-3-1.7b:free"
+revision = "unversioned"
+agents = ["evaluation"]
+capabilities = ["structured"]
+context_limit = 4096
+output_limit = 512
+timeout_seconds = 20
