@@ -46,3 +46,9 @@ provider usage; tracing is disabled and no external model is required.
 The approved future owner communication boundary is documented in
 [ADR 0015](../adr/0015-master-agent-communication.md). The diagrams and operational commands
 above describe the implemented local engine.
+
+TASK-004 implements the [Master Agent and persistent communication layer](../communication/architecture.md)
+with a mock transport. Operator scope, conversation and delivery records remain distinct from
+domain workflows. ADRs [0016](../adr/0016-durable-communication.md),
+[0017](../adr/0017-operator-identity.md) and [0018](../adr/0018-typed-master-intents.md)
+describe persistence, authorization and the future intent interpreter boundary.

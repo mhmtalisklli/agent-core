@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add a Turkish deterministic Master Agent and a provider-independent local mock transport.
+- Persist operator bindings, conversation history, inbox/cursor, outbox and delivery attempts.
+- Project verified execution notifications and route interactive approvals through RunService.
+
 - Assemble sequential workflows from pinned TOML graphs and registered Pydantic schemas.
 - Recover node results and persisted retry schedules after worker interruption.
 - Add cancellation, transition history, read-only retention preview and restricted runtime roles.

@@ -153,3 +153,12 @@ For an upgrade from revision 0001, finish or cancel active work before migration
 up the dedicated database. Completed runs and their attempts remain readable. In-flight
 legacy runs lack the pinned graph snapshot and fail with `workflow_version_unavailable`
 when claimed. Revision 0002 has no lossless downgrade.
+
+## Master Agent and mock communication
+
+The Master Agent is the logical owner interface. Use the
+[synthetic walkthrough](docs/communication/mock-demo.md) to exercise Turkish deterministic
+commands, verified workflow notifications, interactive approval, duplicate rejection and
+restart recovery. See the [command reference](docs/communication/commands.md) and
+[communication architecture](docs/communication/architecture.md). Telegram and natural-language
+model integration are separate future tasks.
