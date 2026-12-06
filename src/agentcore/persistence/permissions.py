@@ -55,3 +55,5 @@ def grant_runtime_permissions(
     connection.execute(
         sql.SQL("GRANT USAGE ON SEQUENCE communication_messages_sequence_seq TO {}").format(target)
     )
+
+    connection.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE ON model_calls TO {}").format(target))

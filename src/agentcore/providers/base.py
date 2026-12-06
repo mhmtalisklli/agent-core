@@ -1,7 +1,8 @@
 from enum import StrEnum
-from typing import Protocol
+from typing import Literal, Protocol
+from uuid import UUID
 
-from pydantic import JsonValue
+from pydantic import Field, JsonValue
 
 from agentcore.contracts import Contract, ProviderUsage
 
@@ -10,6 +11,10 @@ class ProviderErrorCode(StrEnum):
     UNAVAILABLE = "unavailable"
     RATE_LIMITED = "rate_limited"
     INVALID_REQUEST = "invalid_request"
+    TIMEOUT = "timeout"
+    INVALID_OUTPUT = "invalid_output"
+    BUDGET = "budget_exhausted"
+    BUSY = "busy"
     UNAUTHORIZED = "unauthorized"
 
 
@@ -23,10 +28,24 @@ class ProviderError(Exception):
         return self.code in {ProviderErrorCode.UNAVAILABLE, ProviderErrorCode.RATE_LIMITED}
 
 
+class ChatMessage(Contract):
+    role: Literal["system", "user", "assistant"]
+    content: str
+
+
 class ProviderRequest(Contract):
     model: str
     model_version: str
-    prompt: str
+    prompt: str = ""
+    messages: tuple[ChatMessage, ...] = ()
+    schema_: dict[str, JsonValue] | None = None
+    correlation_id: UUID | None = None
+    data_class: Literal["private", "synthetic"] = "private"
+    explicit_model: str | None = None
+    temperature: float = Field(default=0, ge=0, le=1)
+    context_limit: int = Field(default=4096, ge=512, le=8192)
+    output_limit: int = Field(default=256, ge=32, le=1024)
+    timeout_seconds: float = Field(default=20, gt=0, le=60)
     prompt_version: str
 
 

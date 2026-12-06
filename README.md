@@ -169,3 +169,10 @@ Use the [Telegram setup guide](docs/operations/telegram-setup.md) to configure a
 and pair an operator. The [local management CLI](docs/operations/local-service.md) initializes
 and manages only AgentCore's dedicated services. On macOS, the
 [LaunchAgent template](docs/operations/launchd.md) supports optional login-time startup.
+
+## Natural-language Master Agent
+
+Configure the [local Ollama runtime](docs/models/local.md) and see the
+[Turkish command guide](docs/models/natural-language.md). Model routing is FREE_ONLY
+and private chat stays local. The [model catalog](docs/models/catalog.md) explains
+explicit synthetic-only evaluation with eligible cloud providers.

@@ -18,6 +18,13 @@ class Settings(BaseSettings):
     agent_config: Path = Path("config/agents/default.toml")
     workflow_config: Path = Path("config/workflows/default.toml")
     retention_days: int = Field(default=30, ge=1, le=3650)
+    model_enabled: bool = False
+    model_catalog: Path = Path("config/models/default.toml")
+    model_prompt: Path = Path("prompts/master/intent/v2.txt")
+    model_daily_tokens: int = Field(default=100_000, ge=1)
+    model_monthly_tokens: int = Field(default=1_000_000, ge=1)
+    model_daily_api_usd: Literal[0] = 0
+    model_monthly_api_usd: Literal[0] = 0
     telegram_enabled: bool = False
     telegram_account_id: UUID | None = None
     telegram_token_file: Path = Path(".agentcore/telegram.token")

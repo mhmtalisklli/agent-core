@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add local Ollama inference and a FREE_ONLY hybrid provider catalog.
+- Interpret Turkish intents without blocking Telegram or bypassing authorization.
+- Persist model usage reservations and add synthetic evaluation and diagnostics.
+
 - Add secure Telegram long polling, local pairing, callback approvals and authorized report attachments.
 - Add the private local service controller, operational diagnostics and opt-in LaunchAgent template.
 

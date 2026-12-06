@@ -14,7 +14,10 @@ from agentcore.communication.engine import CommunicationEngine
 from agentcore.communication.models import AccountRow, MessageRow
 from agentcore.examples.catalog import load_agents
 from agentcore.local.control import Control
+from agentcore.master.intents import TurkishInterpreter
 from agentcore.master.service import MasterAgent
+from agentcore.providers.catalog import ModelCatalog, ProviderRegistry
+from agentcore.providers.router import ModelRouter
 from agentcore.services.runs import RunService
 from agentcore.settings import Settings
 from agentcore.telegram.api import TelegramAPI, TelegramError, read_token
@@ -109,11 +112,28 @@ def telegram_loop(
                     account,
                     read_artifact=artifacts.read,
                 )
+                interpreter = None
+                if settings.model_enabled:
+                    try:
+                        model_router = ModelRouter(
+                            settings,
+                            runs.sessions,
+                            ModelCatalog.load(settings.model_catalog),
+                            ProviderRegistry(),
+                        )
+                        interpreter = TurkishInterpreter(
+                            model_router, settings.model_prompt.read_text()
+                        )
+                    except (ValueError, OSError):
+                        state["model_configuration"] = "invalid"
+                    else:
+                        state["model_configuration"] = "enabled"
                 master = MasterAgent(
                     runs,
                     worker.ready.is_set,
                     report=artifacts.report,
                     provider_status=partial(provider_label, provider),
+                    interpreter=interpreter,
                 )
                 communication = CommunicationEngine(
                     database,
@@ -142,6 +162,9 @@ def telegram_loop(
                             connectivity=provider.connectivity,
                             error=provider.poll_error,
                             communication_ready=provider.connectivity == "healthy",
+                            model_health=(
+                                interpreter.router.last_health if interpreter else "disabled"
+                            ),
                         )
                         stop.wait(0.2)
         except TelegramError as error:

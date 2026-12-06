@@ -40,6 +40,10 @@ COMMAND_MENU = {
     "cost": "Kullanım ve maliyet",
     "notifications": "Bildirim tercihleri",
     "report": "Yetkili raporu al",
+    "models": "Yapılandırılmış modeller",
+    "modelstatus": "Model bağlantı durumu",
+    "quota": "Model bütçesi",
+    "modelperformance": "Model ölçümleri",
 }
 
 

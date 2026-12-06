@@ -1,5 +1,4 @@
 from enum import StrEnum
-from typing import Protocol
 from uuid import UUID
 
 from pydantic import ValidationError
@@ -25,6 +24,10 @@ class CommandName(StrEnum):
     COST = "cost"
     NOTIFICATIONS = "notifications"
     REPORT = "report"
+    MODELS = "models"
+    MODELSTATUS = "modelstatus"
+    QUOTA = "quota"
+    MODELPERFORMANCE = "modelperformance"
 
 
 CAPABILITIES = {
@@ -41,6 +44,10 @@ CAPABILITIES = {
     CommandName.REJECT: Capability.DECIDE,
     CommandName.ERRORS: Capability.RUNS,
     CommandName.COST: Capability.USAGE,
+    CommandName.MODELS: Capability.USAGE,
+    CommandName.MODELSTATUS: Capability.USAGE,
+    CommandName.QUOTA: Capability.USAGE,
+    CommandName.MODELPERFORMANCE: Capability.USAGE,
     CommandName.NOTIFICATIONS: Capability.NOTIFICATIONS,
 }
 
@@ -52,9 +59,8 @@ class Command(Contract):
     payload: Payload | None = None
     priority: NotificationPriority | None = None
 
-
-class IntentInterpreter(Protocol):
-    def interpret(self, message: str) -> Command | None: ...
+    limit: int | None = None
+    today: bool = False
 
 
 class InvalidCommand(ValueError):

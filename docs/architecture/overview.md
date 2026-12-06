@@ -56,3 +56,8 @@ describe persistence, authorization and the future intent interpreter boundary.
 TASK-005 adds Telegram as a transport adapter through the existing Master Agent and
 [local service management](../operations/local-service.md). No inbound HTTP listener is needed
 for Telegram long polling.
+
+TASK-006 adds a bounded model interpretation worker, a FREE_ONLY provider router and
+PostgreSQL model-call records. The Master Agent continues to execute through the existing
+typed capability and ownership boundary. See the [model architecture](../models/catalog.md)
+and [intent ADR](../adr/0022-typed-model-intent.md).

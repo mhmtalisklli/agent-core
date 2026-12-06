@@ -1,8 +1,10 @@
+import asyncio
 import hashlib
 import json
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -32,6 +34,7 @@ from agentcore.communication.contracts import (
 from agentcore.communication.models import ActionRow, DeliveryRow
 from agentcore.communication.repository import CommunicationRepository
 from agentcore.contracts import RunStatus
+from agentcore.master.intents import Intent
 from agentcore.master.service import STATUS, CommandContext, MasterAgent
 from agentcore.observability.events import worker_event
 
@@ -72,6 +75,8 @@ class CommunicationEngine:
         self.max_attempts = max_attempts
         self.account_id = provider.account.id
         self._running = False
+        self._pool: ThreadPoolExecutor | None = None
+        self._pending: tuple[InboxWork, Future[Intent]] | None = None
 
     @contextmanager
     def _transaction(self) -> Iterator[CommunicationRepository]:
@@ -104,10 +109,18 @@ class CommunicationEngine:
                         raise ValueError("Communication account is not provisioned")
                     repo.recover(self.account_id, self.clock(), self.max_attempts)
                 self._running = True
+                if self.master.interpreter is not None:
+                    self._pool = ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="agentcore-intent"
+                    )
                 self._connection_check = lambda: connection.scalar(text("SELECT 1"))
                 yield
             finally:
                 self._running = False
+                if self._pool is not None:
+                    self._pool.shutdown(wait=True, cancel_futures=True)
+                    self._pool = None
+                    self._pending = None
                 try:
                     connection.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": lock_key})
                 except Exception:
@@ -226,12 +239,71 @@ class CommunicationEngine:
 
     def process_next(self) -> bool:
         self._guard()
+        if self._pending and self._pending[1].done():
+            completed_work, future = self._pending
+            self._pending = None
+            try:
+                intent = future.result()
+            except Exception:
+                intent = None
+            return self._finish_inbound(completed_work, interpreted=True, intent=intent)
         work = self._claim_inbound()
         if work is None:
             return False
+        content = work.content
+        interpreter = self.master.interpreter
+        if (
+            self._pool is not None
+            and interpreter
+            and not content.action_id
+            and (content.text and not content.text.lstrip().startswith("/"))
+        ):
+            if self._pending is not None:
+                return self._finish_inbound(work, interpreted=True)
+            context = work.context
+            pending = self._pool.submit(
+                asyncio.run,
+                interpreter.interpret(
+                    content.text,
+                    context.operator.id,
+                    context.correlation_id,
+                    context.recent,
+                ),
+            )
+            self._pending = (work, pending)
+            return True
+        return self._finish_inbound(work)
+
+    def _finish_inbound(
+        self,
+        work: InboxWork,
+        *,
+        interpreted: bool = False,
+        intent: Intent | None = None,
+    ) -> bool:
         context = work.context
+        if interpreted:
+            with self._transaction() as repo:
+                current = repo.identity(context.conversation.id)
+                row = repo.message(context.inbox_id)
+                if row is None or row.claim_id != work.claim:
+                    return False
+                if current is None or current[1].id != context.operator.id:
+                    row.status, row.content, row.claim_id = InboxStatus.REJECTED, None, None
+                    return True
+                context = replace(context, operator=OperatorIdentity.model_validate(current[1]))
         try:
-            reply = self.master.handle(context, work.content, work.preference, work.action)
+            if interpreted:
+                reply = self.master.handle(
+                    context,
+                    work.content,
+                    work.preference,
+                    work.action,
+                    interpreted=True,
+                    intent=intent,
+                )
+            else:
+                reply = self.master.handle(context, work.content, work.preference, work.action)
         except Exception:
             worker_event("communication_command_error")
             self._guard()

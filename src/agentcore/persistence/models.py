@@ -103,3 +103,24 @@ class RunEventRow(Base):
     actor: Mapped[str] = mapped_column(String(64))
     status: Mapped[str] = mapped_column(String(32))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ModelCallRow(Base):
+    __tablename__ = "model_calls"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    operator_id: Mapped[UUID] = mapped_column(index=True)
+    correlation_id: Mapped[UUID] = mapped_column(index=True)
+    provider: Mapped[str] = mapped_column(String(32))
+    model: Mapped[str] = mapped_column(String(128))
+    revision: Mapped[str] = mapped_column(String(64))
+    prompt_version: Mapped[str] = mapped_column(String(64))
+    reserved_tokens: Mapped[int]
+    input_tokens: Mapped[int | None]
+    output_tokens: Mapped[int | None]
+    api_cost_usd: Mapped[float | None]
+    local_compute_ms: Mapped[int | None]
+    duration_ms: Mapped[int | None]
+    outcome: Mapped[str] = mapped_column(String(64))
+    fallback: Mapped[bool]
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)

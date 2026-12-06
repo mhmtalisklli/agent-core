@@ -1,4 +1,5 @@
 import sys
+import threading
 from collections import deque
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -447,3 +448,68 @@ def test_account_cursor_cannot_be_reused_with_different_bot_identity(service, ha
     with pytest.raises(ValueError, match="not provisioned"):
         with communication(service, impostor).start():
             pytest.fail("Another bot opened the account cursor")
+
+
+def test_model_inference_does_not_block_slash_delivery_and_rechecks_operator(service, harness):
+    from agentcore.master.intents import Intent
+
+    account, operator, _, provider, _ = harness
+    entered, release = threading.Event(), threading.Event()
+
+    class Slow:
+        async def interpret(self, message, owner, correlation, history):
+            entered.set()
+            release.wait(3)
+            return Intent(kind="run", workflow="deterministic", input={"values": [15, 20, 30]})
+
+    engine = communication(service, harness, ready=lambda: True)
+    engine.master.interpreter = Slow()
+    say(harness, "15, 20 ve 30 sayılarını topla.")
+    say(harness, "/start")
+    with engine.start():
+        try:
+            assert engine.poll() == 2
+            assert engine.process_next()
+            assert entered.wait(2)
+            assert engine.process_next() and engine.deliver_next()
+            assert provider.delivered[-1].content.text.startswith("Merhaba")
+            with service.sessions.begin() as db:
+                row = db.get(OperatorRow, operator.id)
+                row.capabilities = [item for item in row.capabilities if item != Capability.SUBMIT]
+            release.set()
+            wait_until(engine.process_next)
+            assert engine.deliver_next()
+            assert "yetkiniz yok" in provider.delivered[-1].content.text
+        finally:
+            release.set()
+    assert not service.owned_runs(operator.id)
+
+
+def test_restarted_interpreter_resolves_stored_owner_run_reference(service, harness):
+    from agentcore.contracts import StartRun
+    from agentcore.master.intents import Intent
+
+    _, operator, _, provider, _ = harness
+    run = service.submit(
+        StartRun(workflow_id="deterministic", input={"values": [2]}, idempotency_key=str(uuid4())),
+        owner_id=operator.id,
+    )
+    service.cancel(run.id, str(operator.id))
+    say(harness, f"/task {run.id}")
+    initial = communication(service, harness)
+    with initial.start():
+        drain(initial)
+
+    class References:
+        async def interpret(self, message, owner, correlation, history):
+            assert history[-1].run_id == run.id
+            return Intent(kind="task", reference="recent")
+
+    restarted = communication(service, harness)
+    restarted.master.interpreter = References()
+    say(harness, "Son görev tamamlandı mı?")
+    with restarted.start():
+        assert restarted.poll() == 1 and restarted.process_next()
+        assert wait_until(restarted.process_next) and restarted.deliver_next()
+    assert str(run.id) in provider.delivered[-1].content.text
+    assert "iptal edildi" in provider.delivered[-1].content.text

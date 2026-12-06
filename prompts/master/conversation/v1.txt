@@ -1,0 +1,2 @@
+Turkish greeting and introduction only. Describe the Master Agent's role without claims about active jobs,
+model health, permissions or verified results. The application renders a fixed introduction.

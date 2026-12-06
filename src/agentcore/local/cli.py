@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import getpass
 import json
 import os
@@ -26,6 +27,8 @@ from agentcore.local.control import (
 )
 from agentcore.local.service import database_for, diagnostics, runs_for, serve
 from agentcore.master.service import MasterAgent
+from agentcore.providers.base import ProviderError, ProviderRequest
+from agentcore.providers.catalog import ModelCatalog, ProviderRegistry
 from agentcore.settings import Settings
 from agentcore.telegram.api import TelegramAPI, TelegramError, read_token, token_value
 from agentcore.telegram.pairing import PairingChallenge
@@ -59,6 +62,15 @@ def local_settings(*, owner: bool = False) -> Settings:
                 key: value
                 for key, value in settings_file(telegram_config).items()
                 if key.startswith("AGENTCORE_TELEGRAM_")
+            }
+        )
+    model_config = RUNTIME / "model.env"
+    if model_config.exists():
+        values.update(
+            {
+                key: value
+                for key, value in settings_file(model_config).items()
+                if key.startswith("AGENTCORE_MODEL_")
             }
         )
     database_url = values["AGENTCORE_DATABASE_URL"]
@@ -142,6 +154,18 @@ def status(*, doctor: bool = False) -> None:
             result.update(diagnostics(database, settings))
         finally:
             database.dispose()
+        if doctor and settings.model_enabled:
+            try:
+                model_config = ModelCatalog.load(settings.model_catalog)
+                provider = ProviderRegistry().ollama
+                result["local_models"] = {
+                    model.id: asyncio.run(provider.revision(model.model, model.revision))
+                    for model in model_config.models
+                    if model.enabled and model.provider == "ollama"
+                }
+                result["model_concurrency_limit"] = 1
+            except (ValueError, OSError, ProviderError):
+                result["local_models"] = "unavailable"
         if doctor and settings.telegram_enabled:
             try:
                 with telegram_api(settings) as api:
@@ -254,6 +278,45 @@ def pair(workflows: list[str]) -> None:
         database.dispose()
 
 
+def model_key(provider: str) -> None:
+    if not sys.stdin.isatty():
+        raise RuntimeError("Provider setup requires a local interactive terminal")
+    value = getpass.getpass(f"{provider} API key: ").strip()
+    if not 16 <= len(value) <= 512 or not value.isascii() or any(c.isspace() for c in value):
+        raise ValueError("Invalid API key format")
+    replace_private(RUNTIME / "model-keys" / provider, value.encode("ascii"))
+    print("Key stored locally. Routing remains subject to FREE_ONLY and the data policy.")
+
+
+def model_status() -> None:
+    settings = local_settings()
+    catalog = ModelCatalog.load(settings.model_catalog)
+    registry = ProviderRegistry()
+    print("Policy: FREE_ONLY; external budgets: 0 USD.")
+    for model in catalog.models:
+        if not model.enabled:
+            state = "disabled"
+        else:
+            try:
+                if model.provider == "ollama":
+                    asyncio.run(registry.ollama.revision(model.model, model.revision))
+                elif model.provider != "mock":
+                    asyncio.run(
+                        registry.cloud[model.provider].verify_free(
+                            ProviderRequest(
+                                model=model.model,
+                                model_version=model.revision,
+                                prompt_version="diagnostic",
+                            )
+                        )
+                    )
+            except ProviderError as error:
+                state = error.code
+            else:
+                state = "verified"
+        print(f"{model.id} {model.provider}/{model.model} {state}")
+
+
 def launchd_template() -> None:
     root = Path.cwd()
     postgres_bin = shutil.which("pg_ctl")
@@ -298,6 +361,9 @@ def main() -> None:
         default="deterministic,approval",
         help="Comma-separated allowlist of workflows for the new operator",
     )
+    model = commands.add_parser("model").add_subparsers(dest="action", required=True)
+    model.add_parser("status")
+    model.add_parser("key").add_argument("provider", choices=["gemini", "groq", "openrouter"])
     arguments = parser.parse_args()
     command = arguments.command
     if command == "setup":
@@ -319,6 +385,11 @@ def main() -> None:
         if command == "foreground":
             run_postgres("start")
         serve(local_settings(), CONTROL)
+    elif command == "model":
+        if arguments.action == "key":
+            model_key(arguments.provider)
+        else:
+            model_status()
     elif arguments.action == "setup":
         setup_telegram()
     elif arguments.action == "pair":

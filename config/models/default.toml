@@ -1,0 +1,16 @@
+[routes]
+master = ["master_local"]
+
+[[models]]
+id = "master_local"
+provider = "ollama"
+model = "qwen3:4b-instruct"
+revision = "0edcdef34593"
+agents = ["master"]
+capabilities = ["structured"]
+context_limit = 4096
+output_limit = 256
+timeout_seconds = 20
+concurrency = 1
+input_cost_usd = 0
+output_cost_usd = 0

@@ -64,7 +64,7 @@ def finite_json(payload: Payload) -> Payload:
 
 
 class ProviderConfiguration(Contract):
-    provider: Literal["mock"]
+    provider: Literal["mock", "ollama", "gemini", "groq", "openrouter"]
     model: str
     model_version: str
 

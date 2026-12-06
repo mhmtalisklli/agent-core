@@ -1,4 +1,5 @@
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -16,6 +17,7 @@ from agentcore.communication.contracts import (
 )
 from agentcore.contracts import ApprovalDecision, RunStatus, StartRun
 from agentcore.master.commands import CAPABILITIES, Command, CommandName, InvalidCommand, parse
+from agentcore.master.intents import Intent, TurkishInterpreter
 from agentcore.services.runs import Conflict, InvalidInput, NotFound, RunService
 
 
@@ -61,11 +63,13 @@ class MasterAgent:
         *,
         provider_status: Callable[[], str] | None = None,
         report: Callable[[UUID, UUID], ArtifactReference] | None = None,
+        interpreter: TurkishInterpreter | None = None,
     ) -> None:
         self.runs = runs
         self.worker_ready = worker_ready
         self.provider_status = provider_status
         self.report = report
+        self.interpreter = interpreter
 
     def handle(
         self,
@@ -73,6 +77,9 @@ class MasterAgent:
         content: MessageContent,
         preference: NotificationPriority,
         action: InteractiveAction | None,
+        *,
+        interpreted: bool = False,
+        intent: Intent | None = None,
     ) -> Reply:
         try:
             if content.action_id:
@@ -86,7 +93,22 @@ class MasterAgent:
                 )
             command = parse(content.text)
             if command is None:
-                return Reply("Doğal dil işleme henüz etkin değil. Komutlar için /help yazın.")
+                if not interpreted:
+                    return Reply("Doğal dil işleme henüz etkin değil. Komutlar için /help yazın.")
+                if intent is None:
+                    return Reply("Yerel yorumlama tamamlanamadı. Komutlar için /help yazın.")
+                if intent.kind == "conversation":
+                    return Reply(
+                        "Merhaba! Ben AgentCore Master Agent. Yetkili iş akışları, "
+                        "durum, rapor ve kullanım kayıtları için yardımcı olurum."
+                    )
+                if intent.kind == "unsupported":
+                    return Reply(
+                        "Bu istek desteklenmiyor. Onay ve iptal için açık komutları kullanın."
+                    )
+                if intent.kind == "clarify":
+                    return Reply("Hangi çalıştırma veya işlemi istediğinizi netleştirir misiniz?")
+                command = self._intent_command(context, content.text, intent)
             reply = self.route(context, command, preference)
             capability = CAPABILITIES.get(command.name)
             return (
@@ -102,6 +124,30 @@ class MasterAgent:
             return Reply("Girdi, iş akışının şemasına uymuyor.")
         except Conflict:
             return Reply("İşlem bu kaydın mevcut durumuyla uyuşmuyor.")
+
+    def _intent_command(self, context: CommandContext, message: str, intent: Intent) -> Command:
+        identifier = UUID(intent.identifier) if intent.identifier else None
+        if intent.reference:
+            if Capability.RUNS not in context.operator.capabilities:
+                raise NotFound
+            identifier = next(
+                (item.run_id for item in reversed(context.recent) if item.run_id), None
+            )
+            if identifier is None:
+                owned = self.runs.owned_runs(context.operator.id)
+                identifier = owned[0].id if owned else None
+            if identifier is None:
+                raise InvalidCommand("Önce hangi çalıştırmayı kastettiğinizi belirtin.")
+        if intent.kind == "run":
+            validate_submission(message, intent)
+        return Command(
+            name=CommandName(intent.kind),
+            identifier=identifier,
+            workflow=intent.workflow,
+            payload=intent.input,
+            limit=intent.count,
+            today=intent.period == "today",
+        )
 
     def _callback(self, context: CommandContext, action: InteractiveAction | None) -> Reply:
         if (
@@ -154,13 +200,18 @@ class MasterAgent:
                 else "bilinmiyor"
             )
             provider = f" İletişim: {self.provider_status()}." if self.provider_status else ""
-            return Reply(f"Uygulama veritabanı erişilebilir. Yürütücü: {worker}.{provider}")
+            model = (
+                f" Model (son kontrol): {self.interpreter.router.last_health}."
+                if self.interpreter
+                else ""
+            )
+            return Reply(f"Uygulama veritabanı erişilebilir. Yürütücü: {worker}.{provider}{model}")
         if name == CommandName.AGENTS:
             entries = [
                 f"{agent.id}@{agent.version}: {'etkin' if agent.active else 'devre dışı'}"
-                for agent in self.runs.agents()
+                for agent in self.runs.agents()[: command.limit]
             ]
-            return Reply("\n".join(entries) or "Kayıtlı ajan yok.")
+            return Reply(f"Kayıtlı ajan sayısı: {len(self.runs.agents())}.\n" + "\n".join(entries))
         if name == CommandName.WORKFLOWS:
             entries = sorted(
                 f"{item.id}@{item.version}"
@@ -200,7 +251,27 @@ class MasterAgent:
                 or "Bekleyen onay yok."
             )
         if name == CommandName.COST:
-            return self._cost(owner)
+            reply = self._cost(owner)
+            if self.interpreter:
+                return replace(
+                    reply,
+                    text=reply.text
+                    + "\n"
+                    + self.interpreter.router.summary(
+                        owner,
+                        today=command.today,
+                    ),
+                )
+            return reply
+        if name in {
+            CommandName.MODELS,
+            CommandName.MODELSTATUS,
+            CommandName.QUOTA,
+            CommandName.MODELPERFORMANCE,
+        }:
+            if not self.interpreter:
+                return Reply("Model yönlendiricisi etkin değil.")
+            return Reply(self.interpreter.router.describe(name, owner))
         if name == CommandName.NOTIFICATIONS:
             if command.priority is not None:
                 return Reply(
@@ -259,3 +330,30 @@ class MasterAgent:
             f"API maliyeti (USD): {summary([r.api_cost_usd for r in items])}, "
             f"yerel işlem (ms): {summary([r.local_compute_ms for r in items])}."
         )
+
+
+def validate_submission(message: str, intent: Intent) -> None:
+    # A model can classify an explicit request but cannot supply data for a write.
+    arithmetic = re.fullmatch(
+        r"[+\-0-9 ,]+(?:ve [+\-0-9 ,]+)?(?:sayıları(?:nı)? )?"
+        r"(?:topla(?:r mısın)?|toplamı nedir)[?.! ]*",
+        message.strip().lower(),
+    )
+    if intent.workflow == "deterministic" and arithmetic:
+        values = [int(item) for item in re.findall(r"[+-]?\d+", message)]
+        if values and intent.input == {"values": values}:
+            return
+    elif intent.workflow:
+        name = re.escape(intent.workflow)
+        match = re.fullmatch(
+            rf"(?:{name}(?: akışını)? (?:başlat|çalıştır)|(?:başlat|çalıştır) {name})\s+(\{{.*\}})",
+            message.strip(),
+            flags=re.DOTALL,
+        )
+        if match:
+            try:
+                if json.loads(match[1]) == intent.input:
+                    return
+            except ValueError:
+                pass
+    raise InvalidCommand("Başlatılacak iş akışını ve girdiyi açıkça belirtin. /help")

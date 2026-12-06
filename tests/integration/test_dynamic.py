@@ -209,7 +209,9 @@ def test_locked_worker_recovers_from_database_disconnect(settings, service):
 
         def holder():
             return admin.execute(
-                "SELECT pid FROM pg_locks WHERE locktype='advisory' AND classid=0 AND objid=%s",
+                "SELECT pid FROM pg_locks WHERE locktype='advisory' AND classid=0 AND objid=%s "
+                "AND granted AND database = (SELECT oid FROM pg_database "
+                "WHERE datname = current_database())",
                 (WORKER_LOCK,),
             ).fetchone()
 

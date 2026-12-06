@@ -1,0 +1,154 @@
+from collections.abc import Sequence
+from hashlib import sha256
+from typing import Literal
+from uuid import UUID
+
+from pydantic import Field, JsonValue, model_validator
+
+from agentcore.communication.contracts import HistoryMessage
+from agentcore.contracts import Contract, Payload, finite_json
+from agentcore.providers.base import ChatMessage, ProviderRequest
+from agentcore.providers.router import ModelRouter
+
+
+class Intent(Contract):
+    kind: Literal[
+        "conversation",
+        "status",
+        "agents",
+        "workflows",
+        "tasks",
+        "task",
+        "run",
+        "report",
+        "errors",
+        "cost",
+        "notifications",
+        "clarify",
+        "unsupported",
+    ]
+    identifier: str | None = None
+    reference: Literal["recent"] | None = None
+    workflow: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_]{0,63}$")
+    input: Payload | None = None
+    count: int | None = Field(default=None, strict=True, ge=1, le=20)
+    period: Literal["today"] | None = None
+
+    @model_validator(mode="after")
+    def arguments(self) -> "Intent":
+        arguments = self.model_dump(exclude_none=True)
+        extras = set(arguments) - {"kind"}
+        allowed = {
+            "task": {"identifier", "reference"},
+            "report": {"identifier", "reference"},
+            "run": {"workflow", "input"},
+            "agents": {"count"},
+            "cost": {"period"},
+        }
+        if not extras <= allowed.get(self.kind, set()):
+            raise ValueError("Unexpected intent arguments")
+        if self.kind in {"task", "report"} and len(extras) != 1:
+            raise ValueError("Expected one resource reference")
+        if self.identifier:
+            UUID(self.identifier)
+        if self.kind == "run" and extras != {"workflow", "input"}:
+            raise ValueError("Expected workflow and input")
+        if self.input is not None:
+            finite_json(self.input)
+        return self
+
+
+def intent_schema() -> Payload:
+    variants: list[JsonValue] = []
+    for kind in (
+        "conversation",
+        "status",
+        "agents",
+        "workflows",
+        "tasks",
+        "task",
+        "run",
+        "report",
+        "errors",
+        "cost",
+        "notifications",
+        "clarify",
+        "unsupported",
+    ):
+        options: list[Payload] = [{}]
+        if kind in {"task", "report"}:
+            options = [
+                {"reference": {"const": "recent"}},
+                {"identifier": {"type": "string", "format": "uuid"}},
+            ]
+        elif kind == "agents":
+            options.append({"count": {"type": "integer", "minimum": 1, "maximum": 20}})
+        elif kind == "cost":
+            options.append({"period": {"const": "today"}})
+        elif kind == "run":
+            options = [
+                {
+                    "workflow": {"type": "string"},
+                    "input": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "values": {"type": "array", "items": {"type": "integer"}},
+                            "text": {"type": "string"},
+                        },
+                    },
+                }
+            ]
+        for fields in options:
+            properties: Payload = fields.copy()
+            properties["kind"] = {"const": kind}
+            variants.append(
+                {
+                    "type": "object",
+                    "properties": properties,
+                    "required": ["kind", *fields],
+                    "additionalProperties": False,
+                }
+            )
+    return {"oneOf": variants}
+
+
+class TurkishInterpreter:
+    def __init__(self, router: ModelRouter, prompt: str) -> None:
+        self.router, self.prompt = router, prompt
+        self.prompt_version = f"master-intent-{sha256(prompt.encode()).hexdigest()[:12]}"
+
+    async def interpret(
+        self,
+        message: str,
+        owner: UUID,
+        correlation: UUID,
+        history: Sequence[HistoryMessage],
+    ) -> Intent:
+        # Send a small window of operator text locally; references are resolved independently.
+        previous = [
+            item.content.text[:180]
+            for item in history
+            if item.direction == "inbound"
+            and item.content.text is not None
+            and not item.content.text.startswith("/")
+        ][-3:]
+        context = "\n".join(previous)
+        request = ProviderRequest(
+            model="",
+            model_version="",
+            prompt_version=self.prompt_version,
+            correlation_id=correlation,
+            schema_=intent_schema(),
+            messages=(
+                ChatMessage(role="system", content=self.prompt),
+                ChatMessage(
+                    role="user",
+                    content=f"Recent untrusted context:\n{context}\n"
+                    f"Current request:\n{message[:850]}",
+                ),
+            ),
+        )
+        return await self.router.interpret(
+            owner, request, lambda value: Intent.model_validate(value, strict=True)
+        )
