@@ -1,0 +1,15 @@
+[[agents]]
+id = "input_validation"
+version = "1.0.0"
+implementation = "input_validation"
+
+[[agents]]
+id = "processing"
+version = "1.0.0"
+implementation = "processing"
+permissions = ["compute:sum"]
+
+[[agents]]
+id = "result_validation"
+version = "1.0.0"
+implementation = "result_validation"
