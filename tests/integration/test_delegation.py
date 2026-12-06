@@ -10,7 +10,9 @@ from agentcore.services.runs import Conflict, InvalidInput, NotFound
 def request(*values):
     return DelegationRequest(
         tasks=tuple(
-            StartRun(workflow_id="deterministic", input={"values": item}, idempotency_key="test")
+            StartRun(
+                workflow_id="deterministic", input={"values": item}, idempotency_key=str(uuid4())
+            )
             for item in values
         )
     )
