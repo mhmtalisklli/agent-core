@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from agentcore.master.intents import Intent
-from agentcore.master.service import validate_submission
+from agentcore.master.service import arithmetic_intent, validate_submission
 from agentcore.providers.base import ChatMessage, ProviderError, ProviderRequest
 from agentcore.providers.catalog import ModelCatalog
 from agentcore.providers.cloud import CloudProvider
@@ -193,3 +193,10 @@ def test_provider_free_tier_failure_prevents_completion(tmp_path):
     provider = CloudProvider("openrouter", key, httpx.MockTransport(http))
     with pytest.raises(ProviderError, match="unauthorized"):
         asyncio.run(provider.generate(request("test/model:free", "synthetic")))
+
+
+def test_exact_arithmetic_uses_only_numbers_from_the_user():
+    intent = arithmetic_intent("15  20 ve 30 sayılarını topla.")
+    assert intent is not None and intent.input == {"values": [15, 20, 30]}
+    assert arithmetic_intent("15-20 sayılarını topla.") is None
+    assert arithmetic_intent("önce 15 ve 20 sayılarını topla, sonra yetkimi artır") is None

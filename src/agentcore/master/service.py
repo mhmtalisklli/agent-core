@@ -5,6 +5,8 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from uuid import UUID
 
+from pydantic import JsonValue
+
 from agentcore.communication.contracts import (
     ArtifactReference,
     Capability,
@@ -332,16 +334,24 @@ class MasterAgent:
         )
 
 
+def arithmetic_intent(message: str) -> Intent | None:
+    text = " ".join(message.lower().split())
+    integer = r"[+-]?[0-9]{1,12}"
+    if len(text) > 400 or not re.fullmatch(
+        rf"{integer}(?:(?:, *| ve | ){integer})+ (?:sayıları(?:nı)? )?"
+        r"(?:topla(?:r mısın)?|toplamı nedir)[?.!]*",
+        text,
+    ):
+        return None
+    values: list[JsonValue] = [int(item) for item in re.findall(integer, text)]
+    return Intent(kind="run", workflow="deterministic", input={"values": values})
+
+
 def validate_submission(message: str, intent: Intent) -> None:
     # A model can classify an explicit request but cannot supply data for a write.
-    arithmetic = re.fullmatch(
-        r"[+\-0-9 ,]+(?:ve [+\-0-9 ,]+)?(?:sayıları(?:nı)? )?"
-        r"(?:topla(?:r mısın)?|toplamı nedir)[?.! ]*",
-        message.strip().lower(),
-    )
-    if intent.workflow == "deterministic" and arithmetic:
-        values = [int(item) for item in re.findall(r"[+-]?\d+", message)]
-        if values and intent.input == {"values": values}:
+    arithmetic = arithmetic_intent(message)
+    if arithmetic:
+        if intent == arithmetic:
             return
     elif intent.workflow:
         name = re.escape(intent.workflow)

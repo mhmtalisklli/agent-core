@@ -35,7 +35,7 @@ from agentcore.communication.models import ActionRow, DeliveryRow
 from agentcore.communication.repository import CommunicationRepository
 from agentcore.contracts import RunStatus
 from agentcore.master.intents import Intent
-from agentcore.master.service import STATUS, CommandContext, MasterAgent
+from agentcore.master.service import STATUS, CommandContext, MasterAgent, arithmetic_intent
 from agentcore.observability.events import worker_event
 
 MAX_ATTEMPTS = 3
@@ -252,6 +252,10 @@ class CommunicationEngine:
             return False
         content = work.content
         interpreter = self.master.interpreter
+        if interpreter and content.text and not content.action_id:
+            explicit = arithmetic_intent(content.text)
+            if explicit is not None:
+                return self._finish_inbound(work, interpreted=True, intent=explicit)
         if (
             self._pool is not None
             and interpreter

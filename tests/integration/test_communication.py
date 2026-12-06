@@ -464,7 +464,7 @@ def test_model_inference_does_not_block_slash_delivery_and_rechecks_operator(ser
 
     engine = communication(service, harness, ready=lambda: True)
     engine.master.interpreter = Slow()
-    say(harness, "15, 20 ve 30 sayılarını topla.")
+    say(harness, 'deterministic akışını başlat {"values":[15,20,30]}')
     say(harness, "/start")
     with engine.start():
         try:

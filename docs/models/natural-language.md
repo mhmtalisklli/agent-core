@@ -2,7 +2,9 @@
 
 Use requests such as “Sistem ne durumda?”, “İlk üç ajanı göster”, “15, 20 ve 30
 sayılarını topla.”, “Son görev tamamlandı mı?” and “Bunun raporunu gönder.”
-Workflow writes require explicit, verifiable arguments in the original text. To start a
+Supported integer sums use a strict deterministic grammar and the same workflow
+permissions as explicit commands. Workflow writes require verifiable arguments in
+the original text. To start a
 named workflow with JSON, use for example `deterministic akışını başlat {"values":[1,2]}`.
 Votes, approval, rejection and cancellation use existing deterministic commands or buttons.
 Model output cannot add capabilities or choose an owner.
