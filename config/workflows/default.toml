@@ -1,0 +1,84 @@
+[[workflows]]
+id = "deterministic"
+version = "1.0.0"
+entrypoint = "input_validation"
+
+[[workflows.nodes]]
+id = "input_validation"
+agent = "input_validation"
+agent_version = "1.0.0"
+source = "run"
+next = "processing"
+
+[[workflows.nodes]]
+id = "processing"
+agent = "processing"
+agent_version = "1.0.0"
+next = "result_validation"
+
+[[workflows.nodes]]
+id = "result_validation"
+agent = "result_validation"
+agent_version = "1.0.0"
+terminal = true
+mapping = { values = "run.values", result = "previous" }
+
+[[workflows]]
+id = "approval"
+version = "1.0.0"
+entrypoint = "input_validation"
+
+[[workflows.nodes]]
+id = "input_validation"
+agent = "input_validation"
+agent_version = "1.0.0"
+source = "run"
+next = "approval"
+
+[[workflows.nodes]]
+id = "approval"
+kind = "approval"
+next = "processing"
+
+[[workflows.nodes]]
+id = "processing"
+agent = "processing"
+agent_version = "1.0.0"
+next = "result_validation"
+
+[[workflows.nodes]]
+id = "result_validation"
+agent = "result_validation"
+agent_version = "1.0.0"
+terminal = true
+mapping = { values = "run.values", result = "previous" }
+
+[[workflows]]
+id = "document"
+version = "1.0.0"
+entrypoint = "normalize_first"
+
+[[workflows.nodes]]
+id = "normalize_first"
+agent = "document_input"
+agent_version = "1.0.0"
+source = "run"
+next = "normalize_second"
+
+[[workflows.nodes]]
+id = "normalize_second"
+agent = "document_input"
+agent_version = "1.0.0"
+next = "analysis"
+
+[[workflows.nodes]]
+id = "analysis"
+agent = "document_analysis"
+agent_version = "1.0.0"
+next = "report"
+
+[[workflows.nodes]]
+id = "report"
+agent = "report_generation"
+agent_version = "1.0.0"
+terminal = true

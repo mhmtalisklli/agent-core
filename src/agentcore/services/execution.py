@@ -1,13 +1,13 @@
 import asyncio
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from agentcore.contracts import (
     AgentContext,
     AgentDefinition,
     AgentExecutionResult,
-    AgentOutput,
     AttemptStatus,
+    Payload,
     WorkflowRun,
 )
 from agentcore.observability.events import execution_event
@@ -41,29 +41,44 @@ class AgentExecutor:
     def execute(
         self,
         run: WorkflowRun,
+        node_id: str,
         definition: AgentDefinition,
-        previous: AgentOutput | None,
+        payload: Payload,
     ) -> AgentExecutionResult:
         with self.service.transaction() as repo:
-            attempts = repo.attempts(run.id, definition.id)
-            for attempt in attempts:
-                if attempt.status == AttemptStatus.SUCCEEDED:
-                    return AgentExecutionResult.model_validate(attempt.output)
-            index = max((attempt.attempt for attempt in attempts), default=0)
-            if attempts and attempts[-1].status == AttemptStatus.FAILED:
-                code = attempts[-1].error_code or "agent_error"
-                if code not in {"timeout", "provider_unavailable", "provider_rate_limited"}:
-                    raise ExecutionFailed(code)
+            self.service.assert_claim(repo, run)
+            attempts = repo.attempts(run.id, node_id)
+            latest = max(attempts, key=lambda item: item.attempt, default=None)
+            if latest and latest.status == AttemptStatus.SUCCEEDED:
+                return AgentExecutionResult.model_validate(latest.output)
+            if latest and not latest.retryable:
+                raise ExecutionFailed(latest.error_code or "retry_classification_unavailable")
+            index = latest.attempt if latest else 0
+            retry_at = latest.retry_at if latest else None
+            exhausted_code = (
+                latest.error_code if latest and latest.status == AttemptStatus.FAILED else None
+            ) or "attempt_budget_exhausted"
         context = AgentContext(
-            run_id=run.id, correlation_id=run.correlation_id, permissions=definition.permissions
+            run_id=run.id,
+            correlation_id=run.correlation_id,
+            permissions=definition.permissions,
+            provider=definition.provider,
+            prompt_version=definition.prompt_version,
         )
         agent = self.service.registry.implementation(definition)
+        schemas = self.service.registry.schemas
         for number in range(index + 1, definition.policy.max_attempts + 1):
+            while retry_at and (remaining := (retry_at - datetime.now(UTC)).total_seconds()) > 0:
+                with self.service.transaction() as repo:
+                    self.service.assert_claim(repo, run)
+                time.sleep(min(remaining, 0.1))
             with self.service.transaction() as repo:
+                self.service.assert_claim(repo, run)
                 repo.add_attempt(
                     AttemptRow(
                         run_id=run.id,
                         agent_id=definition.id,
+                        node_id=node_id,
                         attempt=number,
                         status=AttemptStatus.RUNNING,
                         started_at=datetime.now(UTC),
@@ -72,31 +87,39 @@ class AgentExecutor:
             started = time.monotonic()
             result = None
             error_code = None
-            retryable = False
+            retryable = None
             try:
+                data = schemas.validate(definition.input_schema, payload)
                 output = asyncio.run(
                     asyncio.wait_for(
-                        agent(context, run.input, previous),
+                        agent(context, data),
                         timeout=definition.policy.timeout_seconds,
                     )
                 )
-                if definition.id == "input_validation" and isinstance(output, AgentOutput):
-                    raise ValueError("Expected validated input")
-                if definition.id != "input_validation" and not isinstance(output, AgentOutput):
-                    raise ValueError("Expected structured agent output")
-                result = AgentExecutionResult(output=output)
+                result = AgentExecutionResult(
+                    output=schemas.validate(definition.output_schema, output)
+                )
             except Exception as error:
                 error_code, retryable = classify(error)
             duration = int((time.monotonic() - started) * 1000)
             status = AttemptStatus.SUCCEEDED if result else AttemptStatus.FAILED
+            finished = datetime.now(UTC)
+            retry_at = (
+                finished + timedelta(seconds=definition.policy.retry_delay_seconds)
+                if (retryable and number < definition.policy.max_attempts)
+                else None
+            )
             with self.service.transaction() as repo:
+                self.service.assert_claim(repo, run, allow_cancel=True)
                 row = next(
-                    item for item in repo.attempts(run.id, definition.id) if item.attempt == number
+                    item for item in repo.attempts(run.id, node_id) if item.attempt == number
                 )
                 row.status = status
                 row.error_code = error_code
+                row.retryable = retryable
+                row.retry_at = retry_at
                 row.duration_ms = duration
-                row.finished_at = datetime.now(UTC)
+                row.finished_at = finished
                 row.output = result.model_dump(mode="json") if result else None
             execution_event(
                 run_id=run.id,
@@ -104,6 +127,7 @@ class AgentExecutor:
                 workflow_id=run.workflow_id,
                 execution_status=status,
                 agent_id=definition.id,
+                node_id=node_id,
                 attempt=number,
                 duration_ms=duration,
                 error_code=error_code,
@@ -112,5 +136,4 @@ class AgentExecutor:
                 return result
             if not retryable or number == definition.policy.max_attempts:
                 raise ExecutionFailed(error_code or "agent_error")
-            time.sleep(definition.policy.retry_delay_seconds)
-        raise ExecutionFailed("attempt_budget_exhausted")
+        raise ExecutionFailed(exhausted_code)

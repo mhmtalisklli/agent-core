@@ -2,14 +2,41 @@
 id = "input_validation"
 version = "1.0.0"
 implementation = "input_validation"
+input_schema = "arithmetic.input@1"
+output_schema = "arithmetic.input@1"
 
 [[agents]]
 id = "processing"
 version = "1.0.0"
 implementation = "processing"
+input_schema = "arithmetic.input@1"
+output_schema = "arithmetic.output@1"
 permissions = ["compute:sum"]
 
 [[agents]]
 id = "result_validation"
 version = "1.0.0"
 implementation = "result_validation"
+input_schema = "arithmetic.check@1"
+output_schema = "arithmetic.output@1"
+
+[[agents]]
+id = "document_input"
+version = "1.0.0"
+implementation = "document_normalize"
+input_schema = "document.input@1"
+output_schema = "document.input@1"
+
+[[agents]]
+id = "document_analysis"
+version = "1.0.0"
+implementation = "document_analyze"
+input_schema = "document.input@1"
+output_schema = "document.analysis@1"
+
+[[agents]]
+id = "report_generation"
+version = "1.0.0"
+implementation = "document_report"
+input_schema = "document.analysis@1"
+output_schema = "document.report@1"

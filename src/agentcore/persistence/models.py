@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, String, Text
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -15,7 +15,9 @@ class RunRow(Base):
     __tablename__ = "workflow_runs"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('queued','running','waiting_for_approval','succeeded','failed','rejected')"
+            "status IN ('queued','running','waiting_for_approval','succeeded','failed',"
+            "'rejected','cancelled')",
+            name="workflow_runs_status_check",
         ),
     )
 
@@ -23,6 +25,9 @@ class RunRow(Base):
     correlation_id: Mapped[UUID]
     workflow_id: Mapped[str] = mapped_column(String(64))
     workflow_version: Mapped[str] = mapped_column(String(32))
+    workflow_definition: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    claim_id: Mapped[UUID | None]
+    cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     agent_definitions: Mapped[list[dict[str, Any]]] = mapped_column(JSONB)
     status: Mapped[str] = mapped_column(String(32), index=True)
     input: Mapped[dict[str, Any]] = mapped_column(JSONB)
@@ -38,10 +43,20 @@ class AttemptRow(Base):
     __table_args__ = (
         CheckConstraint("status IN ('running','succeeded','failed','interrupted')"),
         CheckConstraint("attempt > 0"),
+        Index(
+            "uq_execution_attempts_node_success",
+            "run_id",
+            "node_id",
+            unique=True,
+            postgresql_where=text("status = 'succeeded'"),
+        ),
     )
 
     run_id: Mapped[UUID] = mapped_column(ForeignKey("workflow_runs.id"), primary_key=True)
-    agent_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    agent_id: Mapped[str] = mapped_column(String(64))
+    node_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    retryable: Mapped[bool | None]
+    retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     attempt: Mapped[int] = mapped_column(primary_key=True)
     status: Mapped[str] = mapped_column(String(32))
     error_code: Mapped[str | None] = mapped_column(String(64))
@@ -74,4 +89,15 @@ class UsageRow(Base):
     id: Mapped[UUID] = mapped_column(primary_key=True)
     run_id: Mapped[UUID] = mapped_column(ForeignKey("workflow_runs.id"), index=True)
     metadata_json: Mapped[dict[str, Any]] = mapped_column("metadata", JSONB)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class RunEventRow(Base):
+    __tablename__ = "run_events"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    run_id: Mapped[UUID] = mapped_column(ForeignKey("workflow_runs.id"), index=True)
+    action: Mapped[str] = mapped_column(String(32))
+    actor: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(32))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

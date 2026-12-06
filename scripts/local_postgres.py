@@ -101,6 +101,48 @@ def provision() -> None:
             )
 
 
+def grant_runtime() -> None:
+    if not MARKER.exists() or control("status", check=False).returncode != 0:
+        raise SystemExit("Start the checkout-owned PostgreSQL cluster first")
+    from urllib.parse import urlsplit
+
+    role = "agentcore_runtime"
+    path = RUNTIME / "runtime.env"
+    if not path.exists():
+        with open(path, "x", opener=private_file) as stream:
+            stream.write(
+                f"AGENTCORE_DATABASE_URL=postgresql://{role}:{secrets.token_urlsafe(32)}"
+                f"@127.0.0.1:{PORT}/agentcore\n"
+            )
+    password = urlsplit(path.read_text().strip().partition("=")[2]).password
+    if not password:
+        raise SystemExit("Managed runtime credentials are unavailable")
+    with psycopg.connect(
+        host=str(SOCKET),
+        port=PORT,
+        user=ADMIN,
+        dbname="agentcore",
+        connect_timeout=5,
+    ) as conn:
+        if conn.execute("SELECT 1 FROM pg_roles WHERE rolname=%s", (role,)).fetchone() is None:
+            conn.execute(
+                sql.SQL("CREATE ROLE agentcore_runtime LOGIN PASSWORD {}").format(
+                    sql.Literal(password)
+                )
+            )
+        conn.execute("REVOKE TEMP ON DATABASE agentcore FROM PUBLIC")
+        conn.execute("GRANT CONNECT ON DATABASE agentcore TO agentcore_runtime")
+        conn.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+        conn.execute("GRANT USAGE ON SCHEMA public TO agentcore_runtime")
+        conn.execute(
+            "GRANT SELECT, INSERT, UPDATE ON workflow_runs, execution_attempts, approval_requests,"
+            " checkpoints, checkpoint_blobs, checkpoint_writes TO agentcore_runtime"
+        )
+        conn.execute("GRANT SELECT, INSERT ON run_events, provider_usage TO agentcore_runtime")
+        conn.execute("GRANT USAGE ON SEQUENCE run_events_id_seq TO agentcore_runtime")
+    print("Runtime grants applied. Source .agentcore/runtime.env after postgres.env.")
+
+
 def start() -> None:
     RUNTIME.mkdir(mode=0o700, exist_ok=True)
     SOCKET.mkdir(mode=0o700, exist_ok=True)
@@ -149,9 +191,12 @@ def start() -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["start", "stop"])
-    if parser.parse_args().command == "start":
+    parser.add_argument("command", choices=["start", "stop", "grant-runtime"])
+    command = parser.parse_args().command
+    if command == "start":
         start()
+    elif command == "grant-runtime":
+        grant_runtime()
     elif MARKER.exists() and control("status", check=False).returncode == 0:
         control("-m", "fast", "-w", "stop")
 

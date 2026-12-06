@@ -5,8 +5,10 @@ from uuid import uuid4
 import pytest
 from pydantic import SecretStr, ValidationError
 
-from agentcore.agents.registry import AgentRegistry, process
-from agentcore.contracts import AgentContext, AgentInput, RunStatus
+from agentcore.agents.registry import SchemaRegistry
+from agentcore.contracts import AgentContext, RunStatus
+from agentcore.examples.catalog import ArithmeticInput as AgentInput
+from agentcore.examples.catalog import load_agents, process
 from agentcore.providers.base import (
     MockLLMProvider,
     ProviderError,
@@ -40,29 +42,31 @@ def test_invalid_agent_input(values):
 
 
 def test_registry_validates_duplicates_and_activation(tmp_path):
-    registry = AgentRegistry.load(Path("config/agents/default.toml"))
-    assert len(registry.list()) == 3
+    registry = load_agents(Path("config/agents/default.toml"))
+    assert len(registry.list()) == 6
     assert registry.resolve("processing").permissions == {"compute:sum"}
     config = tmp_path / "agents.toml"
-    row = '[[agents]]\nid="processing"\nversion="1.0.0"\nimplementation="processing"\n'
+    row = (
+        '[[agents]]\nid="processing"\nversion="1.0.0"\nimplementation="processing"\n'
+        'input_schema="arithmetic.input@1"\noutput_schema="arithmetic.output@1"\n'
+    )
     config.write_text(row * 2)
     with pytest.raises(ValueError, match="Duplicate agent"):
-        AgentRegistry.load(config)
+        load_agents(config)
     config.write_text(row + "active=false\n")
-    with pytest.raises(ValueError, match="inactive"):
-        AgentRegistry.load(config).resolve("processing")
+    assert not load_agents(config).resolve("processing").active
     config.write_text(row.replace('implementation="processing"', 'implementation="unknown"'))
     with pytest.raises(ValueError, match="Unknown implementation"):
-        AgentRegistry.load(config)
+        load_agents(config)
 
 
 def test_deterministic_processing_and_permission():
     data = AgentInput(values=(1, 2, 3))
     context = AgentContext(run_id=uuid4(), correlation_id=uuid4(), permissions=frozenset())
     with pytest.raises(PermissionError):
-        asyncio.run(process(context, data, None))
+        asyncio.run(process(context, data))
     permitted = context.model_copy(update={"permissions": frozenset({"compute:sum"})})
-    assert asyncio.run(process(permitted, data, None)).model_dump() == {"total": 6, "count": 3}
+    assert asyncio.run(process(permitted, data)).model_dump() == {"total": 6, "count": 3}
 
 
 def test_valid_and_invalid_transitions():
@@ -83,3 +87,12 @@ def test_mock_provider_usage_and_error_classification():
         "provider_unauthorized",
         False,
     )
+
+
+def test_schema_registry():
+    schemas = SchemaRegistry([("example@1", AgentInput)])
+    assert schemas.validate("example@1", {"values": [4]}) == {"values": [4]}
+    with pytest.raises(ValueError, match="Duplicate schema"):
+        schemas.register("example@1", AgentInput)
+    with pytest.raises(ValueError, match="Unknown schema"):
+        schemas.resolve("example@2")

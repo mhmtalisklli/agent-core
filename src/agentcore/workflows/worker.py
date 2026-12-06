@@ -5,12 +5,12 @@ from time import monotonic
 import psycopg
 from langgraph.checkpoint.postgres import PostgresSaver
 from langsmith import tracing_context
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
 from agentcore.contracts import RunStatus
 from agentcore.observability.events import execution_event, worker_event
 from agentcore.services.execution import ExecutionFailed
-from agentcore.services.runs import RunService
+from agentcore.services.runs import CancellationRequested, ClaimLost, RunService
 from agentcore.settings import Settings
 from agentcore.workflows.graph import WorkflowEngine
 
@@ -26,22 +26,45 @@ class Worker:
     failed: Event = field(default_factory=Event)
 
     def run(self) -> None:
-        try:
-            with (
-                psycopg.connect(
-                    self.settings.database_url.get_secret_value(),
-                    autocommit=True,
-                    connect_timeout=5,
-                ) as lock_connection,
-                PostgresSaver.from_conn_string(self.settings.checkpoint_dsn) as saver,
-            ):
-                granted = lock_connection.execute(
-                    "SELECT pg_try_advisory_lock(%s)", (WORKER_LOCK,)
-                ).fetchone()
-                if not granted or not granted[0]:
-                    worker_event("worker_lock_unavailable")
+        failures = 0
+        while not self.stop.is_set():
+            started = monotonic()
+            try:
+                self._session()
+                failures = 0
+            except (psycopg.OperationalError, DBAPIError, ClaimLost) as error:
+                if isinstance(error, DBAPIError) and not (
+                    error.connection_invalidated or isinstance(error.orig, psycopg.OperationalError)
+                ):
+                    worker_event("worker_database_failure")
                     self.failed.set()
                     return
+                failures = 1 if monotonic() - started >= 30 else failures + 1
+                worker_event("worker_connection_interrupted")
+                if failures >= 5:
+                    self.failed.set()
+                    return
+            except Exception:
+                worker_event("worker_unavailable")
+                self.failed.set()
+                return
+            finally:
+                self.ready.clear()
+            self.stop.wait(max(0.1, min(2.0, self.settings.poll_seconds * 2**failures)))
+
+    def _session(self) -> None:
+        with psycopg.connect(
+            self.settings.database_url.get_secret_value(),
+            autocommit=True,
+            connect_timeout=5,
+        ) as lock_connection:
+            granted = lock_connection.execute(
+                "SELECT pg_try_advisory_lock(%s)",
+                (WORKER_LOCK,),
+            ).fetchone()
+            if not granted or not granted[0]:
+                return
+            with PostgresSaver.from_conn_string(self.settings.checkpoint_dsn) as saver:
                 self.service.ready()
                 saver.get_tuple({"configurable": {"thread_id": "readiness-probe"}})
                 self.service.reconcile()
@@ -58,25 +81,23 @@ class Worker:
                     try:
                         with tracing_context(enabled=False):
                             status, output = engine.execute(run)
-                    except (psycopg.Error, SQLAlchemyError):
+                    except (psycopg.Error, SQLAlchemyError, ClaimLost):
                         raise
+                    except CancellationRequested:
+                        status, output = RunStatus.CANCELLED, None
                     except Exception as error:
-                        output = None
-                        status = RunStatus.FAILED
+                        status, output = RunStatus.FAILED, None
                         error_code = (
                             error.code if isinstance(error, ExecutionFailed) else "workflow_error"
                         )
-                    self.service.settle(run.id, status, output=output, error_code=error_code)
+                    lock_connection.execute("SELECT 1")
+                    self.service.settle(run, status, output=output, error_code=error_code)
+                    finished = self.service.get(run.id)
                     execution_event(
                         run_id=run.id,
                         correlation_id=run.correlation_id,
                         workflow_id=run.workflow_id,
-                        execution_status=status,
+                        execution_status=finished.status,
                         duration_ms=int((monotonic() - start) * 1000),
-                        error_code=error_code,
+                        error_code=finished.error_code,
                     )
-        except Exception:
-            worker_event("worker_unavailable")
-            self.failed.set()
-        finally:
-            self.ready.clear()

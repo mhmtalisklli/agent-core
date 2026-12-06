@@ -8,9 +8,10 @@ from psycopg.conninfo import conninfo_to_dict
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from agentcore.agents.registry import AgentRegistry
+from agentcore.examples.catalog import load_agents
 from agentcore.services.runs import RunService
 from agentcore.settings import Settings
+from agentcore.workflows.registry import WorkflowRegistry
 
 
 @pytest.fixture(scope="session")
@@ -37,6 +38,9 @@ def settings():
 def service(settings):
     engine = create_engine(settings.sqlalchemy_url, hide_parameters=True)
     try:
-        yield RunService(sessionmaker(engine), AgentRegistry.load(settings.agent_config))
+        agents = load_agents(settings.agent_config)
+        yield RunService(
+            sessionmaker(engine), agents, WorkflowRegistry.load(settings.workflow_config, agents)
+        )
     finally:
         engine.dispose()

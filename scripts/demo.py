@@ -28,7 +28,7 @@ def poll(client: httpx.Client, run_id: str) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("workflow", choices=["deterministic", "approval"])
+    parser.add_argument("workflow", choices=["deterministic", "approval", "document"])
     parser.add_argument("--url", default="http://127.0.0.1:8000")
     parser.add_argument("--decide", nargs=2, metavar=("RUN_ID", "APPROVAL_ID"))
     args = parser.parse_args()
@@ -58,7 +58,11 @@ def main() -> None:
                 RUNS,
                 json={
                     "workflow_id": args.workflow,
-                    "input": {"values": [1, 2, 4]},
+                    "input": (
+                        {"text": "Alpha   beta alpha"}
+                        if args.workflow == "document"
+                        else {"values": [1, 2, 4]}
+                    ),
                     "idempotency_key": str(uuid4()),
                 },
             )

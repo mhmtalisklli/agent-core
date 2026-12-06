@@ -14,6 +14,8 @@ class Settings(BaseSettings):
     operator_token: SecretStr
     checkpoint_database_url: SecretStr | None = None
     agent_config: Path = Path("config/agents/default.toml")
+    workflow_config: Path = Path("config/workflows/default.toml")
+    retention_days: int = Field(default=30, ge=1, le=3650)
     presentation_timezone: str = "UTC"
     poll_seconds: float = Field(default=0.2, gt=0, le=10)
 

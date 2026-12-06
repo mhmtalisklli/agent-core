@@ -14,32 +14,36 @@ from sqlalchemy import create_engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
-from agentcore.agents.registry import AgentRegistry
 from agentcore.contracts import (
     AgentDefinition,
     ApprovalDecision,
     ApprovalRequest,
     Contract,
     ExecutionAttempt,
+    RetentionCandidate,
+    RunEvent,
     StartRun,
     WorkflowRun,
 )
+from agentcore.examples.catalog import load_agents
 from agentcore.security.auth import authorize
-from agentcore.services.runs import Conflict, NotFound, RunService
+from agentcore.services.runs import Conflict, InvalidInput, NotFound, RunService
 from agentcore.settings import Settings
+from agentcore.workflows.registry import WorkflowRegistry
 from agentcore.workflows.worker import Worker
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()  # type: ignore[call-arg]
-    registry = AgentRegistry.load(settings.agent_config)
+    registry = load_agents(settings.agent_config)
+    workflows = WorkflowRegistry.load(settings.workflow_config, registry)
     engine = create_engine(
         settings.sqlalchemy_url,
         pool_pre_ping=True,
         hide_parameters=True,
         connect_args={"options": "-c timezone=UTC", "connect_timeout": 5},
     )
-    service = RunService(sessionmaker(engine), registry)
+    service = RunService(sessionmaker(engine), registry, workflows)
     worker = Worker(settings, service)
     timezone = ZoneInfo(settings.presentation_timezone)
 
@@ -77,6 +81,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.add_exception_handler(NotFound, domain_error(404))
     app.add_exception_handler(Conflict, domain_error(409))
+    app.add_exception_handler(InvalidInput, domain_error(422))
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_: Request, error: RequestValidationError) -> JSONResponse:
@@ -131,5 +136,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         actor: Annotated[str, Depends(operator)],
     ) -> ApprovalRequest:
         return present(service.decide(approval_id, decision, actor))
+
+    @app.post("/api/v1/workflows/runs/{run_id}/cancel", status_code=202)
+    def cancel(
+        run_id: UUID,
+        actor: Annotated[str, Depends(operator)],
+    ) -> WorkflowRun:
+        return present(service.cancel(run_id, actor))
+
+    @app.get("/api/v1/workflows/runs/{run_id}/events", dependencies=protected)
+    def events(run_id: UUID) -> list[RunEvent]:
+        return [present(event) for event in service.events(run_id)]
+
+    @app.get("/api/v1/retention/preview", dependencies=protected)
+    def retention() -> list[RetentionCandidate]:
+        return [present(candidate) for candidate in service.retention(settings.retention_days)]
 
     return app

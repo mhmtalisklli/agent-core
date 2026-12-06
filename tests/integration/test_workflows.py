@@ -11,7 +11,6 @@ from sqlalchemy import select
 
 from agentcore.api.app import create_app
 from agentcore.contracts import (
-    AgentInput,
     AttemptStatus,
     ExecutionPolicy,
     RunStatus,
@@ -75,7 +74,7 @@ def test_http_deterministic_workflow_and_validation(settings):
     with TestClient(create_app(settings), headers=headers(settings)) as client:
         wait_until(lambda: client.get("/ready").status_code == 200)
         assert client.get("/health").json() == {"status": "ok"}
-        assert len(client.get("/api/v1/agents").json()) == 3
+        assert len(client.get("/api/v1/agents").json()) == 6
         key = str(uuid4())
         run_id = submit(client, key=key)
         assert submit(client, key=key) == run_id
@@ -145,29 +144,30 @@ def test_approval_resumes_after_restart(settings, approved, terminal):
 
 def test_concurrent_submission_is_idempotent(service):
     data = StartRun(
-        workflow_id="deterministic", input=AgentInput(values=(1,)), idempotency_key=str(uuid4())
+        workflow_id="deterministic", input={"values": [1]}, idempotency_key=str(uuid4())
     )
     with ThreadPoolExecutor(max_workers=4) as pool:
         runs = list(pool.map(lambda _: service.submit(data), range(4)))
     assert len({run.id for run in runs}) == 1
     with pytest.raises(Conflict):
-        service.submit(data.model_copy(update={"input": AgentInput(values=(2,))}))
-    assert service.claim().id == runs[0].id
-    service.settle(runs[0].id, RunStatus.FAILED, error_code="test_cleanup")
+        service.submit(data.model_copy(update={"input": {"values": [2]}}))
+    claimed = service.claim()
+    assert claimed.id == runs[0].id
+    service.settle(claimed, RunStatus.FAILED, error_code="test_cleanup")
 
 
 def test_reconcile_interrupted_worker(settings, service):
     run = service.submit(
-        StartRun(
-            workflow_id="deterministic", input=AgentInput(values=(7,)), idempotency_key=str(uuid4())
-        )
+        StartRun(workflow_id="deterministic", input={"values": [7]}, idempotency_key=str(uuid4()))
     )
-    assert service.claim().id == run.id
+    claimed = service.claim()
+    assert claimed.id == run.id
     with service.transaction() as repo:
         repo.add_attempt(
             AttemptRow(
                 run_id=run.id,
                 agent_id="input_validation",
+                node_id="input_validation",
                 attempt=1,
                 status=AttemptStatus.RUNNING,
                 started_at=datetime.now(UTC),
@@ -191,17 +191,16 @@ def test_reconcile_interrupted_worker(settings, service):
 )
 def test_attempt_policies(service, monkeypatch, capsys, failure, code, count):
     run = service.submit(
-        StartRun(
-            workflow_id="deterministic", input=AgentInput(values=(3,)), idempotency_key=str(uuid4())
-        )
+        StartRun(workflow_id="deterministic", input={"values": [3]}, idempotency_key=str(uuid4()))
     )
-    assert service.claim().id == run.id
+    claimed = service.claim()
+    assert claimed.id == run.id
     definition = service.registry.resolve("processing").model_copy(
         update={"policy": ExecutionPolicy(timeout_seconds=0.01, retry_delay_seconds=0)}
     )
     sentinel = "exception-contained-private-value"
 
-    async def fail(context, data, previous):
+    async def fail(context, data):
         if failure == "timeout":
             await asyncio.sleep(10)
         if failure == "permission":
@@ -213,7 +212,7 @@ def test_attempt_policies(service, monkeypatch, capsys, failure, code, count):
 
     monkeypatch.setattr(handler, "stream", __import__("sys").stderr)
     with pytest.raises(ExecutionFailed, match=code):
-        AgentExecutor(service).execute(run, definition, None)
+        AgentExecutor(service).execute(claimed, "processing", definition, claimed.input)
     attempts = service.attempts(run.id)
     assert len(attempts) == count
     assert {attempt.error_code for attempt in attempts} == {code}
@@ -221,14 +220,12 @@ def test_attempt_policies(service, monkeypatch, capsys, failure, code, count):
     assert sentinel not in logs
     assert all(json.loads(line)["error_code"] == code for line in logs.splitlines())
     assert len(logs.splitlines()) == count
-    service.settle(run.id, RunStatus.FAILED, error_code=code)
+    service.settle(claimed, RunStatus.FAILED, error_code=code)
 
 
 def test_mock_usage_persists_unknown_tokens(service):
     run = service.submit(
-        StartRun(
-            workflow_id="deterministic", input=AgentInput(values=(5,)), idempotency_key=str(uuid4())
-        )
+        StartRun(workflow_id="deterministic", input={"values": [5]}, idempotency_key=str(uuid4()))
     )
     request = ProviderRequest(model="mock", model_version="1", prompt="sample", prompt_version="2")
     usage = asyncio.run(MockLLMProvider().generate(request)).usage
@@ -238,8 +235,9 @@ def test_mock_usage_persists_unknown_tokens(service):
         assert row.metadata_json["input_tokens"] is None
         assert row.metadata_json["api_cost_usd"] == 0
         assert row.metadata_json["prompt_version"] == "2"
-    assert service.claim().id == run.id
-    service.settle(run.id, RunStatus.FAILED, error_code="test_cleanup")
+    claimed = service.claim()
+    assert claimed.id == run.id
+    service.settle(claimed, RunStatus.FAILED, error_code="test_cleanup")
 
 
 def test_api_presents_configured_timezone_without_changing_storage(settings, service):
