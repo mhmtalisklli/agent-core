@@ -83,6 +83,12 @@ Load the dedicated `AGENTCORE_TEST_DATABASE_URL` before running PostgreSQL tests
 verify the database and role names before applying migrations. They retain their generated rows
 inside the dedicated test database and skip when no test URL is provided.
 
+For the optional local runtime-role regression check, first run the integration suite to
+initialize the test schema, then run
+`uv run --locked python scripts/local_postgres.py grant-runtime --test` and source
+`.agentcore/test-runtime.env` with exported variables. CI provisions the restricted test
+login and runs this check automatically.
+
 See the [architecture overview](docs/architecture/overview.md),
 [ADRs](docs/adr/), and [TASK-002 scope](docs/tasks/TASK-002.md).
 

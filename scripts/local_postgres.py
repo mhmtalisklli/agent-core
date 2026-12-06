@@ -10,6 +10,8 @@ from pathlib import Path
 import psycopg
 from psycopg import sql
 
+from agentcore.persistence.permissions import grant_runtime_permissions
+
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / ".agentcore"
 DATA = RUNTIME / "postgres"
@@ -101,18 +103,20 @@ def provision() -> None:
             )
 
 
-def grant_runtime() -> None:
+def grant_runtime(*, test: bool) -> None:
     if not MARKER.exists() or control("status", check=False).returncode != 0:
         raise SystemExit("Start the checkout-owned PostgreSQL cluster first")
     from urllib.parse import urlsplit
 
-    role = "agentcore_runtime"
-    path = RUNTIME / "runtime.env"
+    database = "agentcore_test" if test else "agentcore"
+    role = f"{database}_runtime"
+    path = RUNTIME / ("test-runtime.env" if test else "runtime.env")
+    key = "AGENTCORE_TEST_RUNTIME_DATABASE_URL" if test else "AGENTCORE_DATABASE_URL"
     if not path.exists():
         with open(path, "x", opener=private_file) as stream:
             stream.write(
-                f"AGENTCORE_DATABASE_URL=postgresql://{role}:{secrets.token_urlsafe(32)}"
-                f"@127.0.0.1:{PORT}/agentcore\n"
+                f"{key}=postgresql://{role}:{secrets.token_urlsafe(32)}"
+                f"@127.0.0.1:{PORT}/{database}\n"
             )
     password = urlsplit(path.read_text().strip().partition("=")[2]).password
     if not password:
@@ -121,26 +125,18 @@ def grant_runtime() -> None:
         host=str(SOCKET),
         port=PORT,
         user=ADMIN,
-        dbname="agentcore",
+        dbname=database,
         connect_timeout=5,
     ) as conn:
         if conn.execute("SELECT 1 FROM pg_roles WHERE rolname=%s", (role,)).fetchone() is None:
             conn.execute(
-                sql.SQL("CREATE ROLE agentcore_runtime LOGIN PASSWORD {}").format(
-                    sql.Literal(password)
+                sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
+                    sql.Identifier(role),
+                    sql.Literal(password),
                 )
             )
-        conn.execute("REVOKE TEMP ON DATABASE agentcore FROM PUBLIC")
-        conn.execute("GRANT CONNECT ON DATABASE agentcore TO agentcore_runtime")
-        conn.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
-        conn.execute("GRANT USAGE ON SCHEMA public TO agentcore_runtime")
-        conn.execute(
-            "GRANT SELECT, INSERT, UPDATE ON workflow_runs, execution_attempts, approval_requests,"
-            " checkpoints, checkpoint_blobs, checkpoint_writes TO agentcore_runtime"
-        )
-        conn.execute("GRANT SELECT, INSERT ON run_events, provider_usage TO agentcore_runtime")
-        conn.execute("GRANT USAGE ON SEQUENCE run_events_id_seq TO agentcore_runtime")
-    print("Runtime grants applied. Source .agentcore/runtime.env after postgres.env.")
+        grant_runtime_permissions(conn, database, role)
+    print(f"Runtime grants applied. Source .agentcore/{path.name} after postgres.env.")
 
 
 def start() -> None:
@@ -192,11 +188,13 @@ def start() -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["start", "stop", "grant-runtime"])
-    command = parser.parse_args().command
+    parser.add_argument("--test", action="store_true", help="Grant privileges in the test database")
+    options = parser.parse_args()
+    command = options.command
     if command == "start":
         start()
     elif command == "grant-runtime":
-        grant_runtime()
+        grant_runtime(test=options.test)
     elif MARKER.exists() and control("status", check=False).returncode == 0:
         control("-m", "fast", "-w", "stop")
 

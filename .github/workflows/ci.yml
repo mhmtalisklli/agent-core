@@ -22,6 +22,7 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       AGENTCORE_TEST_DATABASE_URL: postgresql://agentcore_test@127.0.0.1:5432/agentcore_test
+      AGENTCORE_TEST_RUNTIME_DATABASE_URL: postgresql://agentcore_test_runtime@127.0.0.1:5432/agentcore_test
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,6 +40,7 @@ jobs:
         run: |
           docker exec "${{ job.services.postgres.id }}" psql -v ON_ERROR_STOP=1 -U postgres \
             -c 'CREATE ROLE agentcore_test LOGIN' \
+            -c 'CREATE ROLE agentcore_test_runtime LOGIN' \
             -c 'CREATE DATABASE agentcore_test OWNER agentcore_test' \
             -c 'REVOKE CONNECT ON DATABASE agentcore_test FROM PUBLIC'
       - run: uv run --locked pytest tests/integration -q -rs
