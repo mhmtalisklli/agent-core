@@ -1,0 +1,403 @@
+import hashlib
+import json
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
+
+from sqlalchemy import Engine, text
+from sqlalchemy.orm import Session, sessionmaker
+
+from agentcore.communication.contracts import (
+    ActionButton,
+    Capability,
+    CommunicationAccount,
+    CommunicationProvider,
+    Conversation,
+    DeliveryOutcome,
+    DeliveryStatus,
+    HistoryMessage,
+    InboxStatus,
+    InteractiveAction,
+    MessageContent,
+    MessageDeliveryResult,
+    NotificationIntent,
+    NotificationPriority,
+    OperatorBinding,
+    OperatorIdentity,
+    OutboundMessage,
+)
+from agentcore.communication.models import ActionRow, DeliveryRow
+from agentcore.communication.repository import CommunicationRepository
+from agentcore.contracts import RunStatus
+from agentcore.master.service import STATUS, CommandContext, MasterAgent
+from agentcore.observability.events import worker_event
+
+MAX_ATTEMPTS = 3
+BATCH_SIZE = 20
+
+
+@dataclass(frozen=True)
+class InboxWork:
+    claim: UUID
+    context: CommandContext
+    content: MessageContent
+    preference: NotificationPriority
+    action: InteractiveAction | None
+
+
+class CommunicationEngine:
+    _connection_check: Callable[[], object]
+
+    def __init__(
+        self,
+        database: Engine,
+        provider: CommunicationProvider,
+        master: MasterAgent,
+        *,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        send_interval: timedelta = timedelta(milliseconds=250),
+    ) -> None:
+        if send_interval < timedelta(0):
+            raise ValueError("send_interval must be nonnegative")
+        self.database = database
+        self.sessions = sessionmaker(database)
+        self.provider = provider
+        self.master = master
+        self.clock = clock
+        self.send_interval = send_interval
+        self.account_id = provider.account.id
+        self._running = False
+
+    @contextmanager
+    def _transaction(self) -> Iterator[CommunicationRepository]:
+        with self.sessions.begin() as session:
+            yield CommunicationRepository(session)
+
+    @contextmanager
+    def start(self) -> Iterator[None]:
+        """Acquire the polling, processing and delivery session for this account."""
+        if self._running:
+            raise RuntimeError("Communication engine is already running")
+        lock_key = int.from_bytes(
+            hashlib.blake2b(
+                self.account_id.bytes, digest_size=8, person=b"agentcore.comm"
+            ).digest(),
+            byteorder="big",
+            signed=True,
+        )
+        with self.database.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            if not connection.scalar(text("SELECT pg_try_advisory_lock(:key)"), {"key": lock_key}):
+                raise RuntimeError("Communication account is already in use")
+            try:
+                with self._transaction() as repo:
+                    account = repo.account(self.account_id)
+                    expected = self.provider.account
+                    if account is None or (account.provider, account.external_id) != (
+                        expected.provider,
+                        expected.external_id,
+                    ):
+                        raise ValueError("Communication account is not provisioned")
+                    repo.recover(self.account_id, self.clock(), MAX_ATTEMPTS)
+                self._running = True
+                self._connection_check = lambda: connection.scalar(text("SELECT 1"))
+                yield
+            finally:
+                self._running = False
+                try:
+                    connection.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": lock_key})
+                except Exception:
+                    connection.invalidate()
+                    raise
+
+    def _guard(self) -> None:
+        if not self._running:
+            raise RuntimeError("Start the communication engine before processing messages")
+        self._connection_check()
+
+    def poll(self) -> int:
+        self._guard()
+        with self._transaction() as repo:
+            account = repo.account(self.account_id)
+            assert account is not None
+            cursor = account.cursor
+        batch = self.provider.receive(cursor, BATCH_SIZE)
+        accepted = 0
+        for message in batch[:BATCH_SIZE]:
+            if message.account_id != self.account_id or message.received_at.utcoffset() is None:
+                raise ValueError("Transport returned invalid envelope metadata")
+            self._guard()
+            with self._transaction() as repo:
+                account = repo.account(self.account_id, lock=True)
+                assert account is not None
+                if account.cursor != cursor:
+                    raise RuntimeError("Communication cursor changed during polling")
+                repo.ingest(message, self.clock())
+                account.cursor = cursor = message.cursor
+                accepted += 1
+        return accepted
+
+    def history(
+        self,
+        conversation_id: UUID,
+        operator_id: UUID,
+        *,
+        before: int | None = None,
+        limit: int = 20,
+    ) -> list[HistoryMessage]:
+        if not 1 <= limit <= 50:
+            raise ValueError("History page size must be between 1 and 50")
+        with self._transaction() as repo:
+            identity = repo.identity(conversation_id)
+            if not identity or identity[0].operator_id != operator_id:
+                raise PermissionError("Conversation access denied")
+            return repo.history(conversation_id, before=before, limit=limit)
+
+    def _claim_inbound(self) -> InboxWork | None:
+        now = self.clock()
+        with self._transaction() as repo:
+            row = repo.claim(self.account_id, InboxStatus.RECEIVED, now)
+            if row is None:
+                return None
+            identity = repo.identity(row.conversation_id) if row.conversation_id else None
+            if identity is None:
+                row.status, row.content = InboxStatus.REJECTED, None
+                return None
+            conversation, operator = identity
+            content = MessageContent.model_validate(row.content)
+            action = repo.action(content.action_id) if content.action_id else None
+            claim = uuid4()
+            row.status, row.claim_id = InboxStatus.PROCESSING, claim
+            row.attempts += 1
+            context = CommandContext(
+                operator=OperatorIdentity.model_validate(operator),
+                conversation=Conversation.model_validate(conversation),
+                inbox_id=row.id,
+                correlation_id=row.correlation_id,
+                now=now,
+                recent=tuple(repo.history(conversation.id, before=row.sequence, limit=12)),
+            )
+            return InboxWork(
+                claim,
+                context,
+                content,
+                repo.preference(operator.id),
+                InteractiveAction.model_validate(action) if action else None,
+            )
+
+    def process_next(self) -> bool:
+        self._guard()
+        work = self._claim_inbound()
+        if work is None:
+            return False
+        context = work.context
+        try:
+            reply = self.master.handle(context, work.content, work.preference, work.action)
+        except Exception:
+            worker_event("communication_command_error")
+            self._guard()
+            with self._transaction() as repo:
+                row = repo.message(context.inbox_id)
+                if row is not None and row.claim_id == work.claim:
+                    row.status = (
+                        InboxStatus.FAILED if row.attempts >= MAX_ATTEMPTS else InboxStatus.RECEIVED
+                    )
+                    row.claim_id = None
+                    row.retry_at = self.clock() + timedelta(seconds=2**row.attempts)
+            return True
+        self._guard()
+        with self._transaction() as repo:
+            row = repo.message(context.inbox_id)
+            if row is None or row.claim_id != work.claim:
+                return False
+            if repo.identity(context.conversation.id) is None:
+                row.status, row.content, row.claim_id = InboxStatus.REJECTED, None, None
+                return True
+            if reply.preference is not None:
+                repo.set_preference(context.operator.id, reply.preference)
+            row.status, row.claim_id, row.run_id = InboxStatus.PROCESSED, None, reply.run_id
+            repo.enqueue(
+                self.account_id,
+                NotificationIntent(
+                    event_key=f"reply:{row.id}",
+                    conversation_id=context.conversation.id,
+                    correlation_id=context.correlation_id,
+                    priority=NotificationPriority.NORMAL,
+                    content=reply.content(),
+                    required_capability=reply.required_capability,
+                    run_id=reply.run_id,
+                ),
+                self.clock(),
+            )
+        return True
+
+    def project_notifications(self) -> int:
+        self._guard()
+        now = self.clock()
+        with self._transaction() as repo:
+            events = repo.notification_events(self.account_id)
+            for event, run, conversation, approval in events:
+                status = RunStatus(event.status)
+                waiting = status == RunStatus.WAITING
+                priority = (
+                    NotificationPriority.HIGH
+                    if waiting or status == RunStatus.FAILED
+                    else NotificationPriority.NORMAL
+                )
+                identity = repo.identity(conversation.id)
+                caps = set(identity[1].capabilities) if identity else set()
+                capability = Capability.APPROVALS if waiting else Capability.RUNS
+                allowed = capability in caps
+                stale = waiting and (approval is None or run.status != RunStatus.WAITING)
+                suppressed = (
+                    not allowed or stale or priority < repo.preference(conversation.operator_id)
+                )
+                buttons = []
+                if waiting and approval and not suppressed and Capability.DECIDE in caps:
+                    for approved, label in ((True, "Onayla"), (False, "Reddet")):
+                        action_id = uuid4()
+                        repo.add_action(
+                            ActionRow(
+                                id=action_id,
+                                operator_id=conversation.operator_id,
+                                conversation_id=conversation.id,
+                                approval_id=approval.id,
+                                run_id=run.id,
+                                approved=approved,
+                                expires_at=now + timedelta(minutes=15),
+                            )
+                        )
+                        buttons.append(ActionButton(id=action_id, label=label))
+                details = f"{run.workflow_id} · {run.id} · {STATUS[status]}"
+                if run.error_code and status == RunStatus.FAILED:
+                    details += f" · hata kodu: {run.error_code}"
+                if status == RunStatus.SUCCEEDED and run.output is not None:
+                    details += "\nSonuç: " + json.dumps(run.output, ensure_ascii=False)
+                if waiting and approval:
+                    details += f" · onay: {approval.id}"
+                repo.enqueue(
+                    self.account_id,
+                    NotificationIntent(
+                        event_key=f"event:{event.id}",
+                        conversation_id=conversation.id,
+                        correlation_id=run.correlation_id,
+                        priority=priority,
+                        run_id=run.id,
+                        content=MessageContent(text=details[:4000], actions=tuple(buttons)),
+                        required_capability=capability,
+                    ),
+                    now,
+                    suppressed=suppressed,
+                )
+            errors = repo.operational_errors(self.account_id)
+            for row in errors:
+                assert row.conversation_id is not None
+                identity = repo.identity(row.conversation_id)
+                priority = NotificationPriority.HIGH
+                suppressed = (
+                    identity is None
+                    or Capability.STATUS not in identity[1].capabilities
+                    or priority < repo.preference(identity[0].operator_id)
+                )
+                repo.enqueue(
+                    self.account_id,
+                    NotificationIntent(
+                        event_key=f"operational:{row.id}",
+                        conversation_id=row.conversation_id,
+                        correlation_id=row.correlation_id,
+                        priority=priority,
+                        content=MessageContent(
+                            text="Bir komut, yeniden denemelerden sonra işlenemedi."
+                        ),
+                        required_capability=Capability.STATUS,
+                    ),
+                    now,
+                    suppressed=suppressed,
+                )
+        return len(events) + len(errors)
+
+    def _claim_delivery(self) -> tuple[UUID, OutboundMessage] | None:
+        now = self.clock()
+        with self._transaction() as repo:
+            account = repo.account(self.account_id, lock=True)
+            if account is None or account.next_send_at and account.next_send_at > now:
+                return None
+            row = repo.claim(self.account_id, DeliveryStatus.PENDING, now)
+            if row is None:
+                return None
+            identity = repo.identity(row.conversation_id) if row.conversation_id else None
+            if (
+                identity is None
+                or identity[0].account_id != self.account_id
+                or row.required_capability
+                and row.required_capability not in identity[1].capabilities
+            ):
+                row.status, row.content = DeliveryStatus.SUPPRESSED, None
+                return None
+            conversation, _ = identity
+            claim = uuid4()
+            row.status, row.claim_id = DeliveryStatus.SENDING, claim
+            row.attempts += 1
+            account.next_send_at = now + self.send_interval
+            repo.add_delivery(DeliveryRow(message_id=row.id, number=row.attempts, started_at=now))
+            return claim, OutboundMessage(
+                id=row.id,
+                account_id=self.account_id,
+                conversation_id=conversation.id,
+                correlation_id=row.correlation_id,
+                recipient_id=conversation.recipient_id,
+                created_at=row.created_at,
+                content=MessageContent.model_validate(row.content),
+            )
+
+    def deliver_next(self) -> bool:
+        self._guard()
+        work = self._claim_delivery()
+        if work is None:
+            return False
+        claim, message = work
+        try:
+            result = self.provider.deliver(message)
+        except Exception:
+            worker_event("communication_delivery_unconfirmed")
+            result = MessageDeliveryResult(outcome=DeliveryOutcome.AMBIGUOUS)
+        self._guard()
+        with self._transaction() as repo:
+            row = repo.message(message.id)
+            if row is None or row.claim_id != claim:
+                return False
+            attempt = repo.delivery(row.id, row.attempts)
+            assert attempt is not None
+            now = self.clock()
+            attempt.finished_at, attempt.outcome = now, result.outcome
+            row.claim_id = None
+            if result.outcome == DeliveryOutcome.ACCEPTED:
+                row.status, row.external_delivery_id = DeliveryStatus.SENT, result.external_id
+            elif result.outcome == DeliveryOutcome.AMBIGUOUS:
+                row.status = DeliveryStatus.UNKNOWN
+            elif result.outcome == DeliveryOutcome.TEMPORARY and row.attempts < MAX_ATTEMPTS:
+                row.status = DeliveryStatus.PENDING
+                row.retry_at = now + timedelta(
+                    seconds=max(2**row.attempts, result.retry_after_seconds or 0)
+                )
+            else:
+                row.status = DeliveryStatus.FAILED
+            if result.retry_after_seconds is not None:
+                account = repo.account(self.account_id, lock=True)
+                if account is not None:
+                    deadline = now + timedelta(seconds=result.retry_after_seconds)
+                    account.next_send_at = max(account.next_send_at or now, deadline)
+        return True
+
+
+def provision_operator(
+    sessions: sessionmaker[Session],
+    account: CommunicationAccount,
+    operator: OperatorIdentity,
+    binding: OperatorBinding,
+) -> None:
+    if account.id != binding.account_id or operator.id != binding.operator_id:
+        raise ValueError("Binding must reference the provisioned account and operator")
+    with sessions.begin() as session:
+        CommunicationRepository(session).provision(account, operator, binding, datetime.now(UTC))

@@ -131,6 +131,7 @@ class StartRun(Contract):
 
 class WorkflowRun(Contract):
     id: UUID
+    owner_id: UUID | None = Field(default=None, exclude=True)
     correlation_id: UUID
     workflow_id: str
     workflow_version: str

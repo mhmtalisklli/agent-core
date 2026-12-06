@@ -106,11 +106,13 @@ class RunService:
         *,
         actor: str = "local-operator",
         correlation_id: UUID | None = None,
+        owner_id: UUID | None = None,
+        origin_ref: UUID | None = None,
     ) -> WorkflowRun:
         with self.transaction() as repo:
             existing = repo.by_key(data.idempotency_key)
             if existing is not None:
-                return self._repeat(existing, data)
+                return self._repeat(existing, data, owner_id)
             try:
                 workflow = self.workflows.resolve(data.workflow_id, data.workflow_version)
             except KeyError:
@@ -141,6 +143,8 @@ class RunService:
                 RunRow(
                     id=run_id,
                     correlation_id=correlation_id or uuid4(),
+                    owner_id=owner_id,
+                    origin_ref=origin_ref,
                     workflow_id=workflow.id,
                     workflow_version=workflow.version,
                     workflow_definition=workflow.model_dump(mode="json"),
@@ -156,17 +160,48 @@ class RunService:
             )
             if row.id == run_id:
                 event(repo, row, "submitted", actor)
-            return self._repeat(row, data)
+            return self._repeat(row, data, owner_id)
 
     @staticmethod
-    def _repeat(row: RunRow, data: StartRun) -> WorkflowRun:
+    def _repeat(row: RunRow, data: StartRun, owner_id: UUID | None) -> WorkflowRun:
         if (
-            row.workflow_id != data.workflow_id
+            row.owner_id != owner_id
+            or row.workflow_id != data.workflow_id
             or row.input != data.input
             or data.workflow_version not in {None, row.workflow_version}
         ):
             raise Conflict("Idempotency key was used for a different request")
         return WorkflowRun.model_validate(row)
+
+    def owned_runs(self, owner_id: UUID, *, failed: bool = False) -> list[WorkflowRun]:
+        with self.transaction() as repo:
+            return [
+                WorkflowRun.model_validate(row) for row in repo.owned_runs(owner_id, failed=failed)
+            ]
+
+    def owned_run(self, run_id: UUID, owner_id: UUID) -> WorkflowRun:
+        run = self.get(run_id)
+        if run.owner_id != owner_id:
+            raise NotFound("Run not found")
+        return run
+
+    def owned_approvals(self, owner_id: UUID) -> list[ApprovalRequest]:
+        with self.transaction() as repo:
+            return [ApprovalRequest.model_validate(row) for row in repo.owned_approvals(owner_id)]
+
+    def owned_usage(self, owner_id: UUID) -> list[ProviderUsage]:
+        with self.transaction() as repo:
+            return [
+                ProviderUsage.model_validate(row.metadata_json)
+                for row in repo.owned_usage(owner_id)
+            ]
+
+    def owned_approval(self, approval_id: UUID, owner_id: UUID) -> ApprovalRequest:
+        with self.transaction() as repo:
+            row = repo.approval(approval_id)
+            if row is None or self._run(repo, row.run_id).owner_id != owner_id:
+                raise NotFound("Approval not found")
+            return ApprovalRequest.model_validate(row)
 
     def list_runs(self) -> list[WorkflowRun]:
         with self.transaction() as repo:

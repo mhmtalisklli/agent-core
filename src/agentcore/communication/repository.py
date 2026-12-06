@@ -1,0 +1,318 @@
+from collections.abc import Sequence
+from datetime import datetime
+from uuid import UUID, uuid4
+
+from sqlalchemy import String, exists, select, update
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import Session, aliased
+
+from agentcore.communication.contracts import (
+    CommunicationAccount,
+    DeliveryOutcome,
+    DeliveryStatus,
+    Direction,
+    HistoryMessage,
+    InboundMessage,
+    InboxStatus,
+    MessageContent,
+    NotificationIntent,
+    NotificationPriority,
+    OperatorBinding,
+    OperatorIdentity,
+)
+from agentcore.communication.models import (
+    AccountRow,
+    ActionRow,
+    ConversationRow,
+    DeliveryRow,
+    MessageRow,
+    OperatorRow,
+    PreferenceRow,
+)
+from agentcore.contracts import TERMINAL_STATUSES, RunStatus
+from agentcore.persistence.models import ApprovalRow, RunEventRow, RunRow
+
+
+class CommunicationRepository:
+    def __init__(self, session: Session) -> None:
+        self.session = session
+
+    def account(self, account_id: UUID, *, lock: bool = False) -> AccountRow | None:
+        query = select(AccountRow).where(AccountRow.id == account_id)
+        return self.session.scalar(query.with_for_update() if lock else query)
+
+    def provision(
+        self,
+        account: CommunicationAccount,
+        operator: OperatorIdentity,
+        binding: OperatorBinding,
+        now: datetime,
+    ) -> None:
+        self.session.execute(
+            insert(AccountRow)
+            .values(**account.model_dump())
+            .on_conflict_do_nothing(
+                index_elements=[AccountRow.id],
+            )
+        )
+        self.session.execute(
+            insert(OperatorRow)
+            .values(**(operator.model_dump(mode="json") | {"id": operator.id}))
+            .on_conflict_do_nothing(
+                index_elements=[OperatorRow.id],
+            )
+        )
+        row = self.account(account.id)
+        if row is None or (row.provider, row.external_id) != (
+            account.provider,
+            account.external_id,
+        ):
+            raise ValueError("Account identifier is already provisioned")
+        existing = self.session.get(OperatorRow, operator.id)
+        if existing is None or OperatorIdentity.model_validate(existing) != operator:
+            raise ValueError("Operator identifier is already provisioned with different settings")
+        self.session.add(
+            ConversationRow(
+                id=uuid4(),
+                account_id=binding.account_id,
+                operator_id=binding.operator_id,
+                sender_id=binding.sender_id,
+                recipient_id=binding.recipient_id,
+                created_at=now,
+            )
+        )
+
+    def identity(self, conversation_id: UUID) -> tuple[ConversationRow, OperatorRow] | None:
+        result = self.session.execute(
+            select(ConversationRow, OperatorRow)
+            .join(OperatorRow)
+            .where(ConversationRow.id == conversation_id, OperatorRow.active.is_(True))
+        ).one_or_none()
+        return (result[0], result[1]) if result else None
+
+    def ingest(self, message: InboundMessage, now: datetime) -> None:
+        conversation = None
+        content = message.content
+        if content is not None and (content.text is not None or content.action_id is not None):
+            content = MessageContent(text=content.text, action_id=content.action_id)
+        else:
+            content = None
+        if message.private and content is not None:
+            conversation = self.session.scalar(
+                select(ConversationRow)
+                .join(OperatorRow)
+                .where(
+                    ConversationRow.account_id == message.account_id,
+                    ConversationRow.sender_id == message.sender_id,
+                    ConversationRow.recipient_id == message.recipient_id,
+                    OperatorRow.active.is_(True),
+                )
+            )
+        self.session.execute(
+            insert(MessageRow)
+            .values(
+                id=uuid4(),
+                account_id=message.account_id,
+                direction=Direction.INBOUND,
+                conversation_id=conversation.id if conversation else None,
+                correlation_id=uuid4(),
+                dedup_key=message.external_id,
+                status=InboxStatus.RECEIVED if conversation else InboxStatus.REJECTED,
+                content=content.model_dump(mode="json") if conversation and content else None,
+                priority=0,
+                attempts=0,
+                retry_at=now,
+                created_at=message.received_at,
+            )
+            .on_conflict_do_nothing(
+                index_elements=[MessageRow.account_id, MessageRow.direction, MessageRow.dedup_key],
+            )
+        )
+
+    def claim(
+        self,
+        account_id: UUID,
+        status: str,
+        now: datetime,
+    ) -> MessageRow | None:
+        return self.session.scalar(
+            select(MessageRow)
+            .where(
+                MessageRow.account_id == account_id,
+                MessageRow.status == status,
+                MessageRow.retry_at <= now,
+            )
+            .order_by(MessageRow.priority.desc(), MessageRow.sequence)
+            .limit(1)
+            .with_for_update(skip_locked=True)
+        )
+
+    def message(self, message_id: UUID) -> MessageRow | None:
+        return self.session.scalar(
+            select(MessageRow).where(MessageRow.id == message_id).with_for_update()
+        )
+
+    def history(
+        self, conversation_id: UUID, *, before: int | None, limit: int
+    ) -> list[HistoryMessage]:
+        query = select(MessageRow).where(
+            MessageRow.conversation_id == conversation_id,
+            MessageRow.status.in_((InboxStatus.PROCESSED, DeliveryStatus.SENT)),
+        )
+        if before is not None:
+            query = query.where(MessageRow.sequence < before)
+        rows = self.session.scalars(query.order_by(MessageRow.sequence.desc()).limit(limit)).all()
+        return [
+            HistoryMessage(
+                id=row.sequence,
+                direction=Direction(row.direction),
+                correlation_id=row.correlation_id,
+                created_at=row.created_at,
+                content=MessageContent.model_validate(row.content),
+                run_id=row.run_id,
+            )
+            for row in reversed(rows)
+            if row.content is not None
+        ]
+
+    def enqueue(
+        self,
+        account_id: UUID,
+        intent: NotificationIntent,
+        now: datetime,
+        *,
+        suppressed: bool = False,
+    ) -> None:
+        self.session.execute(
+            insert(MessageRow)
+            .values(
+                id=uuid4(),
+                account_id=account_id,
+                direction=Direction.OUTBOUND,
+                conversation_id=intent.conversation_id,
+                correlation_id=intent.correlation_id,
+                run_id=intent.run_id,
+                required_capability=intent.required_capability,
+                dedup_key=intent.event_key,
+                status=DeliveryStatus.SUPPRESSED if suppressed else DeliveryStatus.PENDING,
+                content=None if suppressed else intent.content.model_dump(mode="json"),
+                priority=int(intent.priority),
+                attempts=0,
+                retry_at=now,
+                created_at=now,
+            )
+            .on_conflict_do_nothing(
+                index_elements=[MessageRow.account_id, MessageRow.direction, MessageRow.dedup_key],
+            )
+        )
+
+    def preference(self, operator_id: UUID) -> NotificationPriority:
+        row = self.session.get(PreferenceRow, operator_id)
+        return NotificationPriority(row.minimum_priority) if row else NotificationPriority.NORMAL
+
+    def set_preference(self, operator_id: UUID, priority: NotificationPriority) -> None:
+        self.session.execute(
+            insert(PreferenceRow)
+            .values(
+                operator_id=operator_id,
+                minimum_priority=int(priority),
+            )
+            .on_conflict_do_update(
+                index_elements=[PreferenceRow.operator_id],
+                set_={"minimum_priority": int(priority)},
+            )
+        )
+
+    def action(self, action_id: UUID) -> ActionRow | None:
+        return self.session.get(ActionRow, action_id)
+
+    def add_action(self, row: ActionRow) -> None:
+        self.session.add(row)
+
+    def add_delivery(self, row: DeliveryRow) -> None:
+        self.session.add(row)
+
+    def delivery(self, message_id: UUID, number: int) -> DeliveryRow | None:
+        return self.session.get(DeliveryRow, (message_id, number))
+
+    def notification_events(
+        self,
+        account_id: UUID,
+    ) -> Sequence[tuple[RunEventRow, RunRow, ConversationRow, ApprovalRow | None]]:
+        source, outbox = aliased(MessageRow), aliased(MessageRow)
+        query = (
+            select(RunEventRow, RunRow, ConversationRow, ApprovalRow)
+            .join(RunRow, RunEventRow.run_id == RunRow.id)
+            .join(source, source.id == RunRow.origin_ref)
+            .join(ConversationRow, ConversationRow.id == source.conversation_id)
+            .join(OperatorRow, OperatorRow.id == ConversationRow.operator_id)
+            .outerjoin(ApprovalRow, ApprovalRow.run_id == RunRow.id)
+            .where(
+                ConversationRow.account_id == account_id,
+                RunRow.owner_id == OperatorRow.id,
+                OperatorRow.active.is_(True),
+                RunEventRow.status.in_((*TERMINAL_STATUSES, RunStatus.WAITING)),
+                ~exists().where(
+                    outbox.account_id == account_id,
+                    outbox.direction == Direction.OUTBOUND,
+                    outbox.dedup_key == ("event:" + RunEventRow.id.cast(String)),
+                ),
+            )
+            .order_by(RunEventRow.id)
+            .limit(20)
+        )
+        return [
+            (event, run, conversation, approval)
+            for event, run, conversation, approval in self.session.execute(query)
+        ]
+
+    def operational_errors(self, account_id: UUID) -> Sequence[MessageRow]:
+        outbox = aliased(MessageRow)
+        return self.session.scalars(
+            select(MessageRow)
+            .where(
+                MessageRow.account_id == account_id,
+                MessageRow.status == InboxStatus.FAILED,
+                MessageRow.conversation_id.is_not(None),
+                ~exists().where(
+                    outbox.account_id == account_id,
+                    outbox.direction == Direction.OUTBOUND,
+                    outbox.dedup_key == ("operational:" + MessageRow.id.cast(String)),
+                ),
+            )
+            .order_by(MessageRow.sequence)
+            .limit(20)
+        ).all()
+
+    def recover(self, account_id: UUID, now: datetime, maximum: int) -> None:
+        sending = select(MessageRow.id).where(
+            MessageRow.account_id == account_id,
+            MessageRow.status == DeliveryStatus.SENDING,
+        )
+        self.session.execute(
+            update(DeliveryRow)
+            .where(
+                DeliveryRow.message_id.in_(sending),
+                DeliveryRow.finished_at.is_(None),
+            )
+            .values(outcome=DeliveryOutcome.AMBIGUOUS, finished_at=now)
+        )
+        self.session.execute(
+            update(MessageRow)
+            .where(
+                MessageRow.account_id == account_id,
+                MessageRow.status == DeliveryStatus.SENDING,
+            )
+            .values(status=DeliveryStatus.UNKNOWN, claim_id=None)
+        )
+        for exhausted, status in ((False, InboxStatus.RECEIVED), (True, InboxStatus.FAILED)):
+            budget = MessageRow.attempts >= maximum if exhausted else MessageRow.attempts < maximum
+            self.session.execute(
+                update(MessageRow)
+                .where(
+                    MessageRow.account_id == account_id,
+                    MessageRow.status == InboxStatus.PROCESSING,
+                    budget,
+                )
+                .values(status=status, retry_at=now, claim_id=None)
+            )

@@ -26,3 +26,27 @@ def grant_runtime_permissions(
         sql.SQL("GRANT SELECT, INSERT ON run_events, provider_usage TO {}").format(target)
     )
     connection.execute(sql.SQL("GRANT USAGE ON SEQUENCE run_events_id_seq TO {}").format(target))
+
+    connection.execute(
+        sql.SQL(
+            "GRANT SELECT ON communication_accounts, communication_operators,"
+            " communication_conversations TO {}"
+        ).format(target)
+    )
+    connection.execute(
+        sql.SQL("GRANT UPDATE (cursor, next_send_at) ON communication_accounts TO {}").format(
+            target
+        )
+    )
+    connection.execute(
+        sql.SQL(
+            "GRANT SELECT, INSERT, UPDATE ON communication_messages, communication_deliveries,"
+            " communication_preferences TO {}"
+        ).format(target)
+    )
+    connection.execute(
+        sql.SQL("GRANT SELECT, INSERT ON communication_actions TO {}").format(target)
+    )
+    connection.execute(
+        sql.SQL("GRANT USAGE ON SEQUENCE communication_messages_sequence_seq TO {}").format(target)
+    )

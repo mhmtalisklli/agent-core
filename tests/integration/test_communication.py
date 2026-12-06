@@ -1,0 +1,416 @@
+import sys
+from collections import deque
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from threading import Thread
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import select
+from test_workflows import wait_until
+
+from agentcore.communication.contracts import (
+    Capability,
+    CommunicationAccount,
+    DeliveryOutcome,
+    DeliveryStatus,
+    Direction,
+    InboxStatus,
+    MessageContent,
+    MessageDeliveryResult,
+    OperatorBinding,
+    OperatorIdentity,
+)
+from agentcore.communication.engine import CommunicationEngine, provision_operator
+from agentcore.communication.mock import MockCommunicationProvider
+from agentcore.communication.models import (
+    AccountRow,
+    ActionRow,
+    ConversationRow,
+    DeliveryRow,
+    MessageRow,
+    PreferenceRow,
+)
+from agentcore.communication.repository import CommunicationRepository
+from agentcore.contracts import ProviderUsage, RunStatus
+from agentcore.master.service import MasterAgent
+from agentcore.observability.events import handler
+from agentcore.workflows.worker import Worker
+
+pytestmark = pytest.mark.postgres
+
+
+@dataclass
+class Time:
+    now: datetime
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += timedelta(seconds=seconds)
+
+
+@pytest.fixture
+def harness(service):
+    account = CommunicationAccount(provider="mock", external_id=str(uuid4()))
+    operator = OperatorIdentity(
+        display_name="Synthetic operator",
+        capabilities=frozenset(Capability),
+        workflows=frozenset({"deterministic", "approval"}),
+    )
+    binding = OperatorBinding(
+        account_id=account.id,
+        operator_id=operator.id,
+        sender_id="synthetic-sender",
+        recipient_id="synthetic-private-chat",
+    )
+    provision_operator(service.sessions, account, operator, binding)
+    provider = MockCommunicationProvider(account)
+    clock = Time(datetime.now(UTC))
+    return account, operator, binding, provider, clock
+
+
+def messages(service, account):
+    with service.sessions() as db:
+        return db.scalars(
+            select(MessageRow)
+            .where(MessageRow.account_id == account.id)
+            .order_by(MessageRow.sequence)
+        ).all()
+
+
+def role(service, account, *, name, sender, recipient, caps):
+    operator = OperatorIdentity(display_name=name, capabilities=frozenset(caps))
+    binding = OperatorBinding(
+        account_id=account.id, operator_id=operator.id, sender_id=sender, recipient_id=recipient
+    )
+    provision_operator(service.sessions, account, operator, binding)
+    return operator
+
+
+def communication(service, harness, ready=None):
+    *_, provider, clock = harness
+    engine = service.sessions.kw["bind"]
+    return CommunicationEngine(
+        engine, provider, MasterAgent(service, ready), clock=clock, send_interval=timedelta(0)
+    )
+
+
+def say(harness, body, **kwargs):
+    _, _, binding, provider, _ = harness
+    content = body if isinstance(body, MessageContent) else MessageContent(text=body)
+    return provider.inject(binding.sender_id, binding.recipient_id, content, **kwargs)
+
+
+def drain(engine):
+    engine.poll()
+    while engine.process_next():
+        pass
+    engine.project_notifications()
+    while engine.deliver_next():
+        pass
+
+
+def test_unknown_and_malformed_messages_leave_only_receipt(service, harness):
+    account, operator, binding, provider, _ = harness
+    stranger = MessageContent(text="sensitive unauthorized marker")
+    provider.inject("stranger", binding.recipient_id, stranger)
+    provider.inject(binding.sender_id, "incorrect-recipient", stranger)
+    provider.inject(binding.sender_id, binding.recipient_id, stranger, private=False)
+    provider.inject(binding.sender_id, binding.recipient_id, None)
+    engine = communication(service, harness)
+    with engine.start():
+        drain(engine)
+    records = messages(service, account)
+    assert len(records) == 4
+    assert all(
+        row.status == InboxStatus.REJECTED and row.content is None and row.conversation_id is None
+        for row in records
+    )
+    assert provider.delivered == []
+    assert service.owned_runs(operator.id) == []
+    with pytest.raises(ValueError):
+        provision_operator(
+            service.sessions, account, operator, binding.model_copy(update={"operator_id": uuid4()})
+        )
+
+
+def test_cursor_and_inbox_roll_back_together(service, harness, monkeypatch):
+    account, _, _, provider, _ = harness
+    say(harness, "/start")
+    engine = communication(service, harness)
+    original = CommunicationRepository.ingest
+
+    def fail(self, envelope, now):
+        original(self, envelope, now)
+        raise RuntimeError("synthetic interruption")
+
+    with engine.start():
+        with monkeypatch.context() as patch:
+            patch.setattr(CommunicationRepository, "ingest", fail)
+            with pytest.raises(RuntimeError):
+                engine.poll()
+        with service.sessions() as db:
+            assert db.get(AccountRow, account.id).cursor is None
+        assert messages(service, account) == []
+        drain(engine)
+    with service.sessions() as db:
+        assert db.get(AccountRow, account.id).cursor == "1"
+    assert len(provider.delivered) == 1
+
+
+def test_command_capabilities_history_pagination_and_unknown_cost(service, harness):
+    account, operator, binding, provider, _ = harness
+    reader = role(
+        service,
+        account,
+        name="Read only",
+        sender="reader",
+        recipient="reader-chat",
+        caps={Capability.STATUS},
+    )
+    provider.inject(
+        "reader", "reader-chat", MessageContent(text='/run deterministic {"values":[9]}')
+    )
+    for command in (
+        "/start",
+        "/help",
+        "/status",
+        "/agents",
+        "/workflows",
+        "/cost",
+        "İşleri göster",
+    ):
+        say(harness, command)
+    say(harness, "/notifications HIGH")
+    say(harness, "/notifications")
+    engine = communication(service, harness, ready=lambda: False)
+    with engine.start():
+        drain(engine)
+    assert service.owned_runs(reader.id) == []
+    replies = [out.content.text for out in provider.delivered]
+    assert "Bu işlem için yetkiniz yok." in replies
+    assert any("Yürütücü: hazır değil" in reply for reply in replies)
+    assert any("Doğal dil işleme henüz etkin değil" in reply for reply in replies)
+    assert any("Token ve maliyet bilinmiyor" in reply for reply in replies)
+    assert any("deterministic@1.0.0" in reply for reply in replies)
+    assert any("processing@1.0.0" in reply for reply in replies)
+    with service.sessions() as db:
+        conversation = db.scalar(
+            select(ConversationRow).where(
+                ConversationRow.account_id == account.id,
+                ConversationRow.sender_id == binding.sender_id,
+            )
+        )
+        assert db.get(PreferenceRow, operator.id).minimum_priority == 30
+    restarted = communication(service, harness)
+    history = restarted.history(conversation.id, operator.id, limit=3)
+    assert len(history) == 3 and history[-1].content.text.endswith("HIGH.")
+    before = restarted.history(conversation.id, operator.id, before=history[0].id, limit=3)
+    assert max(item.id for item in before) < min(item.id for item in history)
+    with pytest.raises(PermissionError):
+        restarted.history(conversation.id, reader.id)
+    with pytest.raises(ValueError):
+        restarted.history(conversation.id, operator.id, limit=51)
+
+
+def test_submission_replayed_after_business_commit_and_cancelled(service, harness, monkeypatch):
+    account, operator, _, provider, _ = harness
+    update = say(harness, '/run deterministic {"values":[1,2,4]}')
+    engine = communication(service, harness)
+    original = engine.master.handle
+
+    def interrupt(*args):
+        original(*args)
+        raise SystemExit(71)
+
+    with engine.start():
+        engine.poll()
+        with monkeypatch.context() as patch:
+            patch.setattr(engine.master, "handle", interrupt)
+            with pytest.raises(SystemExit):
+                engine.process_next()
+    assert messages(service, account)[0].status == InboxStatus.PROCESSING
+    (existing,) = service.owned_runs(operator.id)
+    new = communication(service, harness)
+    say(harness, '/run deterministic {"values":[1,2,4]}', external_id=update.external_id)
+    say(harness, f"/cancel {existing.id}")
+    with new.start():
+        drain(new)
+        assert new.project_notifications() == 0
+    (current,) = service.owned_runs(operator.id)
+    assert current.id == existing.id and current.status == RunStatus.CANCELLED
+    assert len([item for item in provider.delivered if "iptal edildi" in item.content.text]) == 1
+    assert sum(row.direction == Direction.INBOUND for row in messages(service, account)) == 2
+
+
+def test_pending_and_sending_recovery_and_account_ownership(service, harness):
+    account, _, _, provider, _ = harness
+    say(harness, "/start")
+    say(harness, "/status")
+    engine = communication(service, harness)
+    competing = communication(service, harness)
+    with engine.start():
+        engine.poll()
+        assert engine.process_next() and engine.process_next()
+        assert engine._claim_delivery() is not None
+        with pytest.raises(RuntimeError, match="already in use"):
+            with competing.start():
+                pass
+    with competing.start():
+        assert competing.deliver_next()
+        assert not competing.deliver_next()
+    rows = [row for row in messages(service, account) if row.direction == Direction.OUTBOUND]
+    assert [row.status for row in rows] == [DeliveryStatus.UNKNOWN, DeliveryStatus.SENT]
+    assert len(provider.delivered) == 1
+    with service.sessions() as db:
+        assert db.get(DeliveryRow, (rows[0].id, 1)).outcome == DeliveryOutcome.AMBIGUOUS
+
+
+def test_outbox_failures_retry_deadline_and_rate_limit(service, harness):
+    account, _, _, provider, clock = harness
+    for command in ("/start", "/status", "/agents"):
+        say(harness, command)
+    provider.results = deque(
+        [
+            MessageDeliveryResult(outcome=DeliveryOutcome.TEMPORARY, retry_after_seconds=10),
+            MessageDeliveryResult(outcome=DeliveryOutcome.PERMANENT),
+            MessageDeliveryResult(outcome=DeliveryOutcome.AMBIGUOUS),
+            MessageDeliveryResult(outcome=DeliveryOutcome.ACCEPTED, external_id="acknowledged"),
+        ]
+    )
+    engine = communication(service, harness)
+    with engine.start():
+        drain(engine)
+        assert not engine.deliver_next()
+    clock.advance(9)
+    new = communication(service, harness)
+    with new.start():
+        assert not new.deliver_next()
+        clock.advance(1)
+        while new.deliver_next():
+            pass
+    outbound = [row for row in messages(service, account) if row.direction == Direction.OUTBOUND]
+    assert [row.status for row in outbound] == [
+        DeliveryStatus.FAILED,
+        DeliveryStatus.UNKNOWN,
+        DeliveryStatus.SENT,
+    ]
+    assert outbound[0].attempts == 2
+    assert outbound[-1].external_delivery_id == "acknowledged"
+    assert len(provider.delivered) == 1
+
+
+def test_verified_notifications_approval_and_cross_owner_denial(settings, service, harness):
+    account, operator, _, provider, clock = harness
+    stranger = role(
+        service,
+        account,
+        name="Other",
+        sender="other",
+        recipient="other-chat",
+        caps={Capability.DECIDE, Capability.RUNS},
+    )
+    say(harness, '/run approval {"values":[2,5]}')
+    worker = Worker(settings, service)
+    thread = Thread(target=worker.run)
+    thread.start()
+    try:
+        assert worker.ready.wait(5)
+        engine = communication(service, harness, worker.ready.is_set)
+        with engine.start():
+            drain(engine)
+            (run,) = service.owned_runs(operator.id)
+            wait_until(lambda: service.get(run.id).status == RunStatus.WAITING)
+        with engine.start():
+            assert engine.project_notifications() == 1
+            assert engine.project_notifications() == 0
+            assert engine.deliver_next()
+            actions = next(
+                item.content.actions for item in provider.delivered if item.content.actions
+            )
+            approve, reject = actions
+            provider.inject("other", "other-chat", MessageContent(action_id=approve.id))
+            provider.inject("other", "other-chat", MessageContent(text=f"/task {run.id}"))
+            say(harness, MessageContent(action_id=approve.id))
+            say(harness, MessageContent(action_id=approve.id))
+            say(harness, MessageContent(action_id=reject.id))
+            drain(engine)
+            wait_until(lambda: service.get(run.id).status == RunStatus.SUCCEEDED)
+            drain(engine)
+            assert engine.project_notifications() == 0
+            say(harness, f"/task {run.id}")
+            service.record_usage(
+                run.id,
+                ProviderUsage(
+                    provider="mock",
+                    model="demo",
+                    model_version="1",
+                    prompt_version="1",
+                    input_tokens=10,
+                    api_cost_usd=0,
+                ),
+            )
+            say(harness, "/cost")
+            drain(engine)
+            clock.advance(901)
+            say(harness, MessageContent(action_id=approve.id))
+            drain(engine)
+        assert service.owned_runs(stranger.id) == []
+        audit = service.events(run.id)
+        assert sum(item.action == "approval_granted" for item in audit) == 1
+        replies = [item.content.text for item in provider.delivered]
+        assert sum("Onay kaydedildi." == reply for reply in replies) == 2
+        assert sum("başarılı" in reply and '"total": 7' in reply for reply in replies) == 2
+        assert any("çıktı token: bilinmiyor" in reply and "USD): 0" in reply for reply in replies)
+        assert any("mevcut durumuyla uyuşmuyor" in reply for reply in replies)
+        assert sum("süresi dolmuş" in reply for reply in replies) == 2
+        assert any("erişilebilir değil" in reply for reply in replies)
+        with service.sessions() as db:
+            assert db.get(ActionRow, approve.id).run_id == run.id
+    finally:
+        worker.stop.set()
+        thread.join(10)
+
+
+def test_outbox_retry_budget_is_bounded(service, harness):
+    account, _, _, provider, clock = harness
+    say(harness, "/start")
+    provider.results = deque([MessageDeliveryResult(outcome=DeliveryOutcome.TEMPORARY)] * 4)
+    engine = communication(service, harness)
+    with engine.start():
+        drain(engine)
+        for delay in (2, 4, 30):
+            clock.advance(delay)
+            engine.deliver_next()
+    (outbound,) = [row for row in messages(service, account) if row.direction == Direction.OUTBOUND]
+    assert outbound.attempts == 3 and outbound.status == DeliveryStatus.FAILED
+    assert len(provider.results) == 1
+
+
+def test_exhausted_inbox_sanitizes_failure_and_notifies_once(service, harness, monkeypatch, capsys):
+    account, _, _, provider, clock = harness
+    say(harness, "/status")
+    engine = communication(service, harness)
+
+    def fail(*args):
+        raise ValueError("sensitive synthetic marker")
+
+    monkeypatch.setattr(engine.master, "handle", fail)
+    monkeypatch.setattr(handler, "stream", sys.stderr)
+    with engine.start():
+        engine.poll()
+        for delay in (2, 4, 8):
+            assert engine.process_next()
+            clock.advance(delay)
+        assert not engine.process_next()
+        assert engine.project_notifications() == 1
+        assert engine.project_notifications() == 0
+        assert engine.deliver_next()
+    assert messages(service, account)[0].status == InboxStatus.FAILED
+    logs = capsys.readouterr().err
+    assert logs.count("communication_command_error") == 3
+    assert "sensitive synthetic marker" not in logs
+    assert "sensitive synthetic marker" not in provider.delivered[0].content.text
+    assert "yeniden denemelerden sonra" in provider.delivered[0].content.text

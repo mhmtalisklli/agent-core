@@ -12,6 +12,9 @@ from agentcore.persistence.models import ApprovalRow, AttemptRow, RunEventRow, R
 
 
 class Repository(Protocol):
+    def owned_runs(self, owner_id: UUID, *, failed: bool = False) -> Sequence[RunRow]: ...
+    def owned_approvals(self, owner_id: UUID) -> Sequence[ApprovalRow]: ...
+    def owned_usage(self, owner_id: UUID) -> Sequence[UsageRow]: ...
     def insert_run(self, run: RunRow) -> RunRow: ...
     def by_key(self, key: str) -> RunRow | None: ...
     def add_event(self, event: RunEventRow) -> None: ...
@@ -33,6 +36,36 @@ class Repository(Protocol):
 class PostgresRepository:
     def __init__(self, session: Session) -> None:
         self.session = session
+
+    def owned_runs(self, owner_id: UUID, *, failed: bool = False) -> Sequence[RunRow]:
+        query = select(RunRow).where(RunRow.owner_id == owner_id)
+        if failed:
+            query = query.where(RunRow.status == RunStatus.FAILED)
+        return self.session.scalars(
+            query.order_by(RunRow.updated_at.desc(), RunRow.id).limit(20)
+        ).all()
+
+    def owned_approvals(self, owner_id: UUID) -> Sequence[ApprovalRow]:
+        return self.session.scalars(
+            select(ApprovalRow)
+            .join(RunRow, RunRow.id == ApprovalRow.run_id)
+            .where(
+                RunRow.owner_id == owner_id,
+                RunRow.status == RunStatus.WAITING,
+                ApprovalRow.approved.is_(None),
+            )
+            .order_by(ApprovalRow.created_at)
+            .limit(20)
+        ).all()
+
+    def owned_usage(self, owner_id: UUID) -> Sequence[UsageRow]:
+        return self.session.scalars(
+            select(UsageRow)
+            .join(RunRow, RunRow.id == UsageRow.run_id)
+            .where(RunRow.owner_id == owner_id)
+            .order_by(UsageRow.created_at.desc(), UsageRow.id)
+            .limit(100)
+        ).all()
 
     def insert_run(self, run: RunRow) -> RunRow:
         values = {column.name: getattr(run, column.name) for column in RunRow.__table__.columns}
