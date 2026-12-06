@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Assemble sequential workflows from pinned TOML graphs and registered Pydantic schemas.
+- Recover node results and persisted retry schedules after worker interruption.
+- Add cancellation, transition history, read-only retention preview and restricted runtime roles.
+- Add a structured document workflow with one agent reused in separate graph nodes.
+
 - Add a local AgentCore API, typed agent registry, deterministic workflows, and durable approval.
 - Add PostgreSQL run, attempt, approval, usage, and checkpoint persistence.
 - Add mock provider contracts, structured logging, isolated setup, tests, and CI configuration.
