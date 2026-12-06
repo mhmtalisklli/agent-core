@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      AGENTCORE_TEST_DATABASE_URL: postgresql://agentcore_test@127.0.0.1:5432/agentcore_test
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.13"
+      - run: uv sync --locked --python 3.13.18
+      - run: uv run --locked ruff check .
+      - run: uv run --locked ruff format --check .
+      - run: uv run --locked mypy
+      - run: uv run --locked pytest tests/unit
+      - name: Provision isolated test role and database
+        run: |
+          docker exec "${{ job.services.postgres.id }}" psql -v ON_ERROR_STOP=1 -U postgres \
+            -c 'CREATE ROLE agentcore_test LOGIN' \
+            -c 'CREATE DATABASE agentcore_test OWNER agentcore_test' \
+            -c 'REVOKE CONNECT ON DATABASE agentcore_test FROM PUBLIC'
+      - run: uv run --locked pytest tests/integration -q -rs
+      - name: Scan git history for secrets
+        run: |
+          docker run --rm -v "${GITHUB_WORKSPACE}:/repo:ro" \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo \
+            ghcr.io/gitleaks/gitleaks:v8.30.1 git --redact --log-opts=--all /repo
