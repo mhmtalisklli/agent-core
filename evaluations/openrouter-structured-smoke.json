@@ -1,0 +1,23 @@
+{
+  "provider": "openrouter",
+  "case": "synthetic integer arithmetic with strict JSON object",
+  "eligibility": "authenticated is_free_tier and zero catalog price checked before request",
+  "results": [
+    {
+      "model": "liquid/lfm-3-1.7b:free",
+      "revision": null,
+      "valid_and_correct": true,
+      "input_tokens": 22,
+      "output_tokens": 176,
+      "price_usd": 0
+    },
+    {
+      "model": "nvidia/nemotron-3.5-super-vl:free",
+      "revision": null,
+      "valid_and_correct": true,
+      "input_tokens": 28,
+      "output_tokens": 114,
+      "price_usd": 0
+    }
+  ]
+}

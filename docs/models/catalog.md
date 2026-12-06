@@ -36,10 +36,15 @@ never take a credential as an argument.
 .venv/bin/python -m agentcore.local.cli model key openrouter
 .venv/bin/python -m agentcore.local.cli model key groq
 .venv/bin/python -m agentcore.local.cli model key gemini
+.venv/bin/python -m agentcore.local.cli model check-key groq
+.venv/bin/python -m agentcore.local.cli model check-key gemini
 .venv/bin/python -m agentcore.local.cli model discover
 .venv/bin/python -m agentcore.local.cli model discover --free
 .venv/bin/python -m agentcore.local.cli model verify-openrouter 'liquid/lfm-3-1.7b:free'
 ```
+
+Gemini and Groq accepted authenticated model-list reads. These endpoints cannot prove
+the service account billing tier, and inference stays disabled.
 
 Discovery performs a public GET and emits disabled observations. Unknown hosted
 weights, account eligibility and licenses stay unknown in raw observations.

@@ -73,3 +73,24 @@ cases and nine gated cases each. Gated cases do not represent successful HTTP
 inference requests. No paid endpoint was used. These pilot results do not support
 an independent local/cloud quality ranking. No eligible Amazon or DeepSeek
 endpoint was available for conformance, reasoning or tool-use measurements.
+
+| 109 held-out cases | v2 raw | v2 pre-execution | v3 raw | v3 pre-execution |
+| --- | ---: | ---: | ---: | ---: |
+| Correct intents | 79 | 87 | 8 | 20 |
+| Exact intents and arguments | 65 | 73 | 7 | 20 |
+| Exact among 29 argument-bearing requests | 9 | 17 | 7 | 8 |
+| Clarification among 12 ambiguous requests | 4 | 4 | 0 | 12 |
+| Valid typed model outputs | 109 | — | 105 | — |
+
+The v2 held-out request median/p95 was 869/9,123 ms. Some calls queued
+against the same local model during the measurement. Qwen3 v2 is the recommended
+supervised private model assignment until a reviewed alternative meets the targets.
+On the original 48-case regression set, the v3 candidate had 6 raw intent matches,
+4 exact matches, 4/14 exact argument-bearing results and 0/5 raw clarification matches,
+all below the comparability required for a promotion.
+
+On live Telegram, the operator submitted two synthetic arithmetic tasks in one
+request. PostgreSQL recorded both succeeded with outputs 19 and 12 and a shared
+correlation. Telegram delivered both completion notifications. After restart,
+Telegram delivered a Turkish status response, requested clarification on an
+ambiguous report request and delivered the explicitly selected child report.
