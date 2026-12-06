@@ -29,6 +29,7 @@ from agentcore.communication.models import (
     ConversationRow,
     DeliveryRow,
     MessageRow,
+    OperatorRow,
     PreferenceRow,
 )
 from agentcore.communication.repository import CommunicationRepository
@@ -414,3 +415,35 @@ def test_exhausted_inbox_sanitizes_failure_and_notifies_once(service, harness, m
     assert "sensitive synthetic marker" not in logs
     assert "sensitive synthetic marker" not in provider.delivered[0].content.text
     assert "yeniden denemelerden sonra" in provider.delivered[0].content.text
+
+
+def test_revoked_operator_cannot_send_or_receive_pending_reply(service, harness):
+    account, operator, _, provider, _ = harness
+    say(harness, "/start")
+    engine = communication(service, harness)
+    with engine.start():
+        assert engine.poll() == 1 and engine.process_next()
+        with service.sessions.begin() as db:
+            db.get(OperatorRow, operator.id).active = False
+        assert not engine.deliver_next()
+        say(harness, '/run deterministic {"values":[1,2,4]}')
+        drain(engine)
+    assert provider.delivered == []
+    assert service.owned_runs(operator.id) == []
+    assert [row.status for row in messages(service, account)] == [
+        InboxStatus.PROCESSED,
+        DeliveryStatus.SUPPRESSED,
+        InboxStatus.REJECTED,
+    ]
+
+
+def test_account_cursor_cannot_be_reused_with_different_bot_identity(service, harness):
+    account = harness[0]
+    say(harness, "/start")
+    with communication(service, harness).start():
+        pass
+    wrong = MockCommunicationProvider(account.model_copy(update={"external_id": "another-bot"}))
+    impostor = (*harness[:3], wrong, harness[-1])
+    with pytest.raises(ValueError, match="not provisioned"):
+        with communication(service, impostor).start():
+            pytest.fail("Another bot opened the account cursor")

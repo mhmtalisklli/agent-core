@@ -24,6 +24,7 @@ class CommandName(StrEnum):
     ERRORS = "errors"
     COST = "cost"
     NOTIFICATIONS = "notifications"
+    REPORT = "report"
 
 
 CAPABILITIES = {
@@ -32,6 +33,7 @@ CAPABILITIES = {
     CommandName.WORKFLOWS: Capability.RUNS,
     CommandName.TASKS: Capability.RUNS,
     CommandName.TASK: Capability.RUNS,
+    CommandName.REPORT: Capability.RUNS,
     CommandName.RUN: Capability.SUBMIT,
     CommandName.CANCEL: Capability.CANCEL,
     CommandName.APPROVALS: Capability.APPROVALS,
@@ -80,6 +82,7 @@ def parse(message: str) -> Command | None:
             return Command(name=command, workflow=workflow, payload=validated.input)
         if command in {
             CommandName.TASK,
+            CommandName.REPORT,
             CommandName.CANCEL,
             CommandName.APPROVE,
             CommandName.REJECT,

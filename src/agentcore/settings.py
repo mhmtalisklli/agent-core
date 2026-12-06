@@ -1,4 +1,6 @@
 from pathlib import Path
+from typing import Literal
+from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, SecretStr, field_validator
@@ -16,6 +18,24 @@ class Settings(BaseSettings):
     agent_config: Path = Path("config/agents/default.toml")
     workflow_config: Path = Path("config/workflows/default.toml")
     retention_days: int = Field(default=30, ge=1, le=3650)
+    telegram_enabled: bool = False
+    telegram_account_id: UUID | None = None
+    telegram_token_file: Path = Path(".agentcore/telegram.token")
+    telegram_poll_timeout: int = Field(default=25, ge=1, le=50)
+    telegram_connect_timeout: float = Field(default=5, gt=0, le=30)
+    telegram_read_timeout: float = Field(default=10, gt=0, le=60)
+    telegram_batch_size: int = Field(default=20, ge=1, le=20)
+    telegram_retry_ceiling: float = Field(default=60, ge=1, le=300)
+    telegram_max_attempts: int = Field(default=3, ge=1, le=5)
+    telegram_send_interval: float = Field(default=1.1, ge=1, le=60)
+    telegram_message_limit: int = Field(default=4000, ge=256, le=4096)
+    telegram_allowed_updates: tuple[Literal["message", "callback_query"], ...] = Field(
+        default=("message", "callback_query"),
+        min_length=1,
+        max_length=2,
+    )
+    telegram_language: Literal["tr"] = "tr"
+    artifact_directory: Path = Path(".agentcore/artifacts")
     presentation_timezone: str = "UTC"
     poll_seconds: float = Field(default=0.2, gt=0, le=10)
 

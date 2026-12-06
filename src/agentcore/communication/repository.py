@@ -41,25 +41,12 @@ class CommunicationRepository:
         query = select(AccountRow).where(AccountRow.id == account_id)
         return self.session.scalar(query.with_for_update() if lock else query)
 
-    def provision(
-        self,
-        account: CommunicationAccount,
-        operator: OperatorIdentity,
-        binding: OperatorBinding,
-        now: datetime,
-    ) -> None:
+    def provision_account(self, account: CommunicationAccount) -> None:
         self.session.execute(
             insert(AccountRow)
             .values(**account.model_dump())
             .on_conflict_do_nothing(
                 index_elements=[AccountRow.id],
-            )
-        )
-        self.session.execute(
-            insert(OperatorRow)
-            .values(**(operator.model_dump(mode="json") | {"id": operator.id}))
-            .on_conflict_do_nothing(
-                index_elements=[OperatorRow.id],
             )
         )
         row = self.account(account.id)
@@ -68,6 +55,22 @@ class CommunicationRepository:
             account.external_id,
         ):
             raise ValueError("Account identifier is already provisioned")
+
+    def provision(
+        self,
+        account: CommunicationAccount,
+        operator: OperatorIdentity,
+        binding: OperatorBinding,
+        now: datetime,
+    ) -> None:
+        self.provision_account(account)
+        self.session.execute(
+            insert(OperatorRow)
+            .values(**(operator.model_dump(mode="json") | {"id": operator.id}))
+            .on_conflict_do_nothing(
+                index_elements=[OperatorRow.id],
+            )
+        )
         existing = self.session.get(OperatorRow, operator.id)
         if existing is None or OperatorIdentity.model_validate(existing) != operator:
             raise ValueError("Operator identifier is already provisioned with different settings")
@@ -116,6 +119,7 @@ class CommunicationRepository:
                 direction=Direction.INBOUND,
                 conversation_id=conversation.id if conversation else None,
                 correlation_id=uuid4(),
+                interaction_message_id=message.source_message_id if conversation else None,
                 dedup_key=message.external_id,
                 status=InboxStatus.RECEIVED if conversation else InboxStatus.REJECTED,
                 content=content.model_dump(mode="json") if conversation and content else None,
@@ -193,6 +197,7 @@ class CommunicationRepository:
                 correlation_id=intent.correlation_id,
                 run_id=intent.run_id,
                 required_capability=intent.required_capability,
+                interaction_message_id=intent.dismiss_message_id,
                 dedup_key=intent.event_key,
                 status=DeliveryStatus.SUPPRESSED if suppressed else DeliveryStatus.PENDING,
                 content=None if suppressed else intent.content.model_dump(mode="json"),
@@ -221,6 +226,22 @@ class CommunicationRepository:
                 index_elements=[PreferenceRow.operator_id],
                 set_={"minimum_priority": int(priority)},
             )
+        )
+
+    def delivered_action(self, conversation_id: UUID, external_id: str, action_id: UUID) -> bool:
+        return (
+            self.session.scalar(
+                select(MessageRow.id)
+                .where(
+                    MessageRow.conversation_id == conversation_id,
+                    MessageRow.direction == Direction.OUTBOUND,
+                    MessageRow.external_delivery_id == external_id,
+                    MessageRow.status == DeliveryStatus.SENT,
+                    MessageRow.content.contains({"actions": [{"id": str(action_id)}]}),
+                )
+                .limit(1)
+            )
+            is not None
         )
 
     def action(self, action_id: UUID) -> ActionRow | None:

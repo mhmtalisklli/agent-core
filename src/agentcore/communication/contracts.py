@@ -135,6 +135,8 @@ class InboundMessage(Contract):
     private: bool
     received_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     content: MessageContent | None = None
+    receipt_id: ExternalID | None = None
+    source_message_id: ExternalID | None = None
     direction: Literal[Direction.INBOUND] = Direction.INBOUND
 
 
@@ -146,6 +148,7 @@ class OutboundMessage(Contract):
     recipient_id: ExternalID
     created_at: datetime
     content: MessageContent
+    dismiss_message_id: ExternalID | None = None
     direction: Literal[Direction.OUTBOUND] = Direction.OUTBOUND
 
 
@@ -171,6 +174,7 @@ class NotificationIntent(Contract):
     content: MessageContent
     run_id: UUID | None = None
     required_capability: Capability | None = None
+    dismiss_message_id: ExternalID | None = None
 
 
 class HistoryMessage(Contract):

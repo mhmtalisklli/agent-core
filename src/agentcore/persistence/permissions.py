@@ -15,6 +15,7 @@ def grant_runtime_permissions(
     connection.execute(sql.SQL("REVOKE TEMP ON DATABASE {} FROM PUBLIC").format(database_name))
     connection.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(database_name, target))
     connection.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+    connection.execute(sql.SQL("GRANT SELECT ON alembic_version TO {}").format(target))
     connection.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(target))
     connection.execute(
         sql.SQL(
@@ -34,15 +35,19 @@ def grant_runtime_permissions(
         ).format(target)
     )
     connection.execute(
-        sql.SQL("GRANT UPDATE (cursor, next_send_at) ON communication_accounts TO {}").format(
-            target
-        )
+        sql.SQL(
+            "GRANT UPDATE (cursor, next_send_at, last_poll_at, last_delivery_at)"
+            " ON communication_accounts TO {}"
+        ).format(target)
     )
     connection.execute(
         sql.SQL(
             "GRANT SELECT, INSERT, UPDATE ON communication_messages, communication_deliveries,"
             " communication_preferences TO {}"
         ).format(target)
+    )
+    connection.execute(
+        sql.SQL("GRANT SELECT, INSERT ON communication_artifacts TO {}").format(target)
     )
     connection.execute(
         sql.SQL("GRANT SELECT, INSERT ON communication_actions TO {}").format(target)

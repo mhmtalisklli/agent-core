@@ -25,6 +25,8 @@ class AccountRow(Base):
     provider: Mapped[str] = mapped_column(String(128))
     external_id: Mapped[str] = mapped_column(String(128))
     cursor: Mapped[str | None] = mapped_column(String(128))
+    last_poll_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_delivery_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     next_send_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
@@ -94,6 +96,7 @@ class MessageRow(Base):
     status: Mapped[str] = mapped_column(String(24))
     dedup_key: Mapped[str] = mapped_column(String(128))
     required_capability: Mapped[str | None] = mapped_column(String(24))
+    interaction_message_id: Mapped[str | None] = mapped_column(String(128))
     external_delivery_id: Mapped[str | None] = mapped_column(String(128))
     content: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     priority: Mapped[int]
@@ -125,3 +128,15 @@ class ActionRow(Base):
     run_id: Mapped[UUID] = mapped_column(ForeignKey("workflow_runs.id"))
     approved: Mapped[bool]
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ArtifactRow(Base):
+    __tablename__ = "communication_artifacts"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    media_type: Mapped[str] = mapped_column(String(128))
+    display_name: Mapped[str] = mapped_column(String(128))
+    size_bytes: Mapped[int]
+    run_id: Mapped[UUID] = mapped_column(ForeignKey("workflow_runs.id"))
+    operator_id: Mapped[UUID] = mapped_column(ForeignKey("communication_operators.id"))
+    sha256: Mapped[str] = mapped_column(String(64))

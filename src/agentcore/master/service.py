@@ -5,6 +5,7 @@ from datetime import datetime
 from uuid import UUID
 
 from agentcore.communication.contracts import (
+    ArtifactReference,
     Capability,
     Conversation,
     HistoryMessage,
@@ -34,9 +35,11 @@ class Reply:
     run_id: UUID | None = None
     preference: NotificationPriority | None = None
     required_capability: Capability | None = None
+    decision_recorded: bool = False
+    artifacts: tuple[ArtifactReference, ...] = ()
 
     def content(self) -> MessageContent:
-        return MessageContent(text=self.text[:4000])
+        return MessageContent(text=self.text[:4000], artifacts=self.artifacts)
 
 
 STATUS = {
@@ -51,9 +54,18 @@ STATUS = {
 
 
 class MasterAgent:
-    def __init__(self, runs: RunService, worker_ready: Callable[[], bool] | None = None) -> None:
+    def __init__(
+        self,
+        runs: RunService,
+        worker_ready: Callable[[], bool] | None = None,
+        *,
+        provider_status: Callable[[], str] | None = None,
+        report: Callable[[UUID, UUID], ArtifactReference] | None = None,
+    ) -> None:
         self.runs = runs
         self.worker_ready = worker_ready
+        self.provider_status = provider_status
+        self.report = report
 
     def handle(
         self,
@@ -141,7 +153,8 @@ class MasterAgent:
                 if self.worker_ready
                 else "bilinmiyor"
             )
-            return Reply(f"Uygulama veritabanı erişilebilir. Yürütücü: {worker}.")
+            provider = f" İletişim: {self.provider_status()}." if self.provider_status else ""
+            return Reply(f"Uygulama veritabanı erişilebilir. Yürütücü: {worker}.{provider}")
         if name == CommandName.AGENTS:
             entries = [
                 f"{agent.id}@{agent.version}: {'etkin' if agent.active else 'devre dışı'}"
@@ -203,8 +216,15 @@ class MasterAgent:
             return Reply(
                 "Onay kaydedildi." if decision.approved else "Ret kararı kaydedildi.",
                 approval.run_id,
+                decision_recorded=True,
             )
         run = self.runs.owned_run(command.identifier, owner)
+        if name == CommandName.REPORT:
+            if self.report is None:
+                return Reply("Bu kanalda rapor teslimi etkin değil.", run.id)
+            return Reply(
+                "Doğrulanmış çalıştırma raporu.", run.id, artifacts=(self.report(run.id, owner),)
+            )
         if name == CommandName.CANCEL:
             cancelled = self.runs.cancel(run.id, actor)
             text = (

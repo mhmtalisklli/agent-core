@@ -18,6 +18,7 @@ from agentcore.communication.contracts import (
     DeliveryOutcome,
     DeliveryStatus,
     HistoryMessage,
+    InboundMessage,
     InboxStatus,
     InteractiveAction,
     MessageContent,
@@ -58,6 +59,7 @@ class CommunicationEngine:
         *,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         send_interval: timedelta = timedelta(milliseconds=250),
+        max_attempts: int = MAX_ATTEMPTS,
     ) -> None:
         if send_interval < timedelta(0):
             raise ValueError("send_interval must be nonnegative")
@@ -67,6 +69,7 @@ class CommunicationEngine:
         self.master = master
         self.clock = clock
         self.send_interval = send_interval
+        self.max_attempts = max_attempts
         self.account_id = provider.account.id
         self._running = False
 
@@ -99,7 +102,7 @@ class CommunicationEngine:
                         expected.external_id,
                     ):
                         raise ValueError("Communication account is not provisioned")
-                    repo.recover(self.account_id, self.clock(), MAX_ATTEMPTS)
+                    repo.recover(self.account_id, self.clock(), self.max_attempts)
                 self._running = True
                 self._connection_check = lambda: connection.scalar(text("SELECT 1"))
                 yield
@@ -116,7 +119,12 @@ class CommunicationEngine:
             raise RuntimeError("Start the communication engine before processing messages")
         self._connection_check()
 
-    def poll(self) -> int:
+    def poll(
+        self,
+        *,
+        observe: Callable[[InboundMessage], None] | None = None,
+        redact: Callable[[InboundMessage], bool] | None = None,
+    ) -> int:
         self._guard()
         with self._transaction() as repo:
             account = repo.account(self.account_id)
@@ -133,10 +141,27 @@ class CommunicationEngine:
                 assert account is not None
                 if account.cursor != cursor:
                     raise RuntimeError("Communication cursor changed during polling")
-                repo.ingest(message, self.clock())
+                stored = (
+                    message.model_copy(update={"content": None})
+                    if redact and redact(message)
+                    else message
+                )
+                repo.ingest(stored, self.clock())
                 account.cursor = cursor = message.cursor
                 accepted += 1
+            if observe:
+                observe(message)
+            acknowledge = getattr(self.provider, "acknowledge", None)
+            if acknowledge is not None:
+                acknowledge(message)
         return accepted
+
+    def record_poll(self, when: datetime) -> None:
+        self._guard()
+        with self._transaction() as repo:
+            account = repo.account(self.account_id, lock=True)
+            if account is not None:
+                account.last_poll_at = when
 
     def history(
         self,
@@ -167,6 +192,19 @@ class CommunicationEngine:
             conversation, operator = identity
             content = MessageContent.model_validate(row.content)
             action = repo.action(content.action_id) if content.action_id else None
+            if (
+                content.action_id
+                and self.provider.account.provider == "telegram"
+                and (
+                    row.interaction_message_id is None
+                    or not repo.delivered_action(
+                        conversation.id,
+                        row.interaction_message_id,
+                        content.action_id,
+                    )
+                )
+            ):
+                action = None
             claim = uuid4()
             row.status, row.claim_id = InboxStatus.PROCESSING, claim
             row.attempts += 1
@@ -201,7 +239,9 @@ class CommunicationEngine:
                 row = repo.message(context.inbox_id)
                 if row is not None and row.claim_id == work.claim:
                     row.status = (
-                        InboxStatus.FAILED if row.attempts >= MAX_ATTEMPTS else InboxStatus.RECEIVED
+                        InboxStatus.FAILED
+                        if row.attempts >= self.max_attempts
+                        else InboxStatus.RECEIVED
                     )
                     row.claim_id = None
                     row.retry_at = self.clock() + timedelta(seconds=2**row.attempts)
@@ -226,6 +266,9 @@ class CommunicationEngine:
                     priority=NotificationPriority.NORMAL,
                     content=reply.content(),
                     required_capability=reply.required_capability,
+                    dismiss_message_id=row.interaction_message_id
+                    if reply.decision_recorded
+                    else None,
                     run_id=reply.run_id,
                 ),
                 self.clock(),
@@ -336,6 +379,12 @@ class CommunicationEngine:
                 row.status, row.content = DeliveryStatus.SUPPRESSED, None
                 return None
             conversation, _ = identity
+            content = MessageContent.model_validate(row.content)
+            if any(
+                artifact.operator_id != conversation.operator_id for artifact in content.artifacts
+            ):
+                row.status, row.content = DeliveryStatus.SUPPRESSED, None
+                return None
             claim = uuid4()
             row.status, row.claim_id = DeliveryStatus.SENDING, claim
             row.attempts += 1
@@ -348,7 +397,8 @@ class CommunicationEngine:
                 correlation_id=row.correlation_id,
                 recipient_id=conversation.recipient_id,
                 created_at=row.created_at,
-                content=MessageContent.model_validate(row.content),
+                content=content,
+                dismiss_message_id=row.interaction_message_id,
             )
 
     def deliver_next(self) -> bool:
@@ -374,9 +424,12 @@ class CommunicationEngine:
             row.claim_id = None
             if result.outcome == DeliveryOutcome.ACCEPTED:
                 row.status, row.external_delivery_id = DeliveryStatus.SENT, result.external_id
+                account = repo.account(self.account_id, lock=True)
+                if account is not None:
+                    account.last_delivery_at = now
             elif result.outcome == DeliveryOutcome.AMBIGUOUS:
                 row.status = DeliveryStatus.UNKNOWN
-            elif result.outcome == DeliveryOutcome.TEMPORARY and row.attempts < MAX_ATTEMPTS:
+            elif result.outcome == DeliveryOutcome.TEMPORARY and row.attempts < self.max_attempts:
                 row.status = DeliveryStatus.PENDING
                 row.retry_at = now + timedelta(
                     seconds=max(2**row.attempts, result.retry_after_seconds or 0)

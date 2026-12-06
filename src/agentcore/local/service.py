@@ -1,0 +1,186 @@
+from __future__ import annotations
+
+import signal
+from datetime import timedelta
+from functools import partial
+from threading import Event, Thread
+from typing import Any
+
+from sqlalchemy import Engine, create_engine, func, select, text
+from sqlalchemy.orm import sessionmaker
+
+from agentcore.communication.artifacts import ArtifactStore
+from agentcore.communication.engine import CommunicationEngine
+from agentcore.communication.models import AccountRow, MessageRow
+from agentcore.examples.catalog import load_agents
+from agentcore.local.control import Control
+from agentcore.master.service import MasterAgent
+from agentcore.services.runs import RunService
+from agentcore.settings import Settings
+from agentcore.telegram.api import TelegramAPI, TelegramError, read_token
+from agentcore.telegram.provider import TelegramCommunicationProvider, account_for, verify_bot
+from agentcore.workflows.registry import WorkflowRegistry
+from agentcore.workflows.worker import Worker
+
+CONNECTIVITY_LABELS = {
+    "unknown": "bilinmiyor",
+    "healthy": "sağlıklı",
+    "degraded": "aksıyor",
+    "disconnected": "bağlı değil",
+}
+
+
+def provider_label(provider: TelegramCommunicationProvider) -> str:
+    return CONNECTIVITY_LABELS[provider.connectivity]
+
+
+def database_for(settings: Settings) -> Engine:
+    return create_engine(
+        settings.sqlalchemy_url,
+        pool_pre_ping=True,
+        hide_parameters=True,
+        connect_args={"connect_timeout": 5, "options": "-c timezone=UTC"},
+    )
+
+
+def runs_for(settings: Settings, engine: Engine) -> RunService:
+    agents = load_agents(settings.agent_config)
+    return RunService(
+        sessionmaker(engine),
+        agents,
+        WorkflowRegistry.load(
+            settings.workflow_config,
+            agents,
+        ),
+    )
+
+
+def diagnostics(database: Engine, settings: Settings) -> dict[str, Any]:
+    with sessionmaker(database)() as db:
+        schema = db.scalar(text("SELECT version_num FROM alembic_version"))
+        result: dict[str, Any] = {"postgresql": "ready", "schema_revision": schema}
+        if settings.telegram_account_id is not None:
+            account = db.get(AccountRow, settings.telegram_account_id)
+            if account is not None:
+                counts = db.execute(
+                    select(MessageRow.direction, MessageRow.status, func.count())
+                    .where(MessageRow.account_id == account.id)
+                    .group_by(MessageRow.direction, MessageRow.status)
+                )
+                result["queues"] = {
+                    f"{direction}:{state}": count for direction, state, count in counts
+                }
+                result["last_poll"] = (
+                    account.last_poll_at.isoformat() if account.last_poll_at else None
+                )
+                result["last_delivery"] = (
+                    account.last_delivery_at.isoformat() if account.last_delivery_at else None
+                )
+        return result
+
+
+def telegram_loop(
+    settings: Settings,
+    database: Engine,
+    runs: RunService,
+    worker: Worker,
+    stop: Event,
+    state: dict[str, Any],
+) -> None:
+    if not settings.telegram_enabled:
+        state["connectivity"] = "disabled"
+        stop.wait()
+        return
+    failures = 0
+    while not stop.is_set():
+        try:
+            with TelegramAPI(
+                read_token(settings.telegram_token_file),
+                connect_timeout=settings.telegram_connect_timeout,
+                read_timeout=settings.telegram_read_timeout,
+            ) as api:
+                bot = verify_bot(api)
+                account = account_for(bot, settings.telegram_account_id)
+                artifacts = ArtifactStore(settings.artifact_directory, runs)
+                provider = TelegramCommunicationProvider(
+                    api,
+                    settings,
+                    bot,
+                    account,
+                    read_artifact=artifacts.read,
+                )
+                master = MasterAgent(
+                    runs,
+                    worker.ready.is_set,
+                    report=artifacts.report,
+                    provider_status=partial(provider_label, provider),
+                )
+                communication = CommunicationEngine(
+                    database,
+                    provider,
+                    master,
+                    max_attempts=settings.telegram_max_attempts,
+                    send_interval=timedelta(seconds=settings.telegram_send_interval),
+                )
+                state["bot"] = bot.username
+                last_poll = None
+                with communication.start():
+                    state["poller_owned"] = True
+                    state.pop("error", None)
+                    while not stop.is_set():
+                        communication.poll()
+                        if provider.last_poll and provider.last_poll != last_poll:
+                            last_poll = provider.last_poll
+                            communication.record_poll(last_poll)
+                        for _ in range(20):
+                            if not communication.process_next():
+                                break
+                        communication.project_notifications()
+                        communication.deliver_next()
+                        failures = 0
+                        state.update(
+                            connectivity=provider.connectivity,
+                            error=provider.poll_error,
+                            communication_ready=provider.connectivity == "healthy",
+                        )
+                        stop.wait(0.2)
+        except TelegramError as error:
+            state.update(connectivity="disconnected", error=error.kind)
+            if error.kind in {"invalid_token", "forbidden", "webhook_conflict"}:
+                stop.wait()
+                return
+        except (OSError, ValueError):
+            state.update(connectivity="disconnected", error="configuration_unavailable")
+            stop.wait()
+            return
+        except Exception:
+            state.update(connectivity="disconnected", error="worker_unavailable_or_locked")
+        finally:
+            state.update(communication_ready=False, poller_owned=False)
+        failures += 1
+        stop.wait(min(settings.telegram_retry_ceiling, 2 ** min(failures, 8)))
+
+
+def serve(settings: Settings, control: Control) -> None:
+    database = database_for(settings)
+    runs = runs_for(settings, database)
+    worker = Worker(settings, runs)
+    stop = Event()
+    thread = Thread(target=worker.run, name="workflow-execution")
+    state: dict[str, Any] = {"communication_ready": False, "poller_owned": False}
+
+    def snapshot() -> dict[str, Any]:
+        return {"status": "running", "execution_ready": worker.ready.is_set(), **state}
+
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, lambda *_: stop.set())
+    try:
+        with control.serve(stop, snapshot):
+            thread.start()
+            try:
+                telegram_loop(settings, database, runs, worker, stop, state)
+            finally:
+                worker.stop.set()
+                thread.join()
+    finally:
+        database.dispose()

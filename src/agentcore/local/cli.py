@@ -1,0 +1,343 @@
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import plistlib
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from time import monotonic, sleep
+from typing import Any
+
+from psycopg.conninfo import conninfo_to_dict
+
+from agentcore.communication.contracts import Capability, OperatorBinding, OperatorIdentity
+from agentcore.communication.engine import CommunicationEngine, provision_operator
+from agentcore.communication.repository import CommunicationRepository
+from agentcore.local.control import (
+    Control,
+    private_directory,
+    private_open,
+    replace_private,
+    settings_file,
+)
+from agentcore.local.service import database_for, diagnostics, runs_for, serve
+from agentcore.master.service import MasterAgent
+from agentcore.settings import Settings
+from agentcore.telegram.api import TelegramAPI, TelegramError, read_token, token_value
+from agentcore.telegram.pairing import PairingChallenge
+from agentcore.telegram.provider import TelegramCommunicationProvider, account_for, verify_bot
+
+RUNTIME = Path(".agentcore")
+CONTROL = Control(RUNTIME)
+MODULE = "agentcore.local.cli"
+
+
+def managed_database(url: str, *, owner: bool) -> None:
+    details = conninfo_to_dict(url)
+    role = "agentcore_app" if owner else "agentcore_runtime"
+    if (details.get("host"), details.get("port"), details.get("dbname"), details.get("user")) != (
+        "127.0.0.1",
+        "55432",
+        "agentcore",
+        role,
+    ):
+        raise ValueError("Local CLI requires the dedicated AgentCore database")
+
+
+def local_settings(*, owner: bool = False) -> Settings:
+    values = settings_file(RUNTIME / "postgres.env")
+    if not owner:
+        values.update(settings_file(RUNTIME / "runtime.env"))
+    telegram_config = RUNTIME / "telegram.env"
+    if telegram_config.exists():
+        values.update(
+            {
+                key: value
+                for key, value in settings_file(telegram_config).items()
+                if key.startswith("AGENTCORE_TELEGRAM_")
+            }
+        )
+    database_url = values["AGENTCORE_DATABASE_URL"]
+    managed_database(database_url, owner=owner)
+    values["AGENTCORE_CHECKPOINT_DATABASE_URL"] = database_url
+    options: dict[str, Any] = {
+        key.removeprefix("AGENTCORE_").lower(): value
+        for key, value in values.items()
+        if key.removeprefix("AGENTCORE_").lower() in Settings.model_fields
+    }
+    return Settings(**options)
+
+
+def run_postgres(command: str) -> None:
+    subprocess.run([sys.executable, "scripts/local_postgres.py", command], check=True)
+
+
+def setup() -> None:
+    run_postgres("start")
+    values = {**os.environ, **settings_file(RUNTIME / "postgres.env")}
+    database_url = values["AGENTCORE_DATABASE_URL"]
+    managed_database(database_url, owner=True)
+    values["AGENTCORE_CHECKPOINT_DATABASE_URL"] = database_url
+    subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        env=values,
+        check=True,
+    )
+    subprocess.run(
+        [sys.executable, "-m", "agentcore.cli", "setup-checkpoints"],
+        env=values,
+        check=True,
+    )
+    run_postgres("grant-runtime")
+
+
+def start() -> None:
+    private_directory(RUNTIME)
+    if CONTROL.request("status") is not None:
+        print("AgentCore service is already running.")
+        return
+    run_postgres("start")
+    with private_open(
+        RUNTIME / "agentcore.log", os.O_CREAT | os.O_WRONLY | os.O_APPEND, "ab"
+    ) as log:
+        child = subprocess.Popen(
+            [sys.executable, "-m", MODULE, "serve"],
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=log,
+            start_new_session=True,
+        )
+    deadline = monotonic() + 12
+    while monotonic() < deadline:
+        if CONTROL.request("status") is not None:
+            print("AgentCore service started.")
+            return
+        if child.poll() is not None:
+            break
+        sleep(0.1)
+    raise RuntimeError("AgentCore service did not start; inspect local logs")
+
+
+def stop() -> None:
+    response = CONTROL.request("stop")
+    if response is not None:
+        deadline = monotonic() + 65
+        while CONTROL.socket_path.exists():
+            if monotonic() >= deadline:
+                raise RuntimeError("AgentCore shutdown is still in progress")
+            sleep(0.15)
+    run_postgres("stop")
+
+
+def status(*, doctor: bool = False) -> None:
+    result = CONTROL.request("status") or {"status": "stopped"}
+    try:
+        settings = local_settings()
+        database = database_for(settings)
+        try:
+            result.update(diagnostics(database, settings))
+        finally:
+            database.dispose()
+        if doctor and settings.telegram_enabled:
+            try:
+                with telegram_api(settings) as api:
+                    result["verified_bot"] = verify_bot(api).username
+            except TelegramError as error:
+                result["telegram_check"] = error.kind
+    except Exception:
+        result.setdefault("postgresql", "unavailable_or_unconfigured")
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+def logs() -> None:
+    with private_open(RUNTIME / "agentcore.log", os.O_RDONLY, "rb") as stream:
+        size = stream.seek(0, os.SEEK_END)
+        stream.seek(max(0, size - 32768))
+        print("\n".join(stream.read().decode("utf-8", errors="replace").splitlines()[-80:]))
+
+
+def telegram_api(settings: Settings) -> TelegramAPI:
+    return TelegramAPI(
+        read_token(settings.telegram_token_file),
+        connect_timeout=settings.telegram_connect_timeout,
+        read_timeout=settings.telegram_read_timeout,
+    )
+
+
+def setup_telegram() -> None:
+    if not sys.stdin.isatty():
+        raise RuntimeError("Telegram setup requires a local interactive terminal")
+    settings = local_settings(owner=True)
+    token = token_value(getpass.getpass("New BotFather token: ").strip())
+    with TelegramAPI(
+        token,
+        connect_timeout=settings.telegram_connect_timeout,
+        read_timeout=settings.telegram_read_timeout,
+    ) as api:
+        bot = verify_bot(api)
+    account = account_for(bot, None)
+    private_directory(RUNTIME)
+    replace_private(RUNTIME / "telegram.token", token.get_secret_value().encode("ascii"))
+    replace_private(
+        RUNTIME / "telegram.env",
+        (
+            f"AGENTCORE_TELEGRAM_ENABLED=true\nAGENTCORE_TELEGRAM_ACCOUNT_ID={account.id}\n"
+            "AGENTCORE_TELEGRAM_TOKEN_FILE=.agentcore/telegram.token\n"
+        ).encode("ascii"),
+    )
+    print(f"Verified @{bot.username}. Run the local pairing command before starting the service.")
+
+
+def pair(workflows: list[str]) -> None:
+    if not sys.stdin.isatty():
+        raise RuntimeError("Pairing requires a local interactive terminal")
+    if CONTROL.request("status") is not None:
+        raise RuntimeError("Stop the local service before pairing")
+    settings = local_settings(owner=True)
+    if not settings.telegram_enabled:
+        raise ValueError("Run telegram setup before pairing")
+    database = database_for(settings)
+    try:
+        runs = runs_for(settings, database)
+        allowed = {item.id for item in runs.workflows.definitions.values() if item.active}
+        if not workflows or not set(workflows) <= allowed:
+            raise ValueError("Pairing workflow allowlist contains unknown workflows")
+        with telegram_api(settings) as api:
+            bot = verify_bot(api)
+            account = account_for(bot, settings.telegram_account_id)
+            with runs.sessions.begin() as session:
+                CommunicationRepository(session).provision_account(account)
+            provider = TelegramCommunicationProvider(api, settings, bot, account)
+            engine = CommunicationEngine(database, provider, MasterAgent(runs))
+            challenge = PairingChallenge(account.id)
+            with engine.start():
+                print(f"Send the single-use challenge to @{bot.username} in a private chat:")
+                print(challenge.phrase, flush=True)
+                while challenge.candidate is None and monotonic() < challenge.deadline:
+                    engine.poll(observe=challenge.observe, redact=challenge.is_challenge)
+                    if provider.poll_error in {"invalid_token", "forbidden", "poll_conflict"}:
+                        raise TelegramError(provider.poll_error)
+                    sleep(0.2)
+                if not challenge.candidate:
+                    raise ValueError("Pairing challenge expired")
+                sender, recipient = challenge.candidate
+                print(f"Verified private Telegram user {sender}, chat {recipient}.")
+                approved = input("Type yes to authorize this exact identity: ").strip() == "yes"
+                sender, recipient = challenge.confirm(approved)
+                operator = OperatorIdentity(
+                    display_name="AgentCore owner",
+                    capabilities=frozenset(Capability),
+                    workflows=frozenset(workflows),
+                )
+                provision_operator(
+                    runs.sessions,
+                    account,
+                    operator,
+                    OperatorBinding(
+                        account_id=account.id,
+                        operator_id=operator.id,
+                        sender_id=sender,
+                        recipient_id=recipient,
+                    ),
+                )
+            try:
+                provider.register_commands()
+            except TelegramError:
+                print("Pairing saved. The optional command menu could not be registered.")
+            else:
+                print("Pairing saved and Turkish commands registered.")
+    finally:
+        database.dispose()
+
+
+def launchd_template() -> None:
+    root = Path.cwd()
+    postgres_bin = shutil.which("pg_ctl")
+    if postgres_bin is None:
+        raise ValueError("PostgreSQL tools must be on PATH when generating the template")
+    value = {
+        "Label": "local.agentcore",
+        "ProgramArguments": [sys.executable, "-m", MODULE, "foreground"],
+        "WorkingDirectory": str(root),
+        "RunAtLoad": True,
+        "Umask": 0o077,
+        "EnvironmentVariables": {
+            "PATH": f"{Path(postgres_bin).parent}:/usr/bin:/bin:/usr/sbin:/sbin"
+        },
+        "StandardOutPath": str(root / RUNTIME / "launchd.log"),
+        "StandardErrorPath": str(root / RUNTIME / "launchd.log"),
+    }
+    sys.stdout.buffer.write(plistlib.dumps(value))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Manage the checkout-owned AgentCore service")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for command in (
+        "setup",
+        "start",
+        "stop",
+        "restart",
+        "status",
+        "logs",
+        "doctor",
+        "serve",
+        "foreground",
+        "launchd-template",
+    ):
+        commands.add_parser(command)
+    telegram = commands.add_parser("telegram").add_subparsers(dest="action", required=True)
+    telegram.add_parser("setup")
+    telegram.add_parser("verify")
+    telegram.add_parser("pair").add_argument(
+        "--workflows",
+        default="deterministic,approval",
+        help="Comma-separated allowlist of workflows for the new operator",
+    )
+    arguments = parser.parse_args()
+    command = arguments.command
+    if command == "setup":
+        setup()
+    elif command == "start":
+        start()
+    elif command == "stop":
+        stop()
+    elif command == "restart":
+        stop()
+        start()
+    elif command == "status" or command == "doctor":
+        status(doctor=command == "doctor")
+    elif command == "logs":
+        logs()
+    elif command == "launchd-template":
+        launchd_template()
+    elif command in {"serve", "foreground"}:
+        if command == "foreground":
+            run_postgres("start")
+        serve(local_settings(), CONTROL)
+    elif arguments.action == "setup":
+        setup_telegram()
+    elif arguments.action == "pair":
+        pair(arguments.workflows.split(","))
+    else:
+        settings = local_settings(owner=True)
+        with telegram_api(settings) as api:
+            bot = verify_bot(api)
+            print(f"Verified @{bot.username}. No active webhook.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except TelegramError as error:
+        raise SystemExit(f"Telegram unavailable ({error.kind}).") from None
+    except subprocess.CalledProcessError:
+        raise SystemExit("A local setup operation failed. Inspect local service status.") from None
+    except Exception:
+        raise SystemExit(
+            "AgentCore command failed. Check local configuration and service status."
+        ) from None
