@@ -8,7 +8,7 @@ from pydantic import AwareDatetime, JsonValue
 
 from agentcore.contracts import Contract
 
-FACTOR_VERSION = "football-context-v1"
+FACTOR_VERSION = "football-context-v2"
 FACTOR_GROUPS = {
     "statistical": (
         "recent_form",
@@ -39,6 +39,7 @@ FACTOR_GROUPS = {
         "manager_pressure",
         "internal_conflict",
     ),
+    "fixture": ("competition_context", "registered_squads"),
     "tactical": ("formation", "style", "tactical_change", "manager_change", "style_interaction"),
     "environment": ("referee", "weather", "venue", "rest_days", "travel", "congestion"),
 }

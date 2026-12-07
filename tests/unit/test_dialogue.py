@@ -8,7 +8,7 @@ from agentcore.providers.base import DataClass
 from agentcore.providers.router import ModelRouter
 
 
-def test_multiple_tools_and_synthesis_use_private_requests():
+def test_multiple_reads_share_one_private_planning_request():
     class SyntheticRouter:
         def __init__(self):
             self.requests = []
@@ -20,7 +20,7 @@ def test_multiple_tools_and_synthesis_use_private_requests():
                             {"tool": "pending"},
                             {"tool": "unregistered"},
                         ],
-                        "answer": "Veriler denetleniyor.",
+                        "answer": "Veritabanı kapalı, iş beklemiyor.",
                     },
                     {
                         "answer": "Veritabanı erişilebilir, 2 iş bekliyor.",
@@ -54,7 +54,8 @@ def test_multiple_tools_and_synthesis_use_private_requests():
     assert result.calls == ("health", "pending")
     assert result.scopes == {Capability.STATUS, Capability.RUNS}
     assert all(item.data_class == DataClass.PRIVATE for item in router.requests)
-    assert "2 iş bekliyor" in router.requests[1].messages[1].content
+    assert len(router.requests) == 1
+    assert result.text == "Veritabanı erişilebilir.\n\n2 iş bekliyor."
 
 
 def test_revoked_tool_is_never_called():
@@ -113,3 +114,47 @@ def test_audited_match_facts_are_not_rephrased_by_the_model():
         )
     )
     assert result is not None and result.text == facts
+
+
+def test_cloud_uses_only_closed_project_words_and_no_history():
+    from datetime import UTC, datetime
+
+    from agentcore.communication.contracts import HistoryMessage, MessageContent
+    from agentcore.master.cloud_scope import public_project_question
+
+    class SyntheticRouter:
+        def __init__(self):
+            self.requests = []
+
+        async def interpret(self, owner, request, validate, **kwargs):
+            self.requests.append((request, kwargs.get("agent")))
+            return validate({"calls": [{"tool": "match_research"}]})
+
+    router = SyntheticRouter()
+    dialogue = Dialogue(cast(ModelRouter, router), "groq_gpt_oss")
+    history = [
+        HistoryMessage(
+            id=1,
+            direction="inbound",
+            correlation_id=uuid4(),
+            created_at=datetime.now(UTC),
+            content=MessageContent(text="unshared history"),
+        )
+    ]
+    result = asyncio.run(
+        dialogue.run(
+            "Bugün maç analizi ne durumda?",
+            uuid4(),
+            uuid4(),
+            history,
+            {"match_research": ReadTool("Maç araştırması", Capability.RUNS, lambda _: "5 kayıt")},
+            lambda _: True,
+        )
+    )
+    assert result is not None and result.text == "5 kayıt"
+    [(request, agent)] = router.requests
+    assert request.data_class is DataClass.PUBLIC and agent == "football_analysis"
+    assert request.native_read_plan and "unshared history" not in request.messages[1].content
+    assert not public_project_question("Bugün maç analizi Ali")
+    assert not public_project_question("Bugün maç analizi 12345")
+    assert not public_project_question("Bugün maç analizi http://server.local")

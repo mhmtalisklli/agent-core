@@ -103,6 +103,11 @@ def render(
     ]
     if common_missing:
         lines.append("Bu maçlarda doğrulanamadı: " + ", ".join(common_missing) + ".")
+    if any(row.contributions for row in run.rows):
+        lines.append(
+            "Uzman katkıları: takım formu, yarış bağlamı ve gol modeli yerel kayıtlardan. "
+            "İzinli haber kaynağı doğrulanamadı. Kadro kapsamı maç bazında değişiyor."
+        )
     lines.append("Form: maç başına puan. Form, gol ortalaması ve beklenen gol sırası ev/deplasman.")
     if results is not None and not results:
         lines.append("Gerçek skorlar henüz doğrulanmadı.")
@@ -137,6 +142,29 @@ def render(
             }
             reason = reasons.get(match.abstention or "", "başlama bilgisi doğrulanamadı")
             lines.append(f"Olasılık yayımlanmadı: {reason}.")
+        if match.contributions:
+            by_field = {
+                fact.factor: fact.value for fact in match.factors if fact.status == "verified"
+            }
+            details = []
+            rest = by_field.get("rest_days")
+            squad = by_field.get("registered_squads")
+            if (
+                isinstance(rest, list)
+                and len(rest) == 2
+                and all(isinstance(v, (int, float)) for v in rest)
+            ):
+                details.append(f"dinlenme {rest[0]} / {rest[1]} gün")
+            if (
+                isinstance(squad, list)
+                and len(squad) == 2
+                and all(isinstance(v, int) for v in squad)
+            ):
+                details.append(f"kayıtlı kadro {squad[0]} / {squad[1]} oyuncu")
+            if by_field.get("starting_lineups"):
+                details.append("iki ilk 11 doğrulandı")
+            if details:
+                lines.append("Bağlam · " + " · ".join(details) + ".")
         if results:
             lines.append("Gerçek skor: " + results.get(match.fixture, "henüz doğrulanmadı"))
     lines.extend(

@@ -211,7 +211,10 @@ def telegram_loop(
                     master,
                     max_attempts=settings.telegram_max_attempts,
                     summary_hour=settings.daily_activity_summary_hour,
-                    dialogue=Dialogue(router)
+                    dialogue=Dialogue(
+                        router,
+                        settings.model_project_cloud if settings.football_public_analysis else None,
+                    )
                     if interpreter is not None and router is not None
                     else None,
                     send_interval=timedelta(seconds=settings.telegram_send_interval),
@@ -301,6 +304,7 @@ def serve(settings: Settings, control: Control) -> None:
     football = football_for(settings, database)
     if football and settings.football_public_analysis:
         football.research.router = router
+        football.daily_research.public_review_model = settings.model_project_cloud
     runs = runs_for(settings, database, specialists, football)
     worker = Worker(settings, runs)
     thread = Thread(target=worker.run, name="workflow-execution")

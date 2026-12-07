@@ -139,3 +139,32 @@ def test_historical_market_comparison_excludes_date_precision_and_future():
         ("match", "result", "home", "synthetic"): (0.5,),
     }
     assert historical_comparison([item], kickoff - timedelta(seconds=1)) == {}
+
+
+def test_cloud_history_requires_separate_openfootball_provenance():
+    from agentcore.domains.football.contracts import Fixture, SourceObservation, Team
+    from agentcore.domains.football.daily.public_review import public_source
+
+    now = datetime.now(UTC)
+    observation = SourceObservation(
+        provider="openfootball",
+        source_id="public",
+        url="https://raw.githubusercontent.com/openfootball/archive/public.json",
+        retrieved_at=now,
+    )
+    fixture = Fixture(
+        competition="eng_pl",
+        season="2026-27",
+        home=Team(id="home", name="Home"),
+        away=Team(id="away", name="Away"),
+        source_date=now.date(),
+        source=observation,
+        status="listed",
+    )
+    assert public_source(fixture)
+    assert not public_source(fixture.model_copy(update={"corroboration": observation}))
+    assert not public_source(
+        fixture.model_copy(
+            update={"source": observation.model_copy(update={"provider": "pitchapi"})}
+        )
+    )

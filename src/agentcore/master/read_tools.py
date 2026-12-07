@@ -33,16 +33,37 @@ def catalog(master: MasterAgent, context: CommandContext) -> dict[str, ReadTool]
     def recent_runs(call: ToolCall, *, pending: bool = False) -> str:
         from agentcore.master.service import STATUS
 
+        if call.reference == "recent":
+            inbound = {
+                item.correlation_id for item in context.recent if item.direction == "inbound"
+            }
+            previous = next(
+                (
+                    item
+                    for item in reversed(context.recent)
+                    if item.run_id and item.correlation_id in inbound
+                ),
+                None,
+            )
+            if previous is None or previous.run_id is None:
+                return "Ali, hangi işi kastettiğini netleştirebilir misin?"
+            linked = {
+                item.run_id
+                for item in context.recent
+                if item.run_id and item.correlation_id == previous.correlation_id
+            }
+            if len(linked) != 1 or any(
+                item.correlation_id == previous.correlation_id
+                and (item.content.text or "").lstrip().startswith("/batch ")
+                for item in context.recent
+            ):
+                return "Ali, önceki istekte birden fazla iş var. Hangisine bakalım?"
+            run = master.runs.owned_run(previous.run_id, owner)
+            return f"Ali, sözünü ettiğin iş {STATUS[run.status]}."
         runs = master.runs.owned_runs(owner)
         if pending:
             runs = [run for run in runs if run.status not in TERMINAL_STATUSES]
         selected = runs[: call.limit]
-        if call.reference == "recent":
-            referenced = next(
-                (item.run_id for item in reversed(context.recent) if item.run_id), None
-            )
-            if referenced is not None:
-                selected = [master.runs.owned_run(referenced, owner)]
         counts = Counter(STATUS[run.status] for run in selected)
         if not counts:
             return "Eşleşen iş kaydı yok."

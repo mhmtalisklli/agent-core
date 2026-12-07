@@ -237,6 +237,19 @@ class CloudProvider:
             body["tool_choice"] = {"type": "function", "function": {"name": "record_number"}}
         if self.provider == "groq" and request.model.startswith("openai/gpt-oss-"):
             body["reasoning_effort"] = "low"
+            if request.native_read_plan:
+                body.pop("response_format", None)
+                body["tools"] = [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "submit_read_plan",
+                            "description": "Propose read-only tools without executing them.",
+                            "parameters": request.schema_,
+                        },
+                    }
+                ]
+                body["tool_choice"] = {"type": "function", "function": {"name": "submit_read_plan"}}
         if self.provider == "openrouter":
             body["provider"] = {
                 "allow_fallbacks": False,
@@ -256,6 +269,13 @@ class CloudProvider:
         return path, body
 
     async def generate(self, request: ProviderRequest) -> ProviderResponse:
+        if request.native_read_plan and (
+            self.provider != "groq"
+            or request.model != "openai/gpt-oss-20b"
+            or request.schema_ is None
+            or request.synthetic_tool_probe
+        ):
+            raise ProviderError(ProviderErrorCode.UNAUTHORIZED)
         if request.synthetic_tool_probe and request.data_class != DataClass.SYNTHETIC:
             raise ProviderError(ProviderErrorCode.UNAUTHORIZED)
         if not request.externally_shareable:
@@ -308,7 +328,14 @@ class CloudProvider:
             api_cost_usd=0,
         )
         try:
-            if request.synthetic_tool_probe:
+            if request.native_read_plan:
+                calls = reply["choices"][0]["message"]["tool_calls"]
+                if len(calls) != 1 or calls[0]["function"]["name"] != "submit_read_plan":
+                    raise ValueError("Unexpected plan function")
+                parsed = payload_schema.validate_python(
+                    json.loads(calls[0]["function"]["arguments"])
+                )
+            elif request.synthetic_tool_probe:
                 if gemini:
                     parts = reply["candidates"][0]["content"]["parts"]
                     call = next(part["functionCall"] for part in parts if "functionCall" in part)

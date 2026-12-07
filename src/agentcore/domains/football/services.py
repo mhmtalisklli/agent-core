@@ -17,6 +17,7 @@ from agentcore.domains.football.contracts import (
 )
 from agentcore.domains.football.daily.advanced import advanced
 from agentcore.domains.football.daily.service import DailyInput, DailyReport, DailyResearch
+from agentcore.domains.football.daily.specialists import NEWS_SOURCE_BLOCKER
 from agentcore.domains.football.data_research import DataReport, DataResearch
 from agentcore.domains.football.pitch_bulk import match_evidence, scheduled_bulk
 from agentcore.domains.football.providers import (
@@ -330,7 +331,7 @@ class FootballService:
             status="kaynak engeli",
             competition="multi",
             season=self.current,
-            lines=["Otomatik kullanım izni doğrulanmış resmî feed yok."],
+            lines=[NEWS_SOURCE_BLOCKER],
         )
 
     async def quality(self, context: AgentContext, data: FootballInput) -> IngestionReport:

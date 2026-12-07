@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     scheduler_cloud_catalog: Path | None = None
     scheduler_cloud_daily_requests: int = Field(default=12, ge=1, le=20)
     model_enabled: bool = False
+    model_project_cloud: str | None = None
     model_catalog: Path = Path("config/models/default.toml")
     model_prompt: Path = Path("prompts/master/intent/v2.txt")
     model_daily_tokens: int = Field(default=100_000, ge=1)

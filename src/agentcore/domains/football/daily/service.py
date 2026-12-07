@@ -30,6 +30,13 @@ from agentcore.domains.football.daily.math import (
     valid,
 )
 from agentcore.domains.football.daily.presentation import message_pages, render
+from agentcore.domains.football.daily.public_review import review_public_history
+from agentcore.domains.football.daily.specialists import (
+    Contribution,
+    contextual_findings,
+    contribution_record,
+    squad_snapshots,
+)
 from agentcore.domains.football.pitch_bulk import coverage as pitch_coverage
 from agentcore.domains.football.pitch_bulk import match_evidence, pitch_bulk
 from agentcore.domains.football.providers import ProviderFault
@@ -39,6 +46,7 @@ from agentcore.domains.football.research.features import Feature, FeatureState, 
 from agentcore.domains.football.research.models import grid, outcome, rates
 from agentcore.domains.football.research.service import Request, Research
 from agentcore.domains.football.research.store import ResearchRow, ResearchStore
+from agentcore.persistence.models import RunRow
 from agentcore.platform.models import OccurrenceRow
 
 if TYPE_CHECKING:
@@ -66,6 +74,7 @@ class DailyMatch(Contract):
     probabilities: dict[str, list[float]]
     abstention: str | None
     model: str = MODEL
+    contributions: list[Contribution] = Field(default_factory=list)
 
 
 class DailyRun(Contract):
@@ -144,6 +153,7 @@ class DailyResearch:
         self.football = football
         self.research = research
         self.store = ResearchStore(research.repository.sessions)
+        self.public_review_model: str | None = None
 
     def saved_report(self, workflow: WorkflowRun, now: datetime) -> DailyRun | None:
         """Recover today's audited presentation for reports created before this renderer."""
@@ -379,6 +389,7 @@ class DailyResearch:
             if saved:
                 return report(DailyRun.model_validate(saved.data))
             grouped = self.research.rows(Request(), start)
+            squads = squad_snapshots(db, self.football.current, start)
             rows = []
             counts = dict.fromkeys(grouped, 0)
             quarantine = {}
@@ -409,6 +420,9 @@ class DailyResearch:
                         for finding in factors
                         if finding.factor not in {extra.factor for extra in rest}
                     ] + rest
+                    contextual = contextual_findings(item, observed(item), squads.get(league, {}))
+                    added = {entry.factor for entry in contextual}
+                    factors = [entry for entry in factors if entry.factor not in added] + contextual
                     findings, conflicts = synthesize(factors, start)
                     reason = (
                         "kickoff_unverified"
@@ -435,6 +449,7 @@ class DailyResearch:
                         observed_at=observed(item),
                         snapshot=feature,
                         factors=findings,
+                        contributions=contribution_record(findings, reason is None),
                         synthesis=conflicts,
                         abstention=reason,
                         probabilities=categories(grid(*rates(feature))) if reason is None else {},
@@ -514,6 +529,9 @@ class DailyResearch:
                     "mode": run.mode,
                     "record_key": run.record_key,
                     "flags": {key: [str(v) for v in values] for key, values in failures.items()},
+                    "passed": list[JsonValue](
+                        item.fixture for item in run.rows if item.fixture not in failures
+                    ),
                 },
                 now,
             )
@@ -525,13 +543,32 @@ class DailyResearch:
                 }
             )
             verified = report(publishable)
-            messages = message_pages(
-                render(
-                    publishable,
-                    {item.id: item.name for item in self.football.competitions},
-                    audited=True,
-                )
+            owner_lines = render(
+                publishable,
+                {item.id: item.name for item in self.football.competitions},
+                audited=True,
             )
+            if self.public_review_model and self.research.router:
+                with self.research.repository.sessions() as db:
+                    owner = db.scalar(select(RunRow.owner_id).where(RunRow.id == context.run_id))
+                if owner:
+                    public_notes = await review_public_history(
+                        publishable,
+                        self.research,
+                        self.research.router,
+                        self.public_review_model,
+                        owner,
+                        context.correlation_id,
+                    )
+                    if public_notes:
+                        owner_lines.extend(
+                            (
+                                "",
+                                "Açık maç geçmişi · bulutun seçtiği karşılaştırmalar",
+                                *public_notes,
+                            )
+                        )
+            messages = message_pages(owner_lines)
             return verified.model_copy(
                 update={
                     "lines": [*lines, *verified.lines],
