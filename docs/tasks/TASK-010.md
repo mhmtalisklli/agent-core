@@ -46,4 +46,4 @@ commands were exercised in automated checks.
 
 Groq validated a public-only structured response at USD 0. Gemini was blocked
 by the local daily request budget during this acceptance run. The test suite
-passed 152 tests with 79% aggregate coverage.
+passed 151 tests with 79% aggregate coverage.

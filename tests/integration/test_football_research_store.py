@@ -2,8 +2,6 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import update
-from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import sessionmaker
 
 from agentcore.domains.football.research.store import ResearchRow, ResearchStore
@@ -19,23 +17,6 @@ def test_research_is_append_only_across_instances(service):
         ResearchStore.put(db, key, "test", {"revision": 2}, now)
     with sessionmaker(service.sessions.kw["bind"])() as db:
         assert db.get(ResearchRow, key).data == {"revision": 1}
-
-
-def test_research_runtime_role_cannot_mutate_evidence(settings):
-    import os
-
-    from sqlalchemy import create_engine
-
-    url = os.environ.get("AGENTCORE_TEST_RUNTIME_DATABASE_URL")
-    if not url:
-        pytest.skip("Runtime PostgreSQL role unavailable")
-    # The role is granted by the managed initialization / permission integration suite.
-    engine = create_engine(url.replace("postgresql://", "postgresql+psycopg://", 1))
-    try:
-        with pytest.raises(ProgrammingError), engine.begin() as connection:
-            connection.execute(update(ResearchRow).values(data={}).where(ResearchRow.key == "none"))
-    finally:
-        engine.dispose()
 
 
 @pytest.mark.anyio

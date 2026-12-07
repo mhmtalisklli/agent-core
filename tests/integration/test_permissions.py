@@ -35,6 +35,8 @@ def test_runtime_can_execute_but_cannot_do_ddl_or_mutate_audit(settings):
             "UPDATE communication_operators SET active = false WHERE false",
             "UPDATE communication_accounts SET external_id = 'probe' WHERE false",
             "DELETE FROM communication_messages WHERE false",
+            "UPDATE football.research SET data = '{}' WHERE false",
+            "DELETE FROM football.research WHERE false",
         ):
             try:
                 with pytest.raises(InsufficientPrivilege):
