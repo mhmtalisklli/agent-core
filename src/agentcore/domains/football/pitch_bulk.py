@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 from collections import Counter, defaultdict
+from collections.abc import Collection, Iterable
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from itertools import zip_longest
@@ -34,6 +35,7 @@ EXTRA = ("players/halves", "advanced", "advanced/network", "advanced/players", "
 KNOWN_UNAVAILABLE = ["injuries", "suspensions", "player_availability", "team_news", "season_squads"]
 MINIMUM_REMOTE_RESERVE = 100
 ROUTINE_RESERVE = 100
+CURRENT_LISTING_MAX_AGE = timedelta(hours=3)
 
 
 class PitchBulkClient(PitchAPIProvider):
@@ -108,6 +110,12 @@ def kickoff(value: Any) -> datetime | None:
         return at.astimezone(UTC) if at.tzinfo else None
     except ValueError:
         return None
+
+
+def finished_detail(state: Any, fetched_at: datetime) -> bool:
+    """Recognize completed detail checkpoints written before an explicit phase was stored."""
+    stamp = kickoff(state)
+    return state == "finished" or (stamp is not None and stamp < fetched_at)
 
 
 def record(db: Any, key: str, kind: str, payload: Payload, now: datetime) -> None:
@@ -234,9 +242,13 @@ async def discover(
     with football.repository.sessions.begin() as db:
         ResearchStore.put(
             db,
-            f"pitch-refresh:{now.date()}:{','.join(seasons)}",
+            f"pitch-refresh:{now.isoformat()}:{','.join(seasons)}",
             "pitch_refresh",
-            {"seasons": list(seasons), "requests": adapter.attempts},
+            {
+                "seasons": list(seasons),
+                "scopes": [f"{league}:{season}" for league, season in snapshots],
+                "requests": adapter.attempts,
+            },
             now,
         )
     return snapshots
@@ -275,10 +287,82 @@ def work_items(snapshots: dict[tuple[str, str], Payload]) -> list[tuple[str, str
     return [item for pair in zip_longest(*groups) for item in pair if item is not None]
 
 
-def cached_listings(football: "FootballService") -> dict[tuple[str, str], Payload]:
+def cached_listings(
+    football: "FootballService", as_of: datetime | None = None
+) -> dict[tuple[str, str], Payload]:
+    competition, season = (ResearchRow.data[field].astext for field in ("competition", "season"))
+    rank = func.row_number().over(
+        partition_by=(competition, season),
+        order_by=(ResearchRow.created_at.desc(), ResearchRow.key.desc()),
+    )
+    query = select(ResearchRow.data, rank.label("rank")).where(ResearchRow.kind == "pitch_listing")
+    if as_of is not None:
+        query = query.where(ResearchRow.created_at <= as_of)
+    ranked = query.subquery()
+    with football.repository.sessions() as db:
+        return {
+            (str(data["competition"]), str(data["season"])): data
+            for data in db.scalars(select(ranked.c.data).where(ranked.c.rank == 1))
+        }
+
+
+def unique_links(listings: Iterable[Payload]) -> dict[str, str]:
+    """Use a bijection across the selected source listings, including outside queried targets."""
+    providers: dict[str, set[str]] = defaultdict(set)
+    canonicals: dict[str, set[str]] = defaultdict(set)
+    for listing in listings:
+        mapping = listing.get("mapping")
+        if not isinstance(mapping, dict):
+            continue
+        for match, decision in mapping.items():
+            if not isinstance(decision, dict) or decision.get("status") != "matched":
+                continue
+            canonical = decision.get("canonical")
+            if isinstance(canonical, str) and re.fullmatch(r"[a-f0-9]{64}", canonical):
+                providers[match].add(canonical)
+                canonicals[canonical].add(match)
     return {
-        (str(row.data["competition"]), str(row.data["season"])): row.data
-        for row in read_rows(football, "pitch_listing")
+        match: canonical
+        for match, targets in providers.items()
+        if len(targets) == 1
+        for canonical in targets
+        if len(canonicals[canonical]) == 1
+    }
+
+
+def corroborated_kickoffs(football: "FootballService", cutoff: datetime) -> dict[str, datetime]:
+    with football.repository.sessions() as db:
+        refreshes = db.scalars(
+            select(ResearchRow.data).where(
+                ResearchRow.kind == "pitch_refresh",
+                ResearchRow.created_at <= cutoff,
+                ResearchRow.created_at > cutoff - CURRENT_LISTING_MAX_AGE,
+            )
+        )
+        scopes = {
+            scope
+            for payload in refreshes
+            if isinstance(keys := payload.get("scopes"), list)
+            for scope in keys
+            if isinstance(scope, str)
+        }
+    if not scopes:
+        return {}
+    listings = cached_listings(football, cutoff)
+    links = unique_links(listings.values())
+    return {
+        links[provider]: at
+        for (league, season), payload in listings.items()
+        if season == football.current
+        and f"{league}:{season}" in scopes
+        and isinstance(rows := payload.get("fixtures"), list)
+        for row in rows
+        if isinstance(row, dict)
+        and row.get("status") == "not_started"
+        and isinstance(provider := row.get("id"), str)
+        and provider in links
+        and (at := kickoff(row.get("time_utc"))) is not None
+        and at > cutoff
     }
 
 
@@ -297,20 +381,27 @@ def statistics_match_count(football: "FootballService") -> int:
     return count or 0
 
 
-def detail_metadata(football: "FootballService") -> list[dict[str, Any]]:
+def detail_metadata(
+    football: "FootballService", *, measure_fields: bool = True
+) -> list[dict[str, Any]]:
     keys = ("match", "field", "fixture_state", "competition", "season", "status")
     with football.repository.sessions() as db:
-        query = select(
-            *(ResearchRow.data[key].astext.label(key) for key in keys),
-            literal_column("""CASE WHEN kind='pitch_detail' AND data->>'field'='shots'
+        query = select(*(ResearchRow.data[key].astext.label(key) for key in keys)).where(
+            ResearchRow.kind == "pitch_detail"
+        )
+        if measure_fields:
+            query = query.add_columns(
+                literal_column("""CASE WHEN data->>'field'='shots'
                 THEN jsonb_path_exists(data,
                     '$.data.periods[*].shots[*].expected_goals ? (@.type() == "number")')
                 ELSE false END""").label("has_xg"),
-            literal_column("""CASE WHEN kind='pitch_detail' AND data->>'field'='lineups'
-                THEN COALESCE(jsonb_typeof(data#>'{data,confirmed,home,starters}')='array'
-                     AND jsonb_typeof(data#>'{data,confirmed,away,starters}')='array', false)
+                literal_column("""CASE WHEN data->>'field'='lineups'
+                THEN COALESCE(jsonb_path_exists(data, '$.data.confirmed.home.starters
+                    ? (@.type() == "array" && @.size() == 11)')
+                     AND jsonb_path_exists(data, '$.data.confirmed.away.starters
+                    ? (@.type() == "array" && @.size() == 11)'), false)
                 ELSE false END""").label("confirmed_lineup"),
-        ).where(ResearchRow.kind == "pitch_detail")
+            )
         return [dict(row) for row in db.execute(query).mappings()]
 
 
@@ -344,22 +435,37 @@ async def collect(
     snapshots: dict[tuple[str, str], Payload],
     maximum: int,
 ) -> dict[str, Any]:
-    done = {(row["match"], row["field"], row["fixture_state"]) for row in detail_metadata(football)}
+    done = {
+        (row["match"], row["field"], row["fixture_state"])
+        for row in detail_metadata(football, measure_fields=False)
+    }
     matches = work_items(snapshots)
+    linked = unique_links(snapshots.values())
     pending = [
         (competition, season, match, state, field)
         for competition, season, match, state, _ in matches
         for field in (*CORE, *EXTRA)
         if (match, field, state) not in done
     ]
-    # Finish the core pass across every league before optional analytics.
-    pending.sort(key=lambda item: item[-1] in EXTRA)
     upcoming = [
         item
         for item in incremental_lineups(snapshots, datetime.now(UTC))
         if (item[2], item[4], item[3]) not in done
     ]
-    pending = upcoming + pending
+    upcoming_keys = {(match, field, state) for _, _, match, state, field in upcoming}
+    # Favor labels usable in research. Keep progressing through other core data and
+    # preserve source-only records for reconciliation and later event experiments.
+    priority_stats = [item for item in pending if item[2] in linked and item[-1] == "stats"]
+    other = sorted(
+        (item for item in pending if item[2] not in linked or item[-1] != "stats"),
+        key=lambda item: (item[-1] in EXTRA, item[2] not in linked),
+    )
+    batches = (priority_stats[index : index + 2] for index in range(0, len(priority_stats), 2))
+    pending = upcoming + [
+        item
+        for stats, remaining_item in zip_longest(batches, other)
+        for item in [*(stats or []), *([remaining_item] if remaining_item else [])]
+    ]
     remaining = max(0, maximum - adapter.attempts)
     profile_reserve = min(50, remaining // 10)
     selected = pending[: remaining - profile_reserve]
@@ -396,6 +502,9 @@ async def collect(
                 "match": match,
                 "field": field,
                 "fixture_state": state,
+                "phase": "post_match"
+                if (match, field, state) not in upcoming_keys
+                else "pre_match",
                 "schema": "pitchapi-v1",
                 "endpoint": path,
                 "status": status,
@@ -529,7 +638,10 @@ async def pitch_bulk(
                 snapshots = cached_listings(football)
                 complete = len(snapshots) == 2 * len(football.enabled)
                 latest = read_rows(football, "pitch_refresh")
-                stale = not latest or (datetime.now(UTC).date() > latest[-1].created_at.date())
+                stale = (
+                    not latest
+                    or datetime.now(UTC) - latest[-1].created_at >= CURRENT_LISTING_MAX_AGE
+                )
                 if refresh or not complete or (incremental and stale):
                     seasons = (
                         (football.current, football.history)
@@ -745,7 +857,11 @@ def match_evidence(
 
 
 def match_evidence_many(
-    football: "FootballService", canonicals: set[str], as_of: datetime
+    football: "FootballService",
+    canonicals: set[str],
+    as_of: datetime,
+    *,
+    fields: Collection[str] | None = None,
 ) -> dict[str, dict[str, Payload]]:
     if as_of.tzinfo is None or any(
         not re.fullmatch(r"[a-f0-9]{64}", value) for value in canonicals
@@ -753,27 +869,10 @@ def match_evidence_many(
         raise ValueError("Expected canonical match identifiers and aware cutoff")
     if not canonicals:
         return {}
-    latest: dict[tuple[str, str], Payload] = {}
-    for row in read_rows(football, "pitch_listing"):
-        if row.created_at <= as_of:
-            latest[str(row.data["competition"]), str(row.data["season"])] = row.data
-    sources: dict[str, set[str]] = defaultdict(set)
-    for payload in latest.values():
-        mapping = payload["mapping"]
-        if not isinstance(mapping, dict):
-            continue
-        for source_id, decision in mapping.items():
-            if not isinstance(decision, dict):
-                continue
-            target = decision.get("canonical")
-            if isinstance(target, str) and target in canonicals:
-                sources[target].add(source_id)
-    linked: dict[str, set[str]] = defaultdict(set)
-    for canonical, providers in sources.items():
-        if len(providers) == 1:
-            linked[next(iter(providers))].add(canonical)
     reverse = {
-        source_id: next(iter(values)) for source_id, values in linked.items() if len(values) == 1
+        provider: canonical
+        for provider, canonical in unique_links(cached_listings(football, as_of).values()).items()
+        if canonical in canonicals
     }
     if not reverse:
         return {}
@@ -786,7 +885,10 @@ def match_evidence_many(
                 ResearchRow.data["match"].astext.in_(reverse),
             )
             .order_by(ResearchRow.created_at, ResearchRow.key)
+            .execution_options(yield_per=100)
         )
+        if fields is not None:
+            query = query.where(ResearchRow.data["field"].astext.in_(fields))
         result: dict[str, dict[str, Payload]] = defaultdict(dict)
         for row in db.scalars(query):
             source_id = str(row.data["match"])
@@ -794,5 +896,8 @@ def match_evidence_many(
                 **row.data,
                 "retrieved_at": row.created_at.isoformat(),
                 "available_at": row.created_at.isoformat(),
+                "phase": "post_match"
+                if finished_detail(row.data.get("fixture_state"), row.created_at)
+                else "pre_match",
             }
         return dict(result)

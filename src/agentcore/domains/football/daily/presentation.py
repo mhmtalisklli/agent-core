@@ -215,15 +215,17 @@ def message_pages(lines: list[str], limit: int = 3800) -> list[str]:
 
 def digest(run: DailyRun, *, max_matches: int = 8) -> str:
     """One owner-facing message from audited rows, with no raw distributions."""
-    lines = ["Ali, maç öncesi araştırma özeti."]
+    day = run.start.astimezone(ISTANBUL).strftime("%d.%m.%Y")
+    lines = [f"Maç öncesi araştırma · {day} · İstanbul saati"]
     if not run.rows:
-        return lines[0] + " Sonuç çıkarmak için doğrulanmış maç verisi yetersiz."
+        return lines[0] + "\nBu zaman aralığında tahmine uygun, doğrulanmış maç bulunamadı."
     ordered = sorted(run.rows, key=lambda match: (match.kickoff is None, match.kickoff))
     predicted = [match for match in ordered if match.probabilities]
     withheld = len(ordered) - len(predicted)
     for match in ordered[:max_matches]:
         home, away = match.opposition
-        start = match.kickoff.astimezone(ISTANBUL).strftime("%H:%M") if match.kickoff else ""
+        local = match.kickoff.astimezone(ISTANBUL) if match.kickoff else None
+        start = local.strftime("%d.%m %H:%M") if local else ""
         prefix = f"• {home} – {away}" + (f" ({start})" if start else "")
         if not match.probabilities:
             lines.append(f"{prefix} — Sonuç çıkarmak için veri yetersiz.")
@@ -232,7 +234,7 @@ def digest(run: DailyRun, *, max_matches: int = 8) -> str:
         ranks = sorted(range(3), key=p.__getitem__, reverse=True)
         leader, runner = ranks[:2]
         if p[leader] - p[runner] < 0.05:
-            lines.append(f"{prefix} — Dengeli. Model belirgin bir taraf göstermiyor.")
+            lines.append(f"{prefix} — Dengeli maç. Belirgin favori yok.")
         else:
             label = (f"{home} galibiyeti", "Beraberlik", f"{away} galibiyeti")[leader]
             direction = "hafif önde" if p[leader] < 0.5 else "öne çıkıyor"
@@ -242,8 +244,8 @@ def digest(run: DailyRun, *, max_matches: int = 8) -> str:
         three_goals = percent(goal_threshold(match.probabilities["total_goals"], 3)[1])
         both = percent(match.probabilities["both_score"][1])
         lines.append(
-            f"  Gol ort. ev {home_goals}, depl. {away_goals} · "
-            f"3+ gol {three_goals} · İki takım da gol atar {both}."
+            f"  Gol beklentisi {home_goals}–{away_goals}. En az 3 gol {three_goals}. "
+            f"İki takımın da gol atması {both}."
         )
         active = [
             f"{TITLES[item.category]} {decimal(item.mean, 1)}"
@@ -266,5 +268,7 @@ def digest(run: DailyRun, *, max_matches: int = 8) -> str:
         )
         for match in predicted
     ):
-        lines.append("Bazı ilk 11’ler henüz doğrulanmadı. Sonuçlar buna göre okunmalı.")
+        lines.append("Bazı ilk 11’ler belirsiz. Gol tahminleri geçmiş maçlardan hesaplandı.")
+    if predicted and not any(item.active for match in predicted for item in match.count_forecasts):
+        lines.append("Korner, kart, şut ve ilk yarı için doğrulanmış tahmin bulunmuyor.")
     return "\n".join(lines)

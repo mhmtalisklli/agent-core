@@ -20,6 +20,7 @@ from agentcore.domains.football.daily.count_lifecycle import (
     Candidate,
     available,
     gate,
+    threshold_support,
 )
 from agentcore.domains.football.repositories import FootballRepository
 from agentcore.domains.football.research.store import ResearchStore
@@ -33,6 +34,8 @@ def test_shadow_gate_requires_enough_observations_and_improvement():
     assert not gate([(5, 20, 5)] * 99, 6, 100)
     assert not gate([(5, 5, 5)] * 100, 6, 100)
     assert gate([(5, 20, 5)] * 100, 6, 100)
+    assert not threshold_support([(0.1, 1, 0)] * 99 + [(0.1, 1, 1)], 1)
+    assert threshold_support([(0.1, 1, 0)] * 90 + [(0.1, 1, 1)] * 10, 1)
 
 
 @pytest.mark.postgres

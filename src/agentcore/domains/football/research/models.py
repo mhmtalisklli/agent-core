@@ -43,9 +43,12 @@ def grid(a: float, b: float, rho: float = 0.0) -> list[list[float]]:
         raise ValueError("Invalid goal distribution parameters")
     x = [exp(-a) * a**k / factorial(k) for k in range(13)]
     y = [exp(-b) * b**k / factorial(k) for k in range(13)]
-    raw = [[p * q * tau(i, j, a, b, rho) for j, q in enumerate(y)] for i, p in enumerate(x)]
-    if any(value <= 0 for row in raw for value in row):
-        raise ValueError("Non-positive Dixon-Coles cell")
+    raw = [[p * q for q in y] for p in x]
+    if rho:
+        for i, j in ((0, 0), (0, 1), (1, 0), (1, 1)):
+            raw[i][j] *= tau(i, j, a, b, rho)
+            if raw[i][j] <= 0:
+                raise ValueError("Non-positive Dixon-Coles cell")
     total = sum(map(sum, raw))
     return [[value / total for value in row] for row in raw]
 
@@ -58,6 +61,14 @@ def outcome(matrix: list[list[float]]) -> Probability:
     return normalized(values)
 
 
+def fit_rho(train: list[Sample]) -> float:
+    pairs = [(item.goals, rates(item.feature)) for item in train]
+    return max(
+        (-0.18, -0.14, -0.1, -0.06, -0.02, 0.0, 0.02, 0.04),
+        key=lambda rho: sum(log(tau(h, a, x, y, rho)) for (h, a), (x, y) in pairs),
+    )
+
+
 class Baselines:
     def __init__(self, train: list[Sample]) -> None:
         if len(train) < 20:
@@ -66,11 +77,7 @@ class Baselines:
             [1 + sum(item.outcome == k for item in train) for k in range(3)]
         )
         # Fixed finite grid keeps tau positive for the declared goal-rate bounds.
-        pairs = [(item.goals, rates(item.feature)) for item in train]
-        self.rho = max(
-            (-0.18, -0.14, -0.1, -0.06, -0.02, 0.0, 0.02, 0.04),
-            key=lambda rho: sum(log(tau(h, a, x, y, rho)) for (h, a), (x, y) in pairs),
-        )
+        self.rho = fit_rho(train)
         vectors = [(item.feature.vector(), item.outcome) for item in train]
         width = len(vectors[0][0])
         self.weights = [[0.0] * width for _ in range(3)]

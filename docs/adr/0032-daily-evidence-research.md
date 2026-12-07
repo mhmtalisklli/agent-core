@@ -12,3 +12,12 @@ Retain the existing prediction versions as the rollback baseline. A registered
 challenger may evaluate a dataset once per configuration fingerprint. Promotion
 requires owner review and sufficient prospective evidence. No schema migration,
 remote execution, financial action or automatic model reassignment is required.
+
+TASK-013 keeps this decision and uses an explicitly confirmed, recently
+refreshed secondary kickoff when the primary refresh is unavailable. The
+independent audit reconstructs point-in-time features and any count forecasts
+from the same cutoff. Settlement only reads positively audited snapshots and
+deduplicates the original pre-match record. Count challengers compare against
+their own reference distributions on disjoint chronological windows and on
+settled shadow matches before prompting the owner. See the
+[operational statistical review](../football/research/task-013.md).

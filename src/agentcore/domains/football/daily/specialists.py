@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from agentcore.contracts import Contract
 from agentcore.domains.football.contracts import Fixture
 from agentcore.domains.football.daily.evidence import Finding
+from agentcore.domains.football.daily.scenarios import ScenarioReview
 from agentcore.domains.football.pitch_identity import normalized_club
 from agentcore.domains.football.repositories import identity
 from agentcore.domains.football.research.store import ResearchRow
@@ -20,7 +21,7 @@ NEWS_SOURCE_BLOCKER = "Otomatik kullanım izni doğrulanmış resmî feed yok."
 
 
 class Contribution(Contract):
-    specialist: Literal["team", "source_research", "context", "news", "statistics"]
+    specialist: Literal["team", "source_research", "context", "news", "statistics", "scenarios"]
     status: Literal["verified", "no_evidence", "blocked", "abstained"]
     fields: tuple[str, ...] = ()
     note: str | None = None
@@ -90,7 +91,9 @@ def contextual_findings(
     return findings
 
 
-def contribution_record(findings: Sequence[Finding], probabilities: bool) -> list[Contribution]:
+def contribution_record(
+    findings: Sequence[Finding], probabilities: bool, scenario: ScenarioReview | None = None
+) -> list[Contribution]:
     groups = {
         "team": {"recent_form", "home_away", "opponent_strength", "scoring"},
         "source_research": {
@@ -106,7 +109,7 @@ def contribution_record(findings: Sequence[Finding], probabilities: bool) -> lis
     team = tuple(sorted(actual & groups["team"]))
     sources = tuple(sorted(actual & groups["source_research"]))
     context = tuple(sorted(actual & groups["context"]))
-    return [
+    result = [
         Contribution(specialist="team", status="verified" if team else "no_evidence", fields=team),
         Contribution(
             specialist="source_research",
@@ -123,3 +126,24 @@ def contribution_record(findings: Sequence[Finding], probabilities: bool) -> lis
             fields=("goal_model",) if probabilities else (),
         ),
     ]
+    if scenario is not None:
+        fields = tuple(
+            name
+            for name, used in (
+                ("opponent_analogues", any(team.analogues for team in scenario.teams)),
+                ("historical_formations", any(team.followed_shapes for team in scenario.teams)),
+                ("shot_quality", any(team.xg_for for team in scenario.teams)),
+                ("historical_starters", any(team.starting_frequency for team in scenario.teams)),
+                ("historical_counts", any(team.corners or team.shots for team in scenario.teams)),
+            )
+            if used
+        )
+        result.append(
+            Contribution(
+                specialist="scenarios",
+                status="verified" if fields else "no_evidence",
+                fields=fields,
+                note="Tarihsel karşılaştırma. Olasılık hesabına düzeltme uygulanmadı.",
+            )
+        )
+    return result

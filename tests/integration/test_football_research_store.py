@@ -161,6 +161,7 @@ async def test_pitch_checkpoint_and_point_in_time_read(service):
 
     from agentcore.domains.football.pitch_bulk import collect, coverage, match_evidence, record
     from agentcore.domains.football.repositories import FootballRepository
+    from agentcore.domains.football.research.inventory import inventory
     from agentcore.domains.football.services import FootballService
 
     football = FootballService(
@@ -196,6 +197,7 @@ async def test_pitch_checkpoint_and_point_in_time_read(service):
     assert set(data) == {"stats", "players"}
     assert data["stats"]["publication_at"] is None
     assert data["stats"]["available_at"]
+    assert data["stats"]["phase"] == "post_match"
     with service.sessions.begin() as db:
         record(
             db,
@@ -214,6 +216,10 @@ async def test_pitch_checkpoint_and_point_in_time_read(service):
         )
     scope = coverage(football, snapshots)["scopes"][f"test:{football.current}"]
     assert scope["details"]["xg"] >= 1
+    report = inventory(football, {}, datetime.now(UTC))
+    audit_scope = report["competition_seasons"][f"test:{football.current}"]
+    assert audit_scope["pitch"]["source"]["shot_xg"] >= 1
+    assert "canonical_finished" not in audit_scope["pitch"]
 
 
 def test_daily_cutoff_is_repeatable_even_after_late_database_observation(service):
@@ -265,7 +271,12 @@ async def test_daily_all_competitions_and_independent_audit(service):
     from agentcore.contracts import AgentContext
     from agentcore.domains.football.contracts import Fixture, MatchResult, SourceObservation
     from agentcore.domains.football.daily.math import CATEGORIES
-    from agentcore.domains.football.daily.service import DailyInput, DailyRun, window
+    from agentcore.domains.football.daily.service import (
+        DailyInput,
+        DailyRun,
+        audited_matches,
+        window,
+    )
     from agentcore.domains.football.providers import team
     from agentcore.domains.football.repositories import FootballRepository
     from agentcore.domains.football.services import FootballService
@@ -305,6 +316,7 @@ async def test_daily_all_competitions_and_independent_audit(service):
     assert generated.coverage == dict.fromkeys(football.enabled, 1)
     with repository.sessions() as db:
         run = DailyRun.model_validate(db.get(ResearchRow, f"daily-v2:{day}").data)
+        assert not any(snapshot.day == day for snapshot, _ in audited_matches(db, run.end))
     assert len(run.rows) == 10
     assert all(
         set(row.probabilities) == set(CATEGORIES) and row.snapshot.references for row in run.rows
@@ -320,6 +332,11 @@ async def test_daily_all_competitions_and_independent_audit(service):
     )
     assert checked.status == "verified"
     assert checked.coverage == generated.coverage
+    with repository.sessions() as db:
+        passed = {
+            match.fixture for snapshot, match in audited_matches(db, run.end) if snapshot.day == day
+        }
+    assert passed == {match.fixture for match in run.rows}
 
 
 @pytest.mark.anyio

@@ -5,6 +5,7 @@ import pytest
 from agentcore.domains.football.contracts import Fixture, MatchResult, SourceObservation, Team
 from agentcore.domains.football.research.evaluation import evaluate, metrics, partition
 from agentcore.domains.football.research.features import FeatureState, replay
+from agentcore.domains.football.research.goal_audit import ASSESSMENTS, evaluate_goals
 from agentcore.domains.football.research.models import Baselines, grid, outcome
 from agentcore.domains.football.research.service import Prediction, audit_prediction
 
@@ -16,6 +17,7 @@ def fixture(day, home=2, away=1):
         home=Team(id="a", name="A"),
         away=Team(id="b", name="B"),
         source_date=day,
+        stage=str(day),
         status="finished",
         result=MatchResult(home=home, away=away),
         source=SourceObservation(
@@ -29,11 +31,13 @@ def fixture(day, home=2, away=1):
 
 def test_same_day_results_do_not_enter_features_and_archives_are_labelled():
     start = date(2025, 9, 1)
-    examples = replay([fixture(start), fixture(start, 0, 2), fixture(start + timedelta(days=1))])
+    same_day = fixture(start, 0, 2).model_copy(update={"away": Team(id="c", name="C")})
+    examples = replay([fixture(start), same_day, fixture(start + timedelta(days=1))])
     assert all(row.feature.home_games == 0 for row in examples[:2])
     assert examples[2].feature.home_games == 2
     assert examples[2].feature.available_at > examples[2].feature.cutoff
     assert examples[2].feature.mode == "archive"
+    assert len(replay([fixture(start), fixture(start, 0, 2), same_day])) == 1
 
 
 def test_poisson_dixon_coles_and_elo_properties():
@@ -63,6 +67,26 @@ def test_chronological_calibration_ensemble_and_metrics_are_reproducible():
     assert expected.brier == pytest.approx(2 / 3)
     assert expected.log_loss == pytest.approx(1.0986122886681098)
     assert expected.balanced_accuracy is None
+
+
+def test_goal_study_holds_out_the_current_season_for_every_supported_category():
+    groups = [
+        [fixture(date(year, 8, 1) + timedelta(days=i), i % 4, (i + 1) % 3) for i in range(110)]
+        for year in (2024, 2025, 2026)
+    ]
+    assert evaluate_goals(groups[0], "2026-27")["status"] == "insufficient_chronological_labels"
+    report = evaluate_goals(sum(groups, []), "2026-27")
+    assert report["status"] == "archive_only"
+    assert report["train"] == 108 and report["validation"] == report["test"] == 110
+    assert set(report["categories"]) == set(ASSESSMENTS)
+    assert report["categories"]["home_goals"]["poisson_venue_6"]["count_mae"] > 0
+    updated = [
+        *[row for group in groups[:2] for row in group],
+        *[row.model_copy(update={"result": MatchResult(home=4, away=5)}) for row in groups[-1]],
+    ]
+    after = evaluate_goals(updated, "2026-27")
+    assert after["rho_train"] == report["rho_train"]
+    assert after["validation_rate_scales"] == report["validation_rate_scales"]
 
 
 def test_audit_rejects_future_evidence_and_late_forecast():

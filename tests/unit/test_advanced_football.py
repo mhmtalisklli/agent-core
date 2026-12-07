@@ -24,7 +24,7 @@ def test_count_labels_ignore_duplicates_agreeing_but_reject_conflict():
                             item("corners", "0", "2"),
                             item("yellow_cards", "0", "0"),
                             item("total_shots", "3", "1"),
-                            item("total_shots", "4", "1"),
+                            item("total_shots", "1", "3"),
                             item("ShotsOnTarget", "1", "1"),
                         ]
                     }
@@ -32,7 +32,13 @@ def test_count_labels_ignore_duplicates_agreeing_but_reject_conflict():
             },
         ]
     }
-    assert labels(data) == {"corners": 2, "yellow_cards": 0, "shots_on_target": 2}
+    assert labels(data) == {
+        "corners": 2,
+        "home_corners": 0,
+        "away_corners": 2,
+        "yellow_cards": 0,
+        "shots_on_target": 2,
+    }
 
 
 def test_count_models_use_independent_chronological_windows():
@@ -51,6 +57,7 @@ def test_count_models_use_independent_chronological_windows():
         "regularized_poisson",
         "poisson_mean",
         "negative_binomial_mean",
+        "empirical_smoothed",
     }
     assert nll(0, 2) == 2
     assert nll(2, 2, 1e-10) == pytest.approx(nll(2, 2))

@@ -1,6 +1,6 @@
 """Deterministic probability, retrospective metrics and synthetic accounting."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from math import isclose, isfinite, log, sqrt
 from random import Random
 from statistics import mean, pstdev
@@ -90,19 +90,31 @@ class Scores(Contract):
     log_loss: float
     ece: float
     accuracy_interval: tuple[float, float]
+    balanced_accuracy: float | None = None
+    event_calibration: float | None = None
+    count_mae: float | None = None
+    mean_bias: float | None = None
 
 
-def score(rows: list[tuple[list[float], int]]) -> Scores:
+def score(rows: list[tuple[list[float], int]], *, count: bool = False) -> Scores:
     bins: dict[int, list[tuple[float, bool]]] = defaultdict(list)
+    event_bins: dict[int, list[tuple[float, bool]]] = defaultdict(list)
+    class_counts: Counter[int] = Counter()
+    class_hits: Counter[int] = Counter()
     for p, y in rows:
         guess = max(range(len(p)), key=p.__getitem__)
         bins[min(4, int(5 * p[guess]))].append((p[guess], guess == y))
+        class_counts[y] += 1
+        class_hits[y] += guess == y
+        if len(p) == 2:
+            event_bins[min(4, int(5 * p[1]))].append((p[1], y == 1))
     n = len(rows)
     accuracy = sum(hit for entries in bins.values() for _, hit in entries) / n
     z = 1.96
     den = 1 + z * z / n
     middle = (accuracy + z * z / (2 * n)) / den
     radius = z * sqrt(accuracy * (1 - accuracy) / n + z * z / (4 * n * n)) / den
+    residuals = [expected_goals(p) - y for p, y in rows] if count else []
     return Scores(
         count=n,
         accuracy=accuracy,
@@ -116,6 +128,14 @@ def score(rows: list[tuple[list[float], int]]) -> Scores:
         )
         / n,
         accuracy_interval=(max(0, middle - radius), min(1, middle + radius)),
+        balanced_accuracy=mean(class_hits[k] / n_k for k, n_k in class_counts.items())
+        if len(class_counts) == len(rows[0][0])
+        else None,
+        event_calibration=sum(abs(sum(p - y for p, y in cell)) for cell in event_bins.values()) / n
+        if event_bins
+        else None,
+        count_mae=mean(map(abs, residuals)) if residuals else None,
+        mean_bias=mean(residuals) if residuals else None,
     )
 
 

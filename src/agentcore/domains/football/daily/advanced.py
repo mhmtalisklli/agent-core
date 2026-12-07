@@ -1,6 +1,6 @@
 """Chronological, category-specific count experiments with local reviewed data."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -14,34 +14,46 @@ from pydantic import JsonValue
 from sqlalchemy import select, text
 
 from agentcore.contracts import AgentContext, Payload
+from agentcore.domains.football.contracts import Fixture
 from agentcore.domains.football.daily.count_lifecycle import (
     evaluate_shadows,
     register_candidates,
+    threshold_probability,
     vector,
 )
+from agentcore.domains.football.daily.math import score
 from agentcore.domains.football.daily.service import DailyInput, DailyReport
-from agentcore.domains.football.pitch_bulk import cached_listings
+from agentcore.domains.football.pitch_bulk import cached_listings, finished_detail, unique_links
 from agentcore.domains.football.repositories import identity
 from agentcore.domains.football.research.features import replay
 from agentcore.domains.football.research.service import Request
 from agentcore.domains.football.research.store import ResearchRow, ResearchStore
+from agentcore.domains.football.research.validation import paired_week_interval
 
 if TYPE_CHECKING:
     from agentcore.domains.football.services import FootballService
 
-VERSION = "football-advanced-count-v1"
+VERSION = "football-advanced-count-v2"
 KEYS = {
     "corners": "corners",
     "yellow_cards": "yellow_cards",
+    "red_cards": "red_cards",
     "shots": "total_shots",
     "shots_on_target": "ShotsOnTarget",
 }
-CATEGORIES = (*KEYS, "first_half_goals", "player_performance")
+CATEGORIES = (
+    *KEYS,
+    "home_corners",
+    "away_corners",
+    "first_half_goals",
+    "second_half_goals",
+    "player_performance",
+)
 
 
-def labels(data: Any) -> dict[str, int]:
-    """Only explicit whole-match native counts, ignoring duplicate agreeing fields."""
-    values: dict[str, set[int]] = defaultdict(set)
+def integer_stats(data: Any) -> dict[str, tuple[int, int]]:
+    """Keep the actual sides and exclude ambiguous totals, even when sums agree."""
+    values: dict[str, set[tuple[int, int]]] = defaultdict(set)
     if not isinstance(data, dict):
         return {}
     for period in data.get("periods", []):
@@ -51,10 +63,16 @@ def labels(data: Any) -> dict[str, int]:
             for item in group.get("items", []):
                 h, a = str(item.get("home", "")), str(item.get("away", ""))
                 if h.isdecimal() and a.isdecimal() and max(int(h), int(a)) <= 100:
-                    values[item.get("key", "")].add(int(h) + int(a))
-    return {
-        category: next(iter(values[key])) for category, key in KEYS.items() if len(values[key]) == 1
-    }
+                    values[item.get("key", "")].add((int(h), int(a)))
+    return {key: next(iter(pairs)) for key, pairs in values.items() if key and len(pairs) == 1}
+
+
+def labels(data: Any) -> dict[str, int]:
+    values = integer_stats(data)
+    result = {category: sum(values[key]) for category, key in KEYS.items() if key in values}
+    if "corners" in values:
+        result["home_corners"], result["away_corners"] = values["corners"]
+    return result
 
 
 @dataclass(frozen=True)
@@ -102,12 +120,26 @@ def fit(rows: list[Example], baseline: float, penalty: float) -> list[float]:
     return weights
 
 
+def tail_probability(mu: float, shape: float, threshold: int) -> float:
+    if shape <= 1e-8:
+        return threshold_probability(mu, threshold)
+    size = 1 / shape
+    initial = point = exp(-size * log1p(mu / size))
+    for count in range(1, threshold):
+        point *= (size + count - 1) * (mu / (mu + size)) / count
+        initial += point
+    return min(1.0, max(0.0, 1 - initial))
+
+
 def evaluate(rows: list[Example]) -> Payload:
     train, validation, test = partition(rows)
     if min(len(train), len(validation), len(test)) < 20:
         return {
             "available": False,
             "population": len(rows),
+            "train": len(train),
+            "validation": len(validation),
+            "test": len(test),
             "reason": "insufficient_chronological_labels",
         }
     mu = max(0.01, mean(row.target for row in train))
@@ -125,13 +157,55 @@ def evaluate(rows: list[Example]) -> Payload:
     timings["negative_binomial_mean"] = ([mu] * len(test), dispersion)
     timings["regularized_poisson"] = ([estimate(row.features, weights) for row in test], 0)
     scores: Payload = {}
+    threshold = max(1, round(mu))
+    baseline = [nll(row.target, mu) for row in test]
     for key, (predicted, shape) in timings.items():
+        distributions = [tail_probability(v, shape, threshold) for v in predicted]
+        flags = [
+            ([1.0 - p, p], int(row.target >= threshold))
+            for p, row in zip(distributions, test, strict=True)
+        ]
+        losses = [nll(row.target, v, shape) for row, v in zip(test, predicted, strict=True)]
+        interval = paired_week_interval(
+            [
+                (row.day, value - base)
+                for row, value, base in zip(test, losses, baseline, strict=True)
+            ]
+        )
         scores[key] = {
-            "log_loss": mean(
-                nll(row.target, v, shape) for row, v in zip(test, predicted, strict=True)
-            ),
+            "log_loss": mean(losses),
             "mae": mean(abs(row.target - v) for row, v in zip(test, predicted, strict=True)),
+            "mean_bias": mean(v - row.target for row, v in zip(test, predicted, strict=True)),
+            "threshold_scores": score(flags).model_dump(mode="json"),
+            "paired_week_interval": list(interval) if interval is not None else None,
         }
+    # The smoothed reference can express underdispersion and excess zeros.
+    frequencies = Counter(row.target for row in train)
+    pseudo = 10
+    size = len(train) + pseudo
+    empirical_tail = (
+        sum(n for target, n in frequencies.items() if target >= threshold)
+        + pseudo * threshold_probability(mu, threshold)
+    ) / size
+    empirical_losses = [
+        -log(max(1e-12, (frequencies[row.target] + pseudo * exp(-nll(row.target, mu))) / size))
+        for row in test
+    ]
+    interval = paired_week_interval(
+        [
+            (row.day, value - base)
+            for row, value, base in zip(test, empirical_losses, baseline, strict=True)
+        ]
+    )
+    scores["empirical_smoothed"] = {
+        "log_loss": mean(empirical_losses),
+        "mae": mean(abs(row.target - mu) for row in test),
+        "mean_bias": mean(mu - row.target for row in test),
+        "threshold_scores": score(
+            [([1.0 - empirical_tail, empirical_tail], int(row.target >= threshold)) for row in test]
+        ).model_dump(mode="json"),
+        "paired_week_interval": list(interval) if interval is not None else None,
+    }
     return {
         "available": True,
         "population": len(rows),
@@ -144,51 +218,58 @@ def evaluate(rows: list[Example]) -> Payload:
         "variance_mean": pvariance(row.target for row in train) / mu,
         "dispersion": dispersion,
         "l2": penalty,
+        "threshold": threshold,
+        "train_zero_frequency": mean(row.target == 0 for row in train),
+        "poisson_zero_probability_train": exp(-mu),
         "elapsed_ms": round((monotonic() - start) * 1000),
         "models": scores,
         "production": "research_only",
     }
 
 
-def sample(football: "FootballService") -> dict[str, list[Example]]:
-    links = {}
-    for listing in cached_listings(football).values():
-        mapping = listing["mapping"]
-        if isinstance(mapping, dict):
-            links.update(
-                {
-                    key: str(value["canonical"])
-                    for key, value in mapping.items()
-                    if isinstance(value, dict) and value.get("status") == "matched"
-                }
-            )
+def sample(
+    football: "FootballService",
+    *,
+    as_of: datetime | None = None,
+    groups: dict[str, list[Fixture]] | None = None,
+) -> dict[str, list[Example]]:
+    cutoff = as_of or datetime.now(UTC)
+    links = unique_links(cached_listings(football, cutoff).values())
     with football.repository.sessions() as db:
         stats = {
             links[mid]: labels(raw)
-            for mid, raw in db.execute(
-                select(ResearchRow.data["match"].astext, ResearchRow.data["data"])
+            for mid, raw, state, retrieved in db.execute(
+                select(
+                    ResearchRow.data["match"].astext,
+                    ResearchRow.data["data"],
+                    ResearchRow.data["fixture_state"].astext,
+                    ResearchRow.created_at,
+                )
                 .where(
                     ResearchRow.kind == "pitch_detail",
+                    ResearchRow.created_at <= cutoff,
                     ResearchRow.data["field"].astext == "stats",
                     ResearchRow.data["status"].astext == "observed",
                 )
                 .order_by(ResearchRow.created_at, ResearchRow.key)
             )
-            if mid in links
+            if mid in links and finished_detail(state, retrieved)
         }
     result: dict[str, list[Example]] = {key: [] for key in CATEGORIES}
-    for league, fixtures in football.research.rows(Request()).items():
-        if league.startswith("uefa_"):
-            continue  # Source "All" semantics can include extra time.
+    source = football.research.rows(Request(), cutoff) if groups is None else groups
+    for league, fixtures in source.items():
         items = {identity(row): row for row in fixtures}
         for row in replay(fixtures):
             f = row.feature
             if min(f.home_games, f.away_games) < 2:
                 continue
             item = items[f.fixture]
-            total = dict(stats.get(f.fixture, {}))
-            if item.result and item.result.half_time is not None:
-                total["first_half_goals"] = sum(item.result.half_time)
+            # Provider whole-match counts have ambiguous extra-time semantics in cups.
+            total = {} if league.startswith("uefa_") else dict(stats.get(f.fixture, {}))
+            half = item.result.half_time if item.result else None
+            if half is not None and all(0 <= h <= g for h, g in zip(half, row.goals, strict=True)):
+                total["first_half_goals"] = sum(half)
+                total["second_half_goals"] = sum(row.goals) - sum(half)
             for key, value in total.items():
                 result[key].append(Example(item.source_date, league, vector(f), value))
     return result

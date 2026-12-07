@@ -14,6 +14,7 @@ from agentcore.contracts import Contract, Payload
 from agentcore.domains.football.contracts import Fixture
 from agentcore.domains.football.repositories import ObservationRow, identity
 from agentcore.domains.football.research.service import Research
+from agentcore.domains.football.research.store import ResearchRow
 from agentcore.providers.base import ChatMessage, DataClass, ProviderError, ProviderRequest
 from agentcore.providers.router import ModelRouter
 
@@ -119,8 +120,6 @@ async def review_public_history(
         return []
     key = f"public-review-v2:{run.record_key}"
     with research.repository.sessions() as db:
-        from agentcore.domains.football.research.store import ResearchRow
-
         found = db.get(ResearchRow, key)
         if found:
             return render_saved_review(found.data)
@@ -169,6 +168,7 @@ async def review_public_history(
             )
         )
     if not evidence:
+        record_skip(research, run.record_key, "no_eligible_public_evidence")
         return []
     request = ProviderRequest(
         model="",
@@ -222,10 +222,12 @@ async def review_public_history(
         decision = await router.interpret(
             owner, request, Review.model_validate, agent="football_analysis", single_attempt=True
         )
-    except ProviderError:
+    except ProviderError as exc:
+        record_skip(research, run.record_key, exc.code.value)
         return []
     lines = render_review(evidence, decision.items)
     if not lines:
+        record_skip(research, run.record_key, "no_grounded_selections")
         return []
     store = research.store
     with research.repository.sessions.begin() as db:
@@ -248,3 +250,14 @@ async def review_public_history(
             datetime.now(UTC),
         )
     return lines
+
+
+def record_skip(research: Research, run: str, reason: str) -> None:
+    with research.repository.sessions.begin() as db:
+        research.store.put(
+            db,
+            f"cloud-skip:{run}:{reason}",
+            "daily_cloud_skip",
+            {"run": run, "reason": reason},
+            datetime.now(UTC),
+        )

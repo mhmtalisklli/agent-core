@@ -3,22 +3,23 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import datetime
-from math import exp, isfinite
-from statistics import mean
+from datetime import date, datetime
+from math import exp, isfinite, log
+from statistics import mean, pvariance
 from typing import TYPE_CHECKING
 
 from pydantic import Field, JsonValue
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from agentcore.contracts import AgentContext, Contract, RunStatus
+from agentcore.contracts import AgentContext, Contract, Payload, RunStatus
 from agentcore.domains.football.daily.math import score
 from agentcore.domains.football.pitch_bulk import match_evidence_many
 from agentcore.domains.football.repositories import identity
-from agentcore.domains.football.research.features import Feature
+from agentcore.domains.football.research.features import Feature, label
 from agentcore.domains.football.research.service import Request
 from agentcore.domains.football.research.store import ResearchRow, ResearchStore
+from agentcore.domains.football.research.validation import paired_week_interval
 from agentcore.persistence.models import ApprovalRow, RunRow
 
 if TYPE_CHECKING:
@@ -29,10 +30,14 @@ MIN_SHADOW = 100
 ACTIVATION = "football_count_promotion"
 TITLES = {
     "corners": "Toplam korner",
+    "home_corners": "Ev sahibi kornerleri",
+    "away_corners": "Deplasman kornerleri",
     "yellow_cards": "Sarı kartlar",
+    "red_cards": "Kırmızı kartlar",
     "shots": "Şutlar",
     "shots_on_target": "İsabetli şutlar",
     "first_half_goals": "İlk yarı golleri",
+    "second_half_goals": "İkinci yarı golleri",
 }
 
 
@@ -46,6 +51,7 @@ class Candidate(Contract):
     train: int
     validation: int
     test: int
+    dispersion: float = Field(default=0.0, ge=0, allow_inf_nan=False)
 
 
 class CountForecast(Contract):
@@ -54,6 +60,7 @@ class CountForecast(Contract):
     mean: float
     baseline: float
     active: bool = False
+    dispersion: float = 0.0
 
 
 class Promotion(Contract):
@@ -80,8 +87,14 @@ def threshold_probability(mu: float, threshold: int) -> float:
     return min(1.0, max(0.0, 1 - total))
 
 
-def gate(values: list[tuple[float, float, int]], threshold: int, minimum: int) -> bool:
-    from agentcore.domains.football.daily.advanced import nll
+def gate(
+    values: list[tuple[float, float, int]],
+    threshold: int,
+    minimum: int,
+    *,
+    dispersion: float = 0.0,
+) -> bool:
+    from agentcore.domains.football.daily.advanced import nll, tail_probability
 
     if len(values) < minimum:
         return False
@@ -89,10 +102,10 @@ def gate(values: list[tuple[float, float, int]], threshold: int, minimum: int) -
     actual = mean(y for _, _, y in values)
     if abs(predicted - actual) > max(0.15, actual * 0.10):
         return False
-    logloss = mean(nll(y, mu) for mu, _, y in values)
+    logloss = mean(nll(y, mu, dispersion) for mu, _, y in values)
     baseline = mean(nll(y, base) for _, base, y in values)
     probabilities = [
-        (threshold_probability(mu, threshold), int(y >= threshold)) for mu, _, y in values
+        (tail_probability(mu, dispersion, threshold), int(y >= threshold)) for mu, _, y in values
     ]
     brier = mean((p - y) ** 2 for p, y in probabilities)
     reference = mean(
@@ -101,12 +114,17 @@ def gate(values: list[tuple[float, float, int]], threshold: int, minimum: int) -
     return isfinite(logloss) and logloss <= baseline * 0.98 and brier <= reference
 
 
+def threshold_support(values: list[tuple[float, float, int]], threshold: int) -> bool:
+    positive = sum(actual >= threshold for _, _, actual in values)
+    return min(positive, len(values) - positive) >= 10
+
+
 def register_candidates(
     db: Session, rows: dict[str, list[Example]], signature: str, now: datetime
 ) -> None:
-    from agentcore.domains.football.daily.advanced import estimate, fit, partition
+    from agentcore.domains.football.daily.advanced import estimate, fit, nll, partition
 
-    marker = f"count-admission-v1:{signature}"
+    marker = f"count-admission-v3:{signature}"
     if db.get(ResearchRow, marker) is not None:
         return
     occupied = {
@@ -114,43 +132,80 @@ def register_candidates(
         for candidates in available(db, now).values()
         for _, model, _ in candidates
     }
+    assessments: dict[str, JsonValue] = {}
     for category in TITLES:
         leagues: dict[str, list[Example]] = defaultdict(list)
-        for example in rows[category]:
+        for example in rows.get(category, []):
             leagues[example.league].append(example)
         for league, examples in leagues.items():
+            marker_name = f"{league}:{category}"
             if (category, league) in occupied:
+                assessments[marker_name] = {
+                    "population": len(examples),
+                    "decision": "candidate_pinned",
+                }
                 continue
             train, validation, test = partition(examples)
+            assessment: Payload = {
+                "population": len(examples),
+                "train": len(train),
+                "validation": len(validation),
+                "test": len(test),
+                "decision": "insufficient_chronological_support",
+            }
+            assessments[marker_name] = assessment
             if len(train) < 80 or min(len(validation), len(test)) < 40:
                 continue
             baseline = max(0.01, mean(row.target for row in train))
-            a, b, c, d, e, f = fit(train, baseline, 0.2)
-            weights = (a, b, c, d, e, f)
             threshold = max(1, round(baseline))
-            if not all(
-                gate(
-                    [
-                        (estimate(row.features, list(weights)), baseline, row.target)
-                        for row in split
-                    ],
-                    threshold,
-                    40,
-                )
+            dispersion = max(0.0, (pvariance(row.target for row in train) - baseline) / baseline**2)
+            alternatives = [(fit(train, baseline, 0.2), 0.0)]
+            if dispersion > 1e-8:
+                alternatives.append(([log(baseline), 0.0, 0.0, 0.0, 0.0, 0.0], dispersion))
+            weights, shape = min(
+                alternatives,
+                key=lambda candidate: mean(
+                    nll(row.target, estimate(row.features, candidate[0]), candidate[1])
+                    for row in validation
+                ),
+            )
+            assessment["dispersion"] = shape
+            measures = [
+                [(estimate(row.features, list(weights)), baseline, row.target) for row in split]
                 for split in (validation, test)
+            ]
+            uncertainty = paired_week_interval(
+                [
+                    (row.day, nll(y, mu, shape) - nll(y, base))
+                    for row, (mu, base, y) in zip(test, measures[1], strict=True)
+                ]
+            )
+            assessment["test_paired_week_interval"] = list(uncertainty) if uncertainty else None
+            assessment["decision"] = "performance_gate_failed"
+            if (
+                uncertainty is None
+                or uncertainty[1] >= 0
+                or not all(
+                    threshold_support(pairs, threshold)
+                    and gate(pairs, threshold, 40, dispersion=shape)
+                    for pairs in measures
+                )
             ):
                 continue
+            a, b, c, d, e, f = weights
             candidate = Candidate(
                 category=category,
                 league=league,
                 dataset=signature,
-                weights=weights,
+                weights=(a, b, c, d, e, f),
                 baseline=baseline,
                 threshold=threshold,
                 train=len(train),
                 validation=len(validation),
                 test=len(test),
+                dispersion=shape,
             )
+            assessment["decision"] = "shadow_registered"
             ResearchStore.put(
                 db,
                 f"count-candidate:{category}:{league}:{signature}",
@@ -159,7 +214,9 @@ def register_candidates(
                 now,
             )
 
-    ResearchStore.put(db, marker, "count_admission", {"dataset": signature}, now)
+    ResearchStore.put(
+        db, marker, "count_admission", {"dataset": signature, "assessments": assessments}, now
+    )
 
 
 def available(db: Session, cutoff: datetime) -> dict[str, list[tuple[str, Candidate, bool]]]:
@@ -206,39 +263,22 @@ def forecasts(
             mean=estimate(vector(feature), list(model.weights)),
             baseline=model.baseline,
             active=active,
+            dispersion=model.dispersion,
         )
         for key, model, active in candidates
     ]
 
 
 def evaluate_shadows(football: FootballService, db: Session, now: datetime) -> list[str]:
-    from agentcore.domains.football.daily.advanced import labels, nll
-    from agentcore.domains.football.daily.service import DailyMatch, DailyRun, settlement_state
+    from agentcore.domains.football.daily.advanced import labels, nll, tail_probability
+    from agentcore.domains.football.daily.service import audited_matches, settlement_state
 
     candidates = available(db, now)
     models = {key: model for entries in candidates.values() for key, model, _ in entries}
     active = {key for entries in candidates.values() for key, _, enabled in entries if enabled}
     if not models:
         return []
-    audits: dict[str, set[str]] = defaultdict(set)
-    for audit in db.scalars(select(ResearchRow).where(ResearchRow.kind == "daily_audit")):
-        marker = audit.data.get("record_key")
-        if isinstance(marker, str):
-            passed = audit.data.get("passed")
-            if isinstance(passed, list):
-                audits[marker].update(item for item in passed if isinstance(item, str))
-    records: list[DailyMatch] = []
-    for row in db.scalars(
-        select(ResearchRow)
-        .where(ResearchRow.kind.in_(("daily_football", "daily_prospective_test")))
-        .order_by(ResearchRow.created_at)
-    ):
-        if row.key in audits:
-            records.extend(
-                item
-                for item in DailyRun.model_validate(row.data).rows
-                if item.fixture in audits[row.key] and item.count_forecasts
-            )
+    records = [item for _, item in audited_matches(db, now) if item.count_forecasts]
     observed = {
         identity(row): row
         for fixtures in football.research.rows(Request(), now).values()
@@ -249,47 +289,79 @@ def evaluate_shadows(football: FootballService, db: Session, now: datetime) -> l
         for row in records
         if settlement_state(row, observed.get(row.fixture), now) == "settled"
     }
-    details = match_evidence_many(football, settled, now)
-    values: dict[str, dict[str, tuple[float, float, int]]] = defaultdict(dict)
+    details = match_evidence_many(football, settled, now, fields=("stats",))
+    values: dict[str, dict[str, tuple[date, float, float, int]]] = defaultdict(dict)
     for snapshot in records:
-        if snapshot.fixture not in settled:
+        if snapshot.fixture not in settled or snapshot.kickoff is None:
             continue
         fixture = observed[snapshot.fixture]
         stats = details.get(snapshot.fixture, {}).get("stats", {})
-        actual = labels(stats.get("data")) if stats.get("status") == "observed" else {}
-        if fixture.result and fixture.result.half_time is not None:
-            actual["first_half_goals"] = sum(fixture.result.half_time)
+        actual = (
+            labels(stats.get("data"))
+            if (stats.get("status") == "observed" and stats.get("phase") == "post_match")
+            else {}
+        )
+        if fixture.result and (half := fixture.result.half_time) is not None:
+            regulation = label(fixture)
+            if regulation is not None and all(
+                0 <= h <= g for h, g in zip(half, regulation, strict=True)
+            ):
+                actual["first_half_goals"] = sum(half)
+                actual["second_half_goals"] = sum(regulation) - sum(half)
         for saved in snapshot.count_forecasts:
             if saved.candidate in models and saved.category in actual:
                 values[saved.candidate].setdefault(
-                    snapshot.fixture, (saved.mean, saved.baseline, actual[saved.category])
+                    snapshot.fixture,
+                    (snapshot.kickoff.date(), saved.mean, saved.baseline, actual[saved.category]),
                 )
     ready = []
     for key, model in models.items():
-        seen = list(values[key].values())
-        passed = gate(seen, model.threshold, MIN_SHADOW)
+        examples = list(values[key].values())
+        seen = [(mu, base, actual) for _, mu, base, actual in examples]
+        interval = (
+            paired_week_interval(
+                [
+                    (day, nll(actual, mu, model.dispersion) - nll(actual, base))
+                    for day, mu, base, actual in examples
+                ]
+            )
+            if len(seen) >= MIN_SHADOW and threshold_support(seen, model.threshold)
+            else None
+        )
+        passed = (
+            interval is not None
+            and interval[1] < 0
+            and gate(seen, model.threshold, MIN_SHADOW, dispersion=model.dispersion)
+        )
         probs = []
         for predicted, _, outcome in seen:
-            probability = threshold_probability(predicted, model.threshold)
+            probability = tail_probability(predicted, model.dispersion, model.threshold)
             probs.append(([1 - probability, probability], int(outcome >= model.threshold)))
         metrics: dict[str, JsonValue] = score(probs).model_dump(mode="json") if probs else {}
         if seen:
             metrics.update(
-                count_log_loss=mean(nll(y, mu) for mu, _, y in seen),
+                count_log_loss=mean(nll(y, mu, model.dispersion) for mu, _, y in seen),
                 baseline_count_log_loss=mean(nll(y, base) for _, base, y in seen),
                 count_mae=mean(abs(mu - y) for mu, _, y in seen),
                 mean_bias=mean(mu - y for mu, _, y in seen),
+                paired_week_interval=list(interval) if interval else None,
             )
         ResearchStore.put(
             db,
             f"count-performance:{key[16:]}:{now.isoformat()}",
             "count_performance",
-            {"candidate": key, "settled": len(seen), "passed": passed, "metrics": metrics},
+            {
+                "candidate": key,
+                "settled": len(seen),
+                "passed": passed,
+                "metrics": metrics,
+                "needs_review": key in active and interval is not None and not passed,
+            },
             now,
         )
         if passed and key not in active:
             ready.append(key)
-        elif not passed and len(seen) >= MIN_SHADOW and key not in active:
+        elif interval is not None and key not in active:
             ResearchStore.put(
                 db,
                 "count-retired:" + key.removeprefix("count-candidate:"),

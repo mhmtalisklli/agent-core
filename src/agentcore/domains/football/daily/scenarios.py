@@ -2,9 +2,9 @@
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from statistics import mean
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 from pydantic import Field
@@ -13,9 +13,17 @@ from agentcore.contracts import Contract, Payload
 from agentcore.domains.football.contracts import Fixture
 from agentcore.domains.football.pitch_bulk import match_evidence_many
 from agentcore.domains.football.repositories import identity
+from agentcore.domains.football.research.features import label
 
 if TYPE_CHECKING:
     from agentcore.domains.football.services import FootballService
+
+
+class ComparableMatch(Contract):
+    fixture: str
+    opponent: str
+    goal_difference: int
+    elo_gap: float
 
 
 class TeamHistory(Contract):
@@ -29,6 +37,11 @@ class TeamHistory(Contract):
     corners: tuple[int, ...] = ()
     cards: tuple[int, ...] = ()
     shots: tuple[int, ...] = ()
+    shots_on_target: tuple[int, ...] = ()
+    xg_for: tuple[float, ...] = ()
+    xg_against: tuple[float, ...] = ()
+    starting_frequency: dict[str, int] = Field(default_factory=dict)
+    analogues: tuple[ComparableMatch, ...] = ()
 
 
 class ExposureGroup(Contract):
@@ -72,12 +85,20 @@ def team_history(
     club_name: str,
     past: Sequence[Fixture],
     evidence: Mapping[str, dict[str, Payload]],
+    analogues: tuple[ComparableMatch, ...] = (),
 ) -> TeamHistory:
     # Reuse the count experiment's field definitions without a second mapping.
     from agentcore.domains.football.daily.advanced import labels
 
     by_fixture = {}
-    counts: dict[str, list[int]] = {"corners": [], "yellow_cards": [], "shots": []}
+    starts: Counter[str] = Counter()
+    xg_for, xg_against = [], []
+    counts: dict[str, list[int]] = {
+        "corners": [],
+        "yellow_cards": [],
+        "shots": [],
+        "shots_on_target": [],
+    }
     for row in past:
         match = evidence.get(identity(row), {})
         lineup = match.get("lineups", {})
@@ -93,11 +114,29 @@ def team_history(
             and formation.replace("-", "").isdigit()
         ):
             by_fixture[identity(row)] = formation
+        if isinstance(context, dict) and lineup.get("status") == "observed":
+            names = context.get("starters")
+            if isinstance(names, list) and len(names) == 11:
+                roster = set()
+                for entry in names:
+                    if isinstance(entry, dict) and isinstance(key := entry.get("player_id"), str):
+                        roster.add(key)
+                if len(roster) == 11:
+                    starts.update(roster)
         stats = match.get("stats", {})
         if stats.get("status") == "observed" and not row.competition.startswith("uefa_"):
             for category, value in labels(stats.get("data")).items():
                 if category in counts:
                     counts[category].append(value)
+            stat_data = stats.get("data")
+            source_team = stat_data.get(f"{side}_team") if isinstance(stat_data, dict) else None
+            team_id = source_team.get("id") if isinstance(source_team, dict) else None
+            shot_record = match.get("shots", {})
+            if isinstance(team_id, str) and shot_record.get("status") == "observed":
+                xg = shot_map_xg(shot_record.get("data"), team_id)
+                if xg is not None:
+                    xg_for.append(xg[0])
+                    xg_against.append(xg[1])
     shapes = tuple(by_fixture.values())
     ranked = Counter(shapes).most_common()
     shape = (
@@ -122,7 +161,91 @@ def team_history(
         corners=tuple(counts["corners"]),
         cards=tuple(counts["yellow_cards"]),
         shots=tuple(counts["shots"]),
+        shots_on_target=tuple(counts["shots_on_target"]),
+        xg_for=tuple(xg_for),
+        xg_against=tuple(xg_against),
+        starting_frequency=dict(starts),
+        analogues=analogues,
     )
+
+
+def regulation_shots(payload: Any) -> list[dict[str, Any]] | None:
+    """PitchAPI shot maps segment regulation into two native periods."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("periods"), list):
+        return None
+    halves: dict[str, list[dict[str, Any]]] = {}
+    for period in payload["periods"]:
+        name = period.get("period") if isinstance(period, dict) else None
+        if name not in {"FirstHalf", "SecondHalf"}:
+            continue
+        rows = period.get("shots")
+        if (
+            name in halves
+            or not isinstance(rows, list)
+            or not all(isinstance(row, dict) for row in rows)
+        ):
+            return None
+        halves[name] = rows
+    return halves["FirstHalf"] + halves["SecondHalf"] if len(halves) == 2 else None
+
+
+def shot_map_xg(payload: Any, team: str) -> tuple[float, float] | None:
+    """Sum distinct regulation shots with a numeric xG and verified team side."""
+    shots = regulation_shots(payload)
+    if not shots:
+        return None
+    groups: dict[str, list[float]] = {}
+    seen = set()
+    for shot in shots:
+        expected, shooter, key = (shot.get(name) for name in ("expected_goals", "team_id", "id"))
+        if (
+            not isinstance(expected, (int, float))
+            or isinstance(expected, bool)
+            or not 0 <= expected <= 1
+            or not isinstance(shooter, str)
+            or not isinstance(key, str)
+            or key in seen
+        ):
+            return None
+        seen.add(key)
+        groups.setdefault(shooter, []).append(expected)
+    if len(groups) != 2 or team not in groups:
+        return None
+    return round(sum(groups.pop(team)), 3), round(sum(next(iter(groups.values()))), 3)
+
+
+def similar_matches(
+    history: Sequence[Fixture],
+    target: Fixture,
+    home: bool,
+    cutoff: datetime,
+    strength: Mapping[str, float],
+    target_gap: float,
+) -> tuple[ComparableMatch, ...]:
+    club = target.home.id if home else target.away.id
+    results = []
+    for match in history:
+        key = identity(match)
+        if (
+            key not in strength
+            or match.kickoff is None
+            or not cutoff - timedelta(days=540) <= match.kickoff < cutoff
+            or not observed_before(match, cutoff)
+            or (match.home.id if home else match.away.id) != club
+            or abs(strength[key] - target_gap) > 100
+            or (goals := label(match)) is None
+        ):
+            continue
+        results.append(
+            ComparableMatch(
+                fixture=key,
+                opponent=match.away.name if home else match.home.name,
+                goal_difference=(goals[0] - goals[1]) * (1 if home else -1),
+                elo_gap=round(strength[key] * (1 if home else -1), 1),
+            )
+        )
+    signed_gap = target_gap * (1 if home else -1)
+    return tuple(sorted(results, key=lambda row: (abs(row.elo_gap - signed_gap), row.fixture))[:3])
 
 
 def rest_association(fixtures: Sequence[Fixture], cutoff: datetime) -> list[ExposureGroup]:
@@ -176,6 +299,8 @@ def build_reviews(
     grouped: Mapping[str, list[Fixture]],
     identified: set[str],
     cutoff: datetime,
+    strength: Mapping[str, Mapping[str, float]] | None = None,
+    upcoming_gaps: Mapping[str, float] | None = None,
 ) -> dict[str, ScenarioReview]:
     candidates = [
         item for fixtures in grouped.values() for item in fixtures if identity(item) in identified
@@ -191,6 +316,7 @@ def build_reviews(
         football,
         {identity(record) for sides in histories.values() for side in sides for record in side},
         cutoff,
+        fields=("stats", "lineups", "shots"),
     )
     associations = {
         league: rest_association(grouped[league], cutoff)
@@ -200,10 +326,25 @@ def build_reviews(
     for item in candidates:
         key = identity(item)
         home, away = histories[key]
+        home_comparison, away_comparison = (
+            tuple(
+                similar_matches(
+                    grouped[item.competition],
+                    item,
+                    home_side,
+                    cutoff,
+                    strength.get(item.competition, {}),
+                    upcoming_gaps[key],
+                )
+                for home_side in (True, False)
+            )
+            if strength and upcoming_gaps and key in upcoming_gaps
+            else ((), ())
+        )
         result[key] = ScenarioReview(
             teams=(
-                team_history(item.home.id, item.home.name, home, details),
-                team_history(item.away.id, item.away.name, away, details),
+                team_history(item.home.id, item.home.name, home, details, home_comparison),
+                team_history(item.away.id, item.away.name, away, details, away_comparison),
             ),
             association=associations[item.competition],
         )
@@ -213,6 +354,19 @@ def build_reviews(
 def render_scenarios(review: ScenarioReview) -> list[str]:
     lines = []
     for team in review.teams:
+        if team.analogues:
+            wins = sum(row.goal_difference > 0 for row in team.analogues)
+            lines.append(
+                f"{team.club}, benzer rakip gücündeki {len(team.analogues)} maçın "
+                f"{wins} tanesini kazandı. Örneklem küçük."
+            )
+        if team.xg_for:
+            own = f"{mean(team.xg_for):.2f}".replace(".", ",")
+            opposing = f"{mean(team.xg_against):.2f}".replace(".", ",")
+            lines.append(
+                f"{team.club} · şut haritası olan {len(team.xg_for)} geçmiş maçta "
+                f"gol beklentisi ortalaması {own}, rakiplerinin ortalaması {opposing}."
+            )
         if team.shape:
             occurrences = team.followed_shapes.count(team.shape)
             lines.append(
@@ -220,13 +374,13 @@ def render_scenarios(review: ScenarioReview) -> list[str]:
                 f"{team.shape} ile başladı. Aynı diziliş olası, ilk 11 henüz doğrulanmadı."
             )
         pieces = []
-        for label, values in (
+        for name, values in (
             ("korner", team.corners),
             ("sarı kart", team.cards),
             ("şut", team.shots),
         ):
             if values:
-                pieces.append(f"{len(values)} maçta ortalama {mean(values):.1f} {label}")
+                pieces.append(f"{len(values)} maçta ortalama {mean(values):.1f} {name}")
         if pieces:
             line = f"{team.club} geçmiş maçları · iki takımın maç toplamı: " + ", ".join(pieces)
             lines.append(line.replace(".", ",") + ".")
