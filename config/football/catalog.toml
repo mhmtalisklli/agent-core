@@ -1,0 +1,63 @@
+current_season = "2026-27"
+history_season = "2025-26"
+provider = "openfootball"
+
+[[competitions]]
+id = "eng_pl"
+name = "Premier League"
+enabled = true
+sources = { openfootball = "en.1", football_data = "PL", api_football = "39" }
+
+[[competitions]]
+id = "tur_sl"
+name = "Süper Lig"
+enabled = true
+sources = { openfootball = "tr.1", api_football = "203" }
+
+[[competitions]]
+id = "esp_ll"
+name = "La Liga"
+enabled = true
+sources = { openfootball = "es.1", football_data = "PD", api_football = "140" }
+
+[[competitions]]
+id = "deu_bl"
+name = "Bundesliga"
+enabled = true
+sources = { openfootball = "de.1", football_data = "BL1", api_football = "78" }
+
+[[competitions]]
+id = "ita_sa"
+name = "Serie A"
+enabled = true
+sources = { openfootball = "it.1", football_data = "SA", api_football = "135" }
+
+[[competitions]]
+id = "fra_l1"
+name = "Ligue 1"
+enabled = true
+sources = { openfootball = "fr.1", football_data = "FL1", api_football = "61" }
+
+[[competitions]]
+id = "nld_ed"
+name = "Eredivisie"
+enabled = true
+sources = { openfootball = "nl.1", football_data = "DED", api_football = "88" }
+
+[[competitions]]
+id = "prt_pl"
+name = "Primeira Liga"
+enabled = true
+sources = { openfootball = "pt.1", football_data = "PPL", api_football = "94" }
+
+[[competitions]]
+id = "uefa_cl"
+name = "UEFA Champions League"
+enabled = true
+sources = { football_data = "CL", api_football = "2" }
+
+[[competitions]]
+id = "uefa_el"
+name = "UEFA Europa League"
+enabled = true
+sources = { api_football = "3" }

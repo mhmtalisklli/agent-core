@@ -18,6 +18,9 @@ class Settings(BaseSettings):
     agent_config: Path = Path("config/agents/default.toml")
     workflow_config: Path = Path("config/workflows/default.toml")
     retention_days: int = Field(default=30, ge=1, le=3650)
+    football_enabled: bool = False
+    football_catalog: Path = Path("config/football/catalog.toml")
+    football_daily_requests: int = Field(default=12, ge=1, le=40)
     scheduler_enabled: bool = False
     scheduler_catalog: Path = Path("config/platform/schedules.toml")
     scheduler_poll_seconds: float = Field(default=2, ge=1, le=60)

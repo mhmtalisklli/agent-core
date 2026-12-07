@@ -14,13 +14,17 @@ from sqlalchemy.orm import sessionmaker
 from agentcore.communication.artifacts import ArtifactStore
 from agentcore.communication.engine import CommunicationEngine
 from agentcore.communication.models import AccountRow, ConversationRow, MessageRow, OperatorRow
+from agentcore.domains.football.repositories import FootballRepository
+from agentcore.domains.football.services import FootballService
 from agentcore.examples.catalog import load_agents
 from agentcore.local.control import Control
 from agentcore.master.intents import TurkishInterpreter
 from agentcore.master.service import MasterAgent
+from agentcore.platform.schedule import Schedule
 from agentcore.platform.schedule import load as load_schedules
 from agentcore.platform.scheduler import Scheduler
 from agentcore.platform.specialists import Specialists, model_router
+from agentcore.providers.catalog import ModelCatalog
 from agentcore.providers.router import ModelRouter
 from agentcore.services.runs import RunService
 from agentcore.settings import Settings
@@ -50,17 +54,61 @@ def database_for(settings: Settings) -> Engine:
     )
 
 
+def football_for(settings: Settings, engine: Engine) -> FootballService | None:
+    if not settings.football_enabled:
+        return None
+    return FootballService(
+        FootballRepository(sessionmaker(engine), settings.football_daily_requests),
+        settings.football_catalog,
+    )
+
+
+def schedule_plans(settings: Settings) -> dict[str, Schedule]:
+    plans = load_schedules(settings.scheduler_catalog)
+    if settings.football_enabled:
+        football = load_schedules(Path("config/football/schedules.toml"))
+        if plans.keys() & football.keys():
+            raise ValueError("Duplicate extension schedule IDs")
+        plans.update(football)
+    if settings.scheduler_cloud_catalog:
+        catalog = ModelCatalog.load(settings.scheduler_cloud_catalog)
+        for candidate in catalog.for_agent("cloud_evaluation"):
+            name = f"evaluate_{candidate.id}"
+            if name in plans:
+                raise ValueError("Duplicate evaluation schedule")
+            plans[name] = Schedule(
+                id=name,
+                workflow="model_evaluation",
+                manual_only=True,
+                input={"cloud": True, "candidate": candidate.id, "cases": 3, "token_budget": 15000},
+            )
+    return plans
+
+
 def runs_for(
-    settings: Settings, engine: Engine, specialists: Specialists | None = None
+    settings: Settings,
+    engine: Engine,
+    specialists: Specialists | None = None,
+    football: FootballService | None = None,
 ) -> RunService:
-    agents = load_agents(settings.agent_config, specialists.register if specialists else None)
+    domains = [
+        (key, value)
+        for key, value in (("platform", specialists), ("football", football))
+        if value is not None
+    ]
+    agents = load_agents(
+        settings.agent_config,
+        tuple(
+            (Path("config") / key / "agents.toml", extension.register) for key, extension in domains
+        ),
+    )
     return RunService(
         sessionmaker(engine),
         agents,
         WorkflowRegistry.load(
             settings.workflow_config,
             agents,
-            Path("config/platform/workflows.toml") if specialists else None,
+            tuple(Path("config") / key / "workflows.toml" for key, _ in domains),
         ),
     )
 
@@ -98,6 +146,7 @@ def telegram_loop(
     state: dict[str, Any],
     router: ModelRouter | None = None,
     scheduler: Scheduler | None = None,
+    football: FootballService | None = None,
 ) -> None:
     if not settings.telegram_enabled:
         state["connectivity"] = "disabled"
@@ -140,6 +189,7 @@ def telegram_loop(
                     provider_status=partial(provider_label, provider),
                     interpreter=interpreter,
                     scheduler=scheduler,
+                    football=football,
                 )
                 communication = CommunicationEngine(
                     database,
@@ -230,14 +280,15 @@ def serve(settings: Settings, control: Control) -> None:
     specialists = (
         Specialists(settings, database, ready, router) if settings.scheduler_enabled else None
     )
-    runs = runs_for(settings, database, specialists)
+    football = football_for(settings, database)
+    runs = runs_for(settings, database, specialists, football)
     worker = Worker(settings, runs)
     thread = Thread(target=worker.run, name="workflow-execution")
     schedule_thread = None
     if specialists:
         scheduler = Scheduler(
             runs,
-            load_schedules(settings.scheduler_catalog),
+            schedule_plans(settings),
             partial(scheduler_owner, settings, database),
             poll_seconds=settings.scheduler_poll_seconds,
             cooldown_seconds=settings.scheduler_cooldown_seconds,
@@ -260,7 +311,9 @@ def serve(settings: Settings, control: Control) -> None:
             if schedule_thread:
                 schedule_thread.start()
             try:
-                telegram_loop(settings, database, runs, worker, stop, state, router, scheduler)
+                telegram_loop(
+                    settings, database, runs, worker, stop, state, router, scheduler, football
+                )
             finally:
                 stop.set()
                 worker.stop.set()

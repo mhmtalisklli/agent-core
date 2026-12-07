@@ -1,6 +1,4 @@
 import json
-import os
-import stat
 from pathlib import Path
 from time import monotonic
 from typing import Any, Literal
@@ -10,13 +8,16 @@ from pydantic import SecretStr
 
 from agentcore.contracts import ProviderUsage
 from agentcore.providers.base import (
+    DataClass,
     ProviderError,
     ProviderErrorCode,
     ProviderRequest,
     ProviderResponse,
 )
 from agentcore.providers.discovery import price
+from agentcore.providers.eligibility import FREE_MODELS, Eligibility, status
 from agentcore.providers.ollama import InvalidModelOutput, payload_schema
+from agentcore.security.secret_files import read_private_key
 
 type CloudName = Literal["gemini", "groq", "openrouter", "deepseek", "bedrock", "huggingface"]
 ENDPOINTS = {
@@ -43,20 +44,8 @@ class CloudProvider:
 
     def _key(self) -> SecretStr:
         try:
-            fd = os.open(self.key_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, "rb") as stream:
-                meta = os.fstat(stream.fileno())
-                if (
-                    not stat.S_ISREG(meta.st_mode)
-                    or meta.st_uid != os.getuid()
-                    or meta.st_mode & 0o077
-                ):
-                    raise ValueError
-                raw = stream.read(513).decode("ascii").strip()
-                if not 16 <= len(raw) <= 512 or any(character.isspace() for character in raw):
-                    raise ValueError
-                return SecretStr(raw)
-        except (OSError, ValueError):
+            return read_private_key(self.key_file)
+        except ValueError:
             raise ProviderError(ProviderErrorCode.UNAUTHORIZED) from None
 
     async def _request(
@@ -66,8 +55,9 @@ class CloudProvider:
         *,
         timeout: float,
         data: dict[str, Any] | None = None,
+        credential: SecretStr | None = None,
     ) -> dict[str, Any]:
-        key = self._key().get_secret_value()
+        key = (credential or self._key()).get_secret_value()
         headers = (
             {"x-goog-api-key": key}
             if self.provider == "gemini"
@@ -125,7 +115,17 @@ class CloudProvider:
         if not isinstance(result.get(key), list):
             raise ProviderError(ProviderErrorCode.INVALID_OUTPUT)
 
-    async def verify_free(self, request: ProviderRequest) -> None:
+    async def verify_free(
+        self, request: ProviderRequest, *, credential: SecretStr | None = None
+    ) -> Eligibility:
+        if self.provider in FREE_MODELS:
+            eligible = status(self.provider, self.key_file, credential or self._key())
+            if (
+                eligible != Eligibility.OWNER_VERIFIED
+                or request.model not in FREE_MODELS[self.provider]
+            ):
+                raise ProviderError(ProviderErrorCode.UNAUTHORIZED)
+            return eligible
         # Gemini and Groq inference keys do not prove the billing tier in their documented APIs.
         if self.provider != "openrouter" or not request.model.endswith(":free"):
             raise ProviderError(ProviderErrorCode.UNAUTHORIZED)
@@ -149,7 +149,7 @@ class CloudProvider:
                     if {"prompt", "completion"} <= pricing.keys() and all(
                         price(value) == 0 for value in pricing.values()
                     ):
-                        return
+                        return Eligibility.API_VERIFIED
         raise ProviderError(ProviderErrorCode.UNAUTHORIZED)
 
     def wire_request(self, request: ProviderRequest) -> tuple[str, dict[str, Any]]:
@@ -171,8 +171,25 @@ class CloudProvider:
                     "temperature": request.temperature,
                 },
             }
+        tool = {
+            "name": "record_number",
+            "description": "Return one synthetic integer for protocol validation.",
+            "parameters": {
+                "type": "object",
+                "properties": {"number": {"type": "integer"}},
+                "required": ["number"],
+            },
+        }
         if self.provider == "gemini":
-            return f"/v1beta/models/{request.model}:generateContent", {
+            generation: dict[str, Any] = {
+                "maxOutputTokens": request.output_limit,
+                "temperature": request.temperature,
+            }
+            if request.schema_ is not None and not request.synthetic_tool_probe:
+                generation.update(
+                    responseMimeType="application/json", responseJsonSchema=request.schema_
+                )
+            gemini_body: dict[str, Any] = {
                 "systemInstruction": {
                     "parts": [
                         {"text": message.content}
@@ -188,13 +205,17 @@ class CloudProvider:
                     for message in request.messages
                     if message.role != "system"
                 ],
-                "generationConfig": {
-                    "responseMimeType": "application/json",
-                    "responseJsonSchema": request.schema_,
-                    "maxOutputTokens": request.output_limit,
-                    "temperature": request.temperature,
-                },
+                "generationConfig": generation,
             }
+            if request.synthetic_tool_probe:
+                gemini_body["tools"] = [{"functionDeclarations": [tool]}]
+                gemini_body["toolConfig"] = {
+                    "functionCallingConfig": {
+                        "mode": "ANY",
+                        "allowedFunctionNames": ["record_number"],
+                    }
+                }
+            return f"/v1beta/models/{request.model}:generateContent", gemini_body
         body = {
             "model": request.model,
             "messages": [message.model_dump() for message in request.messages],
@@ -209,6 +230,13 @@ class CloudProvider:
                 },
             },
         }
+        if request.schema_ is None or request.synthetic_tool_probe:
+            body.pop("response_format")
+        if request.synthetic_tool_probe:
+            body["tools"] = [{"type": "function", "function": tool}]
+            body["tool_choice"] = {"type": "function", "function": {"name": "record_number"}}
+        if self.provider == "groq" and request.model.startswith("openai/gpt-oss-"):
+            body["reasoning_effort"] = "low"
         if self.provider == "openrouter":
             body["provider"] = {
                 "allow_fallbacks": False,
@@ -228,14 +256,22 @@ class CloudProvider:
         return path, body
 
     async def generate(self, request: ProviderRequest) -> ProviderResponse:
+        if request.synthetic_tool_probe and request.data_class != DataClass.SYNTHETIC:
+            raise ProviderError(ProviderErrorCode.UNAUTHORIZED)
         if not request.externally_shareable:
             raise ProviderError(ProviderErrorCode.UNAUTHORIZED)
         if monotonic() < self.blocked_until:
             raise ProviderError(ProviderErrorCode.RATE_LIMITED)
         try:
-            await self.verify_free(request)
+            credential = self._key() if self.provider in FREE_MODELS else None
+            if credential is not None:
+                await self.verify_free(request, credential=credential)
+            else:
+                await self.verify_free(request)
             path, body = self.wire_request(request)
-            reply = await self._request("POST", path, timeout=request.timeout_seconds, data=body)
+            reply = await self._request(
+                "POST", path, timeout=request.timeout_seconds, data=body, credential=credential
+            )
         except ProviderError as error:
             if error.retryable or error.code == ProviderErrorCode.TIMEOUT:
                 self.failures += 1
@@ -255,34 +291,57 @@ class CloudProvider:
             return value if type(value) is int and value >= 0 else None
 
         bedrock = self.provider == "bedrock"
+        output = metric(
+            "outputTokens" if bedrock else "candidatesTokenCount" if gemini else "completion_tokens"
+        )
+        if output is not None and gemini:
+            output += metric("thoughtsTokenCount") or 0
         usage = ProviderUsage(
             provider=self.provider,
             model=request.model,
-            model_version=request.model_version,
+            model_version=observed_revision(reply, request.model_version),
             prompt_version=request.prompt_version,
             input_tokens=metric(
                 "inputTokens" if bedrock else "promptTokenCount" if gemini else "prompt_tokens"
             ),
-            output_tokens=metric(
-                "outputTokens"
-                if bedrock
-                else "candidatesTokenCount"
-                if gemini
-                else "completion_tokens"
-            ),
+            output_tokens=output,
             api_cost_usd=0,
         )
         try:
-            content = (
-                reply["candidates"][0]["content"]["parts"][0]["text"]
-                if gemini
-                else (
-                    reply["output"]["message"]["content"][0]["text"]
+            if request.synthetic_tool_probe:
+                if gemini:
+                    parts = reply["candidates"][0]["content"]["parts"]
+                    call = next(part["functionCall"] for part in parts if "functionCall" in part)
+                    parsed = payload_schema.validate_python(
+                        {
+                            "name": call["name"],
+                            "arguments": call["args"],
+                        }
+                    )
+                else:
+                    call = reply["choices"][0]["message"]["tool_calls"][0]["function"]
+                    parsed = payload_schema.validate_python(
+                        {
+                            "name": call["name"],
+                            "arguments": json.loads(call["arguments"]),
+                        }
+                    )
+            else:
+                content = (
+                    reply["candidates"][0]["content"]["parts"][0]["text"]
+                    if gemini
+                    else reply["output"]["message"]["content"][0]["text"]
                     if bedrock
                     else reply["choices"][0]["message"]["content"]
                 )
-            )
-            parsed = payload_schema.validate_python(json.loads(content))
-        except (KeyError, IndexError, TypeError, ValueError):
+                parsed = payload_schema.validate_python(
+                    {"text": content} if request.schema_ is None else json.loads(content)
+                )
+        except (KeyError, IndexError, TypeError, ValueError, StopIteration):
             raise InvalidModelOutput(usage) from None
         return ProviderResponse(content=parsed, usage=usage)
+
+
+def observed_revision(reply: dict[str, Any], fallback: str) -> str:
+    value = reply.get("modelVersion") or reply.get("model")
+    return value if isinstance(value, str) and 0 < len(value) <= 64 else fallback

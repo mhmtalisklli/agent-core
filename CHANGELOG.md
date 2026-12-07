@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add an opt-in football domain, versioned observations and owner-verified synthetic model evaluation.
+
 - Add a durable scheduler, platform specialist workflows and owner-scoped event notifications.
 
 - Persist bounded, owner-scoped task delegations and audit typed deterministic tools.

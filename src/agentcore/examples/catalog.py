@@ -69,7 +69,9 @@ async def report(context: AgentContext, data: DocumentAnalysis) -> DocumentRepor
 
 def load_agents(
     path: Path,
-    register: Callable[[SchemaRegistry], dict[tuple[str, str], Agent]] | None = None,
+    extensions: tuple[
+        tuple[Path, Callable[[SchemaRegistry], dict[tuple[str, str], Agent]]], ...
+    ] = (),
 ) -> AgentRegistry:
     tools = ToolRegistry()
     arithmetic = tools.register(
@@ -104,8 +106,6 @@ def load_agents(
         ("document_analyze", "1.0.1"): typed_agent(DocumentInput, document.call),
         ("document_report", "1.0.0"): typed_agent(DocumentAnalysis, report),
     }
-    extension = None
-    if register:
+    for _, register in extensions:
         implementations.update(register(schemas))
-        extension = Path("config/platform/agents.toml")
-    return AgentRegistry.load(path, implementations, schemas, extension)
+    return AgentRegistry.load(path, implementations, schemas, tuple(key for key, _ in extensions))

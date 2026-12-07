@@ -18,6 +18,7 @@ from agentcore.communication.contracts import (
     OperatorIdentity,
 )
 from agentcore.contracts import ApprovalDecision, RunStatus, StartRun
+from agentcore.domains.football.services import FootballService
 from agentcore.master.commands import CAPABILITIES, Command, CommandName, InvalidCommand, parse
 from agentcore.master.delegation import prepare
 from agentcore.master.intents import Intent, TurkishInterpreter
@@ -74,6 +75,22 @@ SCHEDULE_COMMANDS = frozenset(
 )
 
 
+FOOTBALL_COMMANDS = frozenset(
+    {
+        CommandName.FOOTBALL,
+        CommandName.LEAGUES,
+        CommandName.FIXTURES,
+        CommandName.RESULTS,
+        CommandName.STANDINGS,
+        CommandName.TEAM,
+        CommandName.FOOTBALLSYNC,
+        CommandName.FOOTBALLSOURCES,
+        CommandName.FOOTBALLQUALITY,
+        CommandName.FOOTBALLDIGEST,
+    }
+)
+
+
 class MasterAgent:
     def __init__(
         self,
@@ -84,6 +101,7 @@ class MasterAgent:
         report: Callable[[UUID, UUID], ArtifactReference] | None = None,
         interpreter: TurkishInterpreter | None = None,
         scheduler: Scheduler | None = None,
+        football: FootballService | None = None,
     ) -> None:
         self.runs = runs
         self.worker_ready = worker_ready
@@ -91,6 +109,7 @@ class MasterAgent:
         self.report = report
         self.interpreter = interpreter
         self.scheduler = scheduler
+        self.football = football
 
     def handle(
         self,
@@ -166,10 +185,15 @@ class MasterAgent:
                 "Model kataloğu araştırma raporu hazır.",
                 NotificationPriority.NORMAL,
             ),
+            "model_free_eligibility_changed": (
+                "Model ücretsiz hesap doğrulama durumu veya sona erme uyarısı değişti.",
+                NotificationPriority.HIGH,
+            ),
             "model_price_changed": (
                 "Model fiyatı değişikliği gözlemlendi.",
                 NotificationPriority.NORMAL,
             ),
+            "report_completed": ("Doğrulanmış bilgi raporu hazır.", NotificationPriority.NORMAL),
             "evaluation_completed": (
                 "Sentetik model değerlendirme raporu hazır.",
                 NotificationPriority.NORMAL,
@@ -193,12 +217,44 @@ class MasterAgent:
     def platform_attachment(
         self, kind: str, run_id: UUID, owner: UUID
     ) -> tuple[ArtifactReference, ...]:
-        if self.report is None or kind != "evaluation_completed":
+        if self.report is None or kind not in {"evaluation_completed", "report_completed"}:
             return ()
         try:
             return (self.report(run_id, owner),)
         except (ValueError, OSError, NotFound, Conflict):
             return ()
+
+    def _football(self, context: CommandContext, command: Command) -> Reply:
+        if not self.football or not self.scheduler:
+            return Reply("Futbol alanı etkin değil.")
+        owner = context.operator.id
+        if self.scheduler.owner() != owner:
+            return Reply("Bu futbol alanı için yetkiniz yok.")
+        schedules = {
+            CommandName.FOOTBALLSYNC: "football_fixture",
+            CommandName.FOOTBALLDIGEST: "football_digest",
+        }
+        name = command.name
+        if name in schedules:
+            result = self.scheduler.control(schedules[name], "run", owner, context.inbox_id)
+            return Reply(f"Kuyruğa alındı: {result}", UUID(result))
+        if name == CommandName.FOOTBALLQUALITY:
+            run = self.scheduler.latest_report("football_data_audit", owner)
+            if run and run.output:
+                return Reply(json.dumps(run.output, ensure_ascii=False)[:3500], run.id)
+            return Reply("Doğrulanmış futbol denetim raporu henüz yok.")
+        records = self.football.records()
+        summary = self.football.summary(records, self.football.current, "Futbol")
+        stamp = summary.retrieved_at.isoformat() if summary.retrieved_at else "bilinmiyor"
+        footer = f"\nKaynak: {summary.source or 'bekleniyor'} · son değişen kayıt: {stamp}"
+        if name == CommandName.FOOTBALL:
+            return Reply(
+                f"{summary.season} · {summary.observed} maç · {summary.results} sonuç" + footer
+            )
+        lines = self.football.lines(name.value, command.argument)
+        if name == CommandName.STANDINGS:
+            lines.insert(0, "Kayıtlardan hesaplanan puan durumu. Resmî tablo doğrulanmadı.")
+        return Reply("\n".join(lines) + footer)
 
     def _schedule(self, context: CommandContext, command: Command) -> Reply:
         scheduler = self.scheduler
@@ -308,6 +364,8 @@ class MasterAgent:
         required = CAPABILITIES.get(name)
         if required is not None and required not in caps:
             return Reply("Bu işlem için yetkiniz yok.")
+        if name in FOOTBALL_COMMANDS:
+            return self._football(context, command)
         if name in SCHEDULE_COMMANDS:
             return self._schedule(context, command)
         if name == CommandName.START:

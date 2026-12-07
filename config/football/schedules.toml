@@ -1,0 +1,53 @@
+[[schedules]]
+id = "football_fixture"
+workflow = "football_fixture"
+cron = "35 8 * * *"
+
+
+
+[[schedules]]
+id = "football_match_data"
+workflow = "football_match_data"
+manual_only = true
+
+
+
+[[schedules]]
+id = "football_team_intelligence"
+workflow = "football_team_intelligence"
+cron = "15 7 * * *"
+
+
+
+[[schedules]]
+id = "football_news_intelligence"
+workflow = "football_news_intelligence"
+manual_only = true
+
+
+[[schedules]]
+id = "football_data_audit"
+workflow = "football_data_audit"
+cron = "30 7 * * *"
+
+
+
+[[schedules]]
+id = "football_digest"
+workflow = "football_digest"
+cron = "30 8 * * 5"
+
+notify_on_success = true
+
+[[schedules]]
+id = "football_history"
+workflow = "football_history"
+manual_only = true
+input = { season = "2025-26" }
+
+
+[[schedules]]
+id = "football_europa_archive"
+workflow = "football_history"
+manual_only = true
+input = { season = "2024-25", competition = "uefa_el" }

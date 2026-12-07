@@ -30,6 +30,16 @@ class CommandName(StrEnum):
     MODELRESEARCH = "modelresearch"
     EVALUATE = "evaluate"
     EVALUATIONRESULTS = "evaluationresults"
+    FOOTBALL = "football"
+    LEAGUES = "leagues"
+    FIXTURES = "fixtures"
+    RESULTS = "results"
+    STANDINGS = "standings"
+    TEAM = "team"
+    FOOTBALLSYNC = "footballsync"
+    FOOTBALLSOURCES = "footballsources"
+    FOOTBALLQUALITY = "footballquality"
+    FOOTBALLDIGEST = "footballdigest"
     CANCEL = "cancel"
     APPROVALS = "approvals"
     APPROVE = "approve"
@@ -64,6 +74,16 @@ CAPABILITIES = {
     CommandName.MODELRESEARCH: Capability.SUBMIT,
     CommandName.EVALUATE: Capability.SUBMIT,
     CommandName.EVALUATIONRESULTS: Capability.USAGE,
+    CommandName.FOOTBALL: Capability.RUNS,
+    CommandName.LEAGUES: Capability.RUNS,
+    CommandName.FIXTURES: Capability.RUNS,
+    CommandName.RESULTS: Capability.RUNS,
+    CommandName.STANDINGS: Capability.RUNS,
+    CommandName.TEAM: Capability.RUNS,
+    CommandName.FOOTBALLSYNC: Capability.SUBMIT,
+    CommandName.FOOTBALLSOURCES: Capability.RUNS,
+    CommandName.FOOTBALLQUALITY: Capability.RUNS,
+    CommandName.FOOTBALLDIGEST: Capability.SUBMIT,
     CommandName.CANCEL: Capability.CANCEL,
     CommandName.APPROVALS: Capability.APPROVALS,
     CommandName.APPROVE: Capability.DECIDE,
@@ -82,6 +102,7 @@ class Command(Contract):
     name: CommandName
     identifier: UUID | None = None
     schedule: str | None = None
+    argument: str = ""
     workflow: str | None = None
     payload: Payload | None = None
     delegation: DelegationRequest | None = None
@@ -111,6 +132,15 @@ def parse(message: str) -> Command | None:
             if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", arguments):
                 raise InvalidCommand("Geçerli bir zamanlama adı belirtin.")
             return Command(name=command, schedule=arguments)
+        if command in {
+            CommandName.TEAM,
+            CommandName.FIXTURES,
+            CommandName.RESULTS,
+            CommandName.STANDINGS,
+        }:
+            if len(arguments) > 80 or any(ord(ch) < 32 for ch in arguments):
+                raise InvalidCommand("Takım adı geçersiz.")
+            return Command(name=command, argument=arguments)
         if command == CommandName.BATCH:
             if len(arguments) > 4096:
                 raise InvalidCommand("En fazla üç iş ve 4096 karakter kullanın.")

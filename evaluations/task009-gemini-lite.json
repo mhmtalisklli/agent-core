@@ -1,0 +1,71 @@
+[
+  {
+    "provider": "gemini",
+    "model": "gemini-3.5-flash-lite",
+    "revision": "unversioned",
+    "cases": [
+      {
+        "case": "intent",
+        "match": true,
+        "intent_correct": true,
+        "input_tokens": 47,
+        "output_tokens": 25,
+        "api_usd": 0.0,
+        "revision": "gemini-3.5-flash-lite",
+        "ms": 1116
+      },
+      {
+        "case": "intent",
+        "match": false,
+        "intent_correct": true,
+        "input_tokens": 46,
+        "output_tokens": 29,
+        "api_usd": 0.0,
+        "revision": "gemini-3.5-flash-lite",
+        "ms": 672
+      },
+      {
+        "case": "intent",
+        "match": false,
+        "intent_correct": true,
+        "input_tokens": 44,
+        "output_tokens": 16,
+        "api_usd": 0.0,
+        "revision": "gemini-3.5-flash-lite",
+        "ms": 822
+      },
+      {
+        "case": "reason_plan",
+        "match": true,
+        "intent_correct": false,
+        "input_tokens": 81,
+        "output_tokens": 31,
+        "api_usd": 0.0,
+        "revision": "gemini-3.5-flash-lite",
+        "ms": 900
+      },
+      {
+        "case": "text",
+        "match": true,
+        "intent_correct": false,
+        "input_tokens": 49,
+        "output_tokens": 1,
+        "api_usd": 0.0,
+        "revision": "gemini-3.5-flash-lite",
+        "ms": 741
+      },
+      {
+        "case": "tool",
+        "match": true,
+        "intent_correct": false,
+        "input_tokens": 96,
+        "output_tokens": 14,
+        "api_usd": 0.0,
+        "revision": "gemini-3.5-flash-lite",
+        "ms": 715
+      }
+    ],
+    "p50_ms": 781.5,
+    "p95_ms": 1116
+  }
+]

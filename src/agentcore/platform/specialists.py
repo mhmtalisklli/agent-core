@@ -22,6 +22,8 @@ from agentcore.persistence.models import ModelCallRow, RunRow
 from agentcore.providers.base import ChatMessage, DataClass, ProviderError, ProviderRequest
 from agentcore.providers.catalog import ModelCatalog, ProviderRegistry
 from agentcore.providers.discovery import discover_openrouter
+from agentcore.providers.eligibility import FREE_MODELS, Eligibility, read_attestation, status
+from agentcore.providers.frontier_research import free_frontier_observation, official_weights
 from agentcore.providers.router import ModelRouter
 from agentcore.settings import Settings
 
@@ -46,10 +48,13 @@ class ResearchReport(Contract):
     observations: list[Payload]
     sources: dict[str, str]
     digest: bool
+    frontier: Payload = Field(default_factory=dict)
+    verification: Payload = Field(default_factory=dict)
 
 
 class EvaluationInput(Contract):
     cloud: bool = False
+    candidate: str | None = Field(default=None, max_length=64)
     cases: int = Field(default=4, ge=1, le=6)
     token_budget: int = Field(default=20000, ge=4096, le=40000)
 
@@ -180,16 +185,24 @@ class Specialists:
                                 "enabled": item.enabled,
                             }
                         )
+        frontier: Payload = {}
         if self.settings.scheduler_public_catalog:
             try:
-                focused = await asyncio.to_thread(discover_openrouter)
-                free = await asyncio.to_thread(discover_openrouter, free_only=True)
+                focused, free, weights = await asyncio.gather(
+                    asyncio.to_thread(discover_openrouter),
+                    asyncio.to_thread(discover_openrouter, free_only=True),
+                    official_weights(),
+                )
+                observations.extend(weights)
             except Exception:
                 sources["openrouter"] = "unavailable"
             else:
                 sources["openrouter"] = "public model catalog only"
-                for model in sorted(focused + free, key=lambda row: row.model)[:128]:
+                unique = {model.model: model for model in focused + free}
+                for model in sorted(unique.values(), key=lambda row: row.model)[:128]:
                     observations.append(model.model_dump(mode="json"))
+                if self.models:
+                    frontier = await free_frontier_observation(self.models.registry, focused)
             if self.models:
                 registry = self.models.registry
 
@@ -203,10 +216,33 @@ class Specialists:
                 sources.update(
                     await asyncio.gather(*(catalog_access(p) for p in ("gemini", "groq")))
                 )
+        verification: Payload = {}
+        if self.models:
+            registry = self.models.registry
+            for provider in FREE_MODELS:
+                adapter = registry.cloud[provider]
+                attestation = read_attestation(adapter.key_file)
+                try:
+                    current = status(provider, adapter.key_file, adapter._key())
+                except ProviderError:
+                    current = Eligibility.UNVERIFIED
+                if attestation is not None:
+                    remaining = (attestation.expires_at - datetime.now(UTC)).total_seconds()
+                    verification[provider] = {
+                        "status": current,
+                        "expires_at": attestation.expires_at.isoformat(),
+                        "expiring": 0 < remaining <= 7 * 86400,
+                        "models": [item for item in sorted(FREE_MODELS[provider])],
+                    }
         stable = [{k: v for k, v in row.items() if k != "verified_at"} for row in observations]
         fingerprint = hashlib.sha256(json.dumps(stable, sort_keys=True).encode()).hexdigest()
         return ResearchReport(
-            fingerprint=fingerprint, observations=observations, sources=sources, digest=data.digest
+            fingerprint=fingerprint,
+            observations=observations,
+            sources=sources,
+            digest=data.digest,
+            frontier=frontier,
+            verification=verification,
         )
 
     async def evaluate(self, context: AgentContext, data: EvaluationInput) -> EvaluationReport:
@@ -214,7 +250,11 @@ class Specialists:
         if self.models is None:
             raise ValueError("No model evaluator configured")
         agent = "cloud_evaluation" if data.cloud else "master"
-        entries = self.models.catalog.for_agent(agent)
+        entries = tuple(
+            item
+            for item in self.models.catalog.for_agent(agent)
+            if data.candidate is None or item.id == data.candidate
+        )
         if not entries:
             raise ValueError("No evaluator model")
         model = entries[0]
@@ -333,11 +373,17 @@ def model_router(settings: Settings, engine: Engine) -> ModelRouter | None:
     if settings.scheduler_enabled and settings.scheduler_cloud_catalog:
         extension = ModelCatalog.load(settings.scheduler_cloud_catalog)
         candidates = extension.for_agent("cloud_evaluation")
-        if len(candidates) != 1 or candidates[0].provider != "openrouter":
-            raise ValueError("Configure one reviewed OpenRouter evaluation candidate")
+        if not 1 <= len(candidates) <= 2:
+            raise ValueError("Configure one or two reviewed cloud evaluation candidates")
+        if any(
+            candidate.provider != "openrouter"
+            and candidate.model not in FREE_MODELS.get(candidate.provider, frozenset())
+            for candidate in candidates
+        ):
+            raise ValueError("Cloud evaluation candidate is not in the reviewed free catalog")
         catalog = ModelCatalog(
             models=(*catalog.models, *candidates),
-            routes={**catalog.routes, "cloud_evaluation": (candidates[0].id,)},
+            routes={**catalog.routes, "cloud_evaluation": tuple(item.id for item in candidates)},
             strategy="LOCAL_FIRST",
             external_policy="synthetic_only",
             fallback_enabled=catalog.fallback_enabled,

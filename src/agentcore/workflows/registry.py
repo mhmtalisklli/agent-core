@@ -42,15 +42,15 @@ class WorkflowRegistry:
 
     @classmethod
     def load(
-        cls, path: Path, agents: AgentRegistry, extension: Path | None = None
+        cls, path: Path, agents: AgentRegistry, extension: tuple[Path, ...] = ()
     ) -> WorkflowRegistry:
         with path.open("rb") as stream:
             config = tomllib.load(stream)
         if set(config) != {"workflows"}:
             raise ValueError("Workflow configuration must contain a workflows array")
         definitions = TypeAdapter(list[WorkflowDefinition]).validate_python(config["workflows"])
-        if extension is not None:
-            with extension.open("rb") as stream:
+        for path_extension in extension:
+            with path_extension.open("rb") as stream:
                 definitions.extend(
                     TypeAdapter(list[WorkflowDefinition]).validate_python(
                         tomllib.load(stream)["workflows"]

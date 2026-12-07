@@ -50,7 +50,7 @@ def parse_openrouter(payload: object, *, free_only: bool = False) -> list[Discov
         identifier = entry["id"]
         family = identifier.split("/", 1)[0]
         manufacturer = {"deepseek": "DeepSeek", "amazon": "Amazon"}.get(family, family)
-        if not identifier.startswith(("deepseek/deepseek-v4", "amazon/ergo")) and not (
+        if not identifier.startswith(("deepseek/", "amazon/")) and not (
             free_only and identifier.endswith(":free") and "/" in identifier
         ):
             continue

@@ -29,17 +29,19 @@ from agentcore.local.control import (
 from agentcore.local.service import (
     database_for,
     diagnostics,
+    football_for,
     runs_for,
+    schedule_plans,
     scheduler_owner,
     serve,
 )
 from agentcore.master.service import MasterAgent
-from agentcore.platform.schedule import load as load_schedules
 from agentcore.platform.scheduler import Scheduler
 from agentcore.platform.specialists import Specialists, model_router
 from agentcore.providers.base import ProviderError, ProviderRequest
 from agentcore.providers.catalog import ModelCatalog, ProviderRegistry
 from agentcore.providers.discovery import discover_openrouter
+from agentcore.providers.eligibility import revoke_attestation, save_attestation
 from agentcore.settings import Settings
 from agentcore.telegram.api import TelegramAPI, TelegramError, read_token, token_value
 from agentcore.telegram.pairing import PairingChallenge
@@ -90,7 +92,7 @@ def local_settings(*, owner: bool = False) -> Settings:
             {
                 key: value
                 for key, value in settings_file(platform).items()
-                if key.startswith("AGENTCORE_SCHEDULER_")
+                if key.startswith(("AGENTCORE_SCHEDULER_", "AGENTCORE_FOOTBALL_"))
             }
         )
     database_url = values["AGENTCORE_DATABASE_URL"]
@@ -383,6 +385,8 @@ def main() -> None:
     )
     model = commands.add_parser("model").add_subparsers(dest="action", required=True)
     model.add_parser("status")
+    model.add_parser("owner-verified").add_argument("provider", choices=["gemini", "groq"])
+    model.add_parser("revoke-free").add_argument("provider", choices=["gemini", "groq"])
     discovery = model.add_parser("discover")
     discovery.add_argument("--free", action="store_true")
     model.add_parser("verify-openrouter").add_argument("model")
@@ -390,12 +394,22 @@ def main() -> None:
     model.add_parser("key").add_argument(
         "provider", choices=["gemini", "groq", "openrouter", "deepseek", "bedrock", "huggingface"]
     )
+    football = commands.add_parser("football").add_subparsers(dest="action", required=True)
+    football.add_parser("key").add_argument("provider", choices=["football_data", "api_football"])
     platform = commands.add_parser("schedule")
     platform.add_argument("action", choices=["list", "run", "pause", "resume"])
     platform.add_argument("name", nargs="?")
     arguments = parser.parse_args()
     command = arguments.command
-    if command == "schedule":
+    if command == "football":
+        if not sys.stdin.isatty():
+            raise SystemExit("Football credentials require a local interactive terminal")
+        key = getpass.getpass(f"{arguments.provider} token: ").strip()
+        if not 16 <= len(key) <= 512 or not key.isascii() or any(c.isspace() for c in key):
+            raise SystemExit("Invalid token format")
+        replace_private(RUNTIME / "football-keys" / arguments.provider, key.encode("ascii"))
+        print("Key stored locally. Free-account approval and source configuration are required.")
+    elif command == "schedule":
         settings = local_settings()
         if not settings.scheduler_enabled:
             raise SystemExit("Platform scheduler is disabled")
@@ -406,8 +420,8 @@ def main() -> None:
                 raise SystemExit("No unique active platform operator")
             specialists = Specialists(settings, database, dict, model_router(settings, database))
             scheduler = Scheduler(
-                runs_for(settings, database, specialists),
-                load_schedules(settings.scheduler_catalog),
+                runs_for(settings, database, specialists, football_for(settings, database)),
+                schedule_plans(settings),
                 lambda: owner,
             )
             if arguments.action == "list":
@@ -439,7 +453,15 @@ def main() -> None:
             run_postgres("start")
         serve(local_settings(), CONTROL)
     elif command == "model":
-        if arguments.action == "key":
+        if arguments.action == "owner-verified":
+            verified = save_attestation(
+                arguments.provider, RUNTIME / "model-keys" / arguments.provider
+            )
+            print(f"{verified.provider} OWNER_VERIFIED until {verified.expires_at.isoformat()}")
+        elif arguments.action == "revoke-free":
+            revoke_attestation(RUNTIME / "model-keys" / arguments.provider)
+            print("Local free-tier attestation revoked.")
+        elif arguments.action == "key":
             model_key(arguments.provider)
         elif arguments.action == "discover":
             print(
@@ -457,7 +479,7 @@ def main() -> None:
                 asyncio.run(provider.check_catalog_access())
             except ProviderError as error:
                 raise SystemExit(f"Model catalog authentication: {error.code}") from None
-            print("Model catalog authentication verified. FREE_ONLY inference remains blocked.")
+            print("Catalog authentication verified. Inference eligibility is checked separately.")
         elif arguments.action == "verify-openrouter":
             try:
                 asyncio.run(

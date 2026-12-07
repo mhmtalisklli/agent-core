@@ -19,7 +19,9 @@ class Schedule(Contract):
     interval_seconds: int | None = Field(default=None, ge=5, le=604800)
     cron: str | None = None
     once: AwareDatetime | None = None
+    manual_only: bool = False
     enabled: bool = True
+    notify_on_success: bool = False
     missed: Literal["skip", "latest", "catch_up"] = "latest"
     catch_up_limit: int = Field(default=10, ge=1, le=30)
     grace_seconds: int = Field(default=60, ge=1, le=3600)
@@ -31,14 +33,18 @@ class Schedule(Contract):
     @model_validator(mode="after")
     def validate_schedule(self) -> "Schedule":
         ZoneInfo(self.timezone)
-        if sum(value is not None for value in (self.interval_seconds, self.cron, self.once)) != 1:
+        if (
+            sum(value is not None for value in (self.interval_seconds, self.cron, self.once))
+            + self.manual_only
+            != 1
+        ):
             raise ValueError("Configure one schedule trigger")
         if self.cron and (len(self.cron.split()) != 5 or not croniter.is_valid(self.cron)):
             raise ValueError("Expected valid five-field cron")
         return self
 
     def following(self, after: datetime) -> datetime | None:
-        if self.once is not None:
+        if self.once is not None or self.manual_only:
             return None
         if self.interval_seconds is not None:
             return after + timedelta(seconds=self.interval_seconds)
@@ -65,6 +71,10 @@ class Schedule(Contract):
 
     def fingerprint(self) -> str:
         omit = {"catch_up_limit"} if self.missed != "catch_up" else set()
+        if not self.notify_on_success:
+            omit.add("notify_on_success")
+        if not self.manual_only:
+            omit.add("manual_only")
         return sha256(self.model_dump_json(exclude=omit).encode()).hexdigest()
 
 

@@ -71,3 +71,5 @@ produces reviewable observations independently of runtime routing and control. S
 The managed service runs PostgreSQL-backed scheduling alongside the existing communication and
 workflow workers. [Platform events](../platform/events.md) are projected by the Master Agent
 through the durable outbox.
+
+The [football domain](../football/architecture.md) connects through versioned agent and workflow registrations.

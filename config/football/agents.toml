@@ -1,0 +1,53 @@
+[[agents]]
+id = "football_fixture"
+version = "1.0.0"
+implementation = "football_fixture"
+input_schema = "football.input@1"
+output_schema = "football.report@1"
+permissions = ['football:fixtures', 'football:fixtures:write']
+policy = { timeout_seconds = 28, max_attempts = 1 }
+
+[[agents]]
+id = "football_match_data"
+version = "1.0.0"
+implementation = "football_match_data"
+input_schema = "football.input@1"
+output_schema = "football.report@1"
+permissions = ['football:results', 'football:results:write']
+policy = { timeout_seconds = 28, max_attempts = 1 }
+
+[[agents]]
+id = "football_team_intelligence"
+version = "1.0.0"
+implementation = "football_team_intelligence"
+input_schema = "football.input@1"
+output_schema = "football.report@1"
+permissions = ['football:team']
+policy = { timeout_seconds = 28, max_attempts = 1 }
+
+[[agents]]
+id = "football_news_intelligence"
+version = "1.0.0"
+implementation = "football_news_intelligence"
+input_schema = "football.input@1"
+output_schema = "football.report@1"
+permissions = ['football:news']
+policy = { timeout_seconds = 28, max_attempts = 1 }
+
+[[agents]]
+id = "football_data_audit"
+version = "1.0.0"
+implementation = "football_data_audit"
+input_schema = "football.input@1"
+output_schema = "football.report@1"
+permissions = ['football:audit']
+policy = { timeout_seconds = 28, max_attempts = 1 }
+
+[[agents]]
+id = "football_digest"
+version = "1.0.0"
+implementation = "football_digest"
+input_schema = "football.input@1"
+output_schema = "football.report@1"
+permissions = ['football:audit']
+policy = { timeout_seconds = 28, max_attempts = 1 }

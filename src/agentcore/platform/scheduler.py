@@ -232,6 +232,16 @@ class Scheduler:
             notify=run.status == RunStatus.FAILED and item.attempt > 1 and item.state != "retry",
         )
         if succeeded and run.output:
+            if plan.notify_on_success:
+                record(
+                    db,
+                    f"report:{run.id}",
+                    EventKind.REPORT,
+                    plan.id,
+                    now,
+                    {"run": str(run.id)},
+                    notify=True,
+                )
             self._observe(db, item, run, now)
 
     def _previous(self, db: Session, kind: EventKind, source: str) -> PlatformEventRow | None:
@@ -303,14 +313,39 @@ class Scheduler:
                             entry.get("input_usd_per_token"),
                             entry.get("output_usd_per_token"),
                         ]
+            verification = output.get("verification", {})
+            previous_verification = last.data.get("verification") if last else None
+            if verification and verification != previous_verification:
+                record(
+                    db,
+                    f"eligibility:{run.id}",
+                    EventKind.ELIGIBILITY,
+                    source,
+                    now,
+                    {**owner, "verification": verification},
+                    notify=True,
+                )
             previous = last.data.get("prices") if last else None
+            frontier = output.get("frontier")
+            eligible = frontier.get("eligible", []) if isinstance(frontier, dict) else []
+            previous_eligible = last.data.get("eligible", []) if last else []
+            new_eligible = isinstance(eligible, list) and any(
+                item not in previous_eligible
+                for item in eligible
+                if isinstance(previous_eligible, list)
+            )
             record(
                 db,
                 f"catalog:{run.id}",
                 EventKind.CATALOG,
                 source,
                 now,
-                {"fingerprint": output["fingerprint"], "prices": prices or previous},
+                {
+                    "fingerprint": output["fingerprint"],
+                    "prices": prices or previous,
+                    "eligible": eligible,
+                    "verification": verification,
+                },
             )
             if isinstance(previous, dict) and any(
                 previous[key] != prices[key] for key in previous.keys() & prices.keys()
@@ -320,7 +355,7 @@ class Scheduler:
                 value == ["0", "0"] and (not isinstance(previous, dict) or key not in previous)
                 for key, value in prices.items()
             )
-            if discovered or plan_digest(item):
+            if new_eligible or discovered or plan_digest(item):
                 record(
                     db, f"discovery:{run.id}", EventKind.NEW_MODEL, source, now, owner, notify=True
                 )

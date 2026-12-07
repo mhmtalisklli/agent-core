@@ -1,0 +1,275 @@
+[
+  {
+    "provider": "ollama",
+    "model": "qwen3:4b-instruct",
+    "revision": "0edcdef34593",
+    "cases": [
+      {
+        "case": "intent",
+        "match": false,
+        "intent_correct": false,
+        "input_tokens": 61,
+        "output_tokens": 31,
+        "api_usd": 0.0,
+        "revision": "0edcdef34593eac1aa2be9c7d06c432dcf81945adca5eca2f27662c18f168ba0",
+        "ms": 3181
+      },
+      {
+        "case": "intent",
+        "match": false,
+        "intent_correct": false,
+        "input_tokens": 58,
+        "output_tokens": 26,
+        "api_usd": 0.0,
+        "revision": "0edcdef34593eac1aa2be9c7d06c432dcf81945adca5eca2f27662c18f168ba0",
+        "ms": 1256
+      },
+      {
+        "case": "intent",
+        "match": false,
+        "intent_correct": true,
+        "input_tokens": 58,
+        "output_tokens": 27,
+        "api_usd": 0.0,
+        "revision": "0edcdef34593eac1aa2be9c7d06c432dcf81945adca5eca2f27662c18f168ba0",
+        "ms": 1283
+      },
+      {
+        "case": "reason_plan",
+        "match": true,
+        "intent_correct": false,
+        "input_tokens": 96,
+        "output_tokens": 31,
+        "api_usd": 0.0,
+        "revision": "0edcdef34593eac1aa2be9c7d06c432dcf81945adca5eca2f27662c18f168ba0",
+        "ms": 1581
+      }
+    ],
+    "p50_ms": 1432.0,
+    "p95_ms": 3181
+  },
+  {
+    "provider": "gemini",
+    "model": "gemini-3.8-flash",
+    "revision": "unversioned",
+    "cases": [
+      {
+        "case": "intent",
+        "error": "timeout",
+        "match": false,
+        "input_tokens": null,
+        "output_tokens": null,
+        "api_usd": null,
+        "revision": "unversioned",
+        "ms": 16011
+      },
+      {
+        "case": "intent",
+        "error": "unavailable",
+        "match": false,
+        "input_tokens": null,
+        "output_tokens": null,
+        "api_usd": null,
+        "revision": "unversioned",
+        "ms": 3104
+      },
+      {
+        "case": "intent",
+        "error": "unavailable",
+        "match": false,
+        "input_tokens": null,
+        "output_tokens": null,
+        "api_usd": null,
+        "revision": "unversioned",
+        "ms": 6755
+      },
+      {
+        "case": "reason_plan",
+        "error": "timeout",
+        "match": false,
+        "input_tokens": null,
+        "output_tokens": null,
+        "api_usd": null,
+        "revision": "unversioned",
+        "ms": 16008
+      },
+      {
+        "case": "text",
+        "error": "timeout",
+        "match": false,
+        "input_tokens": null,
+        "output_tokens": null,
+        "api_usd": null,
+        "revision": "unversioned",
+        "ms": 16008
+      },
+      {
+        "case": "tool",
+        "error": "unavailable",
+        "match": false,
+        "input_tokens": null,
+        "output_tokens": null,
+        "api_usd": null,
+        "revision": "unversioned",
+        "ms": 2189
+      }
+    ],
+    "p50_ms": 11381.5,
+    "p95_ms": 16011
+  },
+  {
+    "provider": "groq",
+    "model": "openai/gpt-oss-20b",
+    "revision": "unversioned",
+    "cases": [
+      {
+        "case": "intent",
+        "match": true,
+        "intent_correct": true,
+        "input_tokens": 186,
+        "output_tokens": 57,
+        "api_usd": 0.0,
+        "revision": "openai/gpt-oss-20b",
+        "ms": 441
+      },
+      {
+        "case": "intent",
+        "match": false,
+        "intent_correct": true,
+        "input_tokens": 185,
+        "output_tokens": 53,
+        "api_usd": 0.0,
+        "revision": "openai/gpt-oss-20b",
+        "ms": 406
+      },
+      {
+        "case": "intent",
+        "match": false,
+        "intent_correct": true,
+        "input_tokens": 184,
+        "output_tokens": 83,
+        "api_usd": 0.0,
+        "revision": "openai/gpt-oss-20b",
+        "ms": 432
+      },
+      {
+        "case": "reason_plan",
+        "match": true,
+        "intent_correct": false,
+        "input_tokens": 210,
+        "output_tokens": 70,
+        "api_usd": 0.0,
+        "revision": "openai/gpt-oss-20b",
+        "ms": 485
+      },
+      {
+        "case": "text",
+        "match": true,
+        "intent_correct": false,
+        "input_tokens": 122,
+        "output_tokens": 28,
+        "api_usd": 0.0,
+        "revision": "openai/gpt-oss-20b",
+        "ms": 522
+      },
+      {
+        "case": "tool",
+        "match": true,
+        "intent_correct": false,
+        "input_tokens": 173,
+        "output_tokens": 36,
+        "api_usd": 0.0,
+        "revision": "openai/gpt-oss-20b",
+        "ms": 525
+      }
+    ],
+    "p50_ms": 463.0,
+    "p95_ms": 525
+  },
+  {
+    "provider": "openrouter",
+    "model": "nvidia/nemotron-3.5-super-vl:free",
+    "revision": "unversioned",
+    "cases": [
+      {
+        "case": "intent",
+        "match": true,
+        "intent_correct": true,
+        "input_tokens": 65,
+        "output_tokens": 498,
+        "api_usd": 0.0,
+        "revision": "nvidia/nemotron-3.5-super-vl:free",
+        "ms": 5491
+      },
+      {
+        "case": "intent",
+        "match": false,
+        "intent_correct": true,
+        "input_tokens": 62,
+        "output_tokens": 159,
+        "api_usd": 0.0,
+        "revision": "nvidia/nemotron-3.5-super-vl:free",
+        "ms": 2036
+      },
+      {
+        "case": "intent",
+        "error": "invalid_output",
+        "match": false,
+        "input_tokens": 61,
+        "output_tokens": 768,
+        "api_usd": 0.0,
+        "revision": "nvidia/nemotron-3.5-super-vl:free",
+        "ms": 6712
+      },
+      {
+        "case": "reason_plan",
+        "match": true,
+        "intent_correct": false,
+        "input_tokens": 99,
+        "output_tokens": 155,
+        "api_usd": 0.0,
+        "revision": "nvidia/nemotron-3.5-super-vl:free",
+        "ms": 2017
+      }
+    ],
+    "p50_ms": 3763.5,
+    "p95_ms": 6712
+  },
+  {
+    "provider": "openrouter",
+    "model": "liquid/lfm-3-1.7b:free",
+    "revision": "unversioned",
+    "cases": [
+      {
+        "case": "intent",
+        "error": "rate_limited",
+        "match": false,
+        "input_tokens": null,
+        "output_tokens": null,
+        "api_usd": null,
+        "revision": "unversioned",
+        "ms": 522
+      },
+      {
+        "case": "intent",
+        "error": "unavailable",
+        "match": false,
+        "ms": 1
+      },
+      {
+        "case": "intent",
+        "error": "unavailable",
+        "match": false,
+        "ms": 1
+      },
+      {
+        "case": "reason_plan",
+        "error": "unavailable",
+        "match": false,
+        "ms": 1
+      }
+    ],
+    "p50_ms": 1.0,
+    "p95_ms": 522
+  }
+]

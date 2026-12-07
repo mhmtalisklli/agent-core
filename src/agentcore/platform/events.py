@@ -11,6 +11,7 @@ from agentcore.platform.models import PlatformEventRow
 class EventKind(StrEnum):
     TRIGGERED = "scheduled_triggered"
     COMPLETED = "workflow_completed"
+    REPORT = "report_completed"
     FAILED = "workflow_failed"
     HEALTH = "health_observed"
     DEGRADED = "service_degraded"
@@ -20,6 +21,7 @@ class EventKind(StrEnum):
     QUOTA = "quota_exhausted"
     CATALOG = "catalog_observed"
     NEW_MODEL = "new_model_discovered"
+    ELIGIBILITY = "model_free_eligibility_changed"
     PRICE = "model_price_changed"
     EVALUATED = "evaluation_completed"
     REGRESSION = "model_regression_detected"

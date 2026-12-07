@@ -1,0 +1,83 @@
+[[workflows]]
+id = "football_fixture"
+version = "1.0.0"
+entrypoint = "operation"
+
+[[workflows.nodes]]
+id = "operation"
+agent = "football_fixture"
+agent_version = "1.0.0"
+source = "run"
+terminal = true
+
+[[workflows]]
+id = "football_match_data"
+version = "1.0.0"
+entrypoint = "operation"
+
+[[workflows.nodes]]
+id = "operation"
+agent = "football_match_data"
+agent_version = "1.0.0"
+source = "run"
+terminal = true
+
+[[workflows]]
+id = "football_team_intelligence"
+version = "1.0.0"
+entrypoint = "operation"
+
+[[workflows.nodes]]
+id = "operation"
+agent = "football_team_intelligence"
+agent_version = "1.0.0"
+source = "run"
+terminal = true
+
+[[workflows]]
+id = "football_news_intelligence"
+version = "1.0.0"
+entrypoint = "operation"
+
+[[workflows.nodes]]
+id = "operation"
+agent = "football_news_intelligence"
+agent_version = "1.0.0"
+source = "run"
+terminal = true
+
+[[workflows]]
+id = "football_data_audit"
+version = "1.0.0"
+entrypoint = "operation"
+
+[[workflows.nodes]]
+id = "operation"
+agent = "football_data_audit"
+agent_version = "1.0.0"
+source = "run"
+terminal = true
+
+[[workflows]]
+id = "football_digest"
+version = "1.0.0"
+entrypoint = "operation"
+
+[[workflows.nodes]]
+id = "operation"
+agent = "football_digest"
+agent_version = "1.0.0"
+source = "run"
+terminal = true
+
+[[workflows]]
+id = "football_history"
+version = "1.0.0"
+entrypoint = "operation"
+
+[[workflows.nodes]]
+id = "operation"
+agent = "football_match_data"
+agent_version = "1.0.0"
+source = "run"
+terminal = true

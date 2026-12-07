@@ -1,0 +1,299 @@
+import asyncio
+import re
+import unicodedata
+from datetime import UTC, date, datetime
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, Protocol
+
+import httpx
+
+from agentcore.domains.football.contracts import (
+    Competition,
+    Fixture,
+    MatchResult,
+    SourceObservation,
+    Team,
+)
+from agentcore.security.secret_files import read_private_key
+
+
+class Capability(StrEnum):
+    COMPETITIONS = "competitions"
+    SEASONS = "seasons"
+    TEAMS = "teams"
+    FIXTURES = "fixtures"
+    RESULTS = "results"
+    STANDINGS = "standings"
+    STATISTICS = "statistics"
+    SQUADS = "squads"
+    AVAILABILITY = "availability"
+    HISTORY = "history"
+    NEWS = "news"
+
+
+class ProviderFault(ValueError):
+    pass
+
+
+class Budget(Protocol):
+    def reserve(self, provider: str) -> None: ...
+
+
+class FootballProvider(Protocol):
+    id: str
+    capabilities: frozenset[Capability]
+
+    async def fixtures(self, competition: Competition, season: str) -> list[Fixture]: ...
+
+
+ROOTS = {
+    "openfootball": "https://raw.githubusercontent.com/openfootball/football.json",
+    "football_data": "https://api.football-data.org",
+    "api_football": "https://v3.football.api-sports.io",
+}
+MAX_BYTES = 1_500_000
+MAX_ROWS = 800
+BASE_CAPABILITIES = frozenset(
+    {
+        Capability.COMPETITIONS,
+        Capability.SEASONS,
+        Capability.TEAMS,
+        Capability.FIXTURES,
+        Capability.RESULTS,
+        Capability.HISTORY,
+    }
+)
+
+
+def team(name: str) -> Team:
+    normalized = unicodedata.normalize("NFKC", name).strip()
+    if not normalized or len(normalized) > 100 or any(ord(ch) < 32 for ch in normalized):
+        raise ProviderFault("invalid_team")
+    identity = re.sub(r"\W+", "-", normalized.casefold()).strip("-")
+    if not identity:
+        raise ProviderFault("invalid_team")
+    return Team(id=identity, name=normalized)
+
+
+def score(values: Any, half: Any = None) -> MatchResult | None:
+    if values is None or values == [None, None]:
+        return None
+    if not isinstance(values, list | tuple) or len(values) != 2:
+        raise ProviderFault("invalid_score")
+    return MatchResult(home=values[0], away=values[1], half_time=half)
+
+
+class HTTPFootballProvider:
+    capabilities = BASE_CAPABILITIES
+
+    def __init__(
+        self,
+        provider: str,
+        budget: Budget,
+        *,
+        approved: bool = False,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self.id, self.budget, self.approved, self.transport = provider, budget, approved, transport
+
+    async def _get(
+        self, path: str, params: dict[str, str], *, as_text: bool = False
+    ) -> tuple[Any, str]:
+        headers = {}
+        if self.id != "openfootball":
+            if not self.approved:
+                raise ProviderFault("free_account_not_approved")
+            try:
+                key = read_private_key(Path(".agentcore/football-keys") / self.id)
+            except ValueError:
+                raise ProviderFault("credentials_unavailable") from None
+            headers["X-Auth-Token" if self.id == "football_data" else "x-apisports-key"] = (
+                key.get_secret_value()
+            )
+        async with httpx.AsyncClient(
+            trust_env=False,
+            follow_redirects=False,
+            timeout=8,
+            transport=self.transport,
+            headers=headers,
+        ) as client:
+            for attempt in range(2):
+                self.budget.reserve(self.id)
+                try:
+                    async with client.stream(
+                        "GET",
+                        (
+                            "https://raw.githubusercontent.com/openfootball"
+                            if as_text
+                            else ROOTS[self.id]
+                        )
+                        + path,
+                        params=params,
+                    ) as result:
+                        if result.status_code == 429:
+                            raise ProviderFault("rate_limited")
+                        if result.status_code in {401, 403}:
+                            raise ProviderFault("authorization_or_coverage")
+                        if result.status_code >= 500 and attempt == 0:
+                            await asyncio.sleep(0.3)
+                            continue
+                        if result.status_code != 200:
+                            raise ProviderFault(f"http_{result.status_code}")
+                        raw = bytearray()
+                        async for chunk in result.aiter_bytes():
+                            raw.extend(chunk)
+                            if len(raw) > MAX_BYTES:
+                                raise ProviderFault("response_limit")
+                        import json
+
+                        return raw.decode() if as_text else json.loads(raw), str(result.url)
+                except httpx.TransportError:
+                    if attempt == 0:
+                        await asyncio.sleep(0.3)
+                    else:
+                        raise ProviderFault("transport_unavailable") from None
+                except (TypeError, ValueError) as error:
+                    if isinstance(error, ProviderFault):
+                        raise
+                    raise ProviderFault("invalid_payload") from None
+        raise ProviderFault("transport_unavailable")
+
+    async def fixtures(self, competition: Competition, season: str) -> list[Fixture]:
+        if competition.enabled and self.id == "openfootball":
+            if not re.fullmatch(r"20\d{2}-\d{2}", season):
+                raise ProviderFault("invalid_season")
+            path = {
+                ("tur_sl", "2026-27"): "/europe/master/turkey/2026-27_tr1.txt",
+                ("uefa_cl", "2025-26"): "/champions-league/master/2025-26/cl.txt",
+                ("uefa_el", "2025-26"): "/champions-league/master/2025-26/elq.txt",
+                ("uefa_el", "2024-25"): "/champions-league/master/2024-25/el.txt",
+            }.get((competition.id, season))
+            if path:
+                from agentcore.domains.football.open_text import parse_text
+
+                raw, url = await self._get(path, {}, as_text=True)
+                return parse_text(raw, competition, season, url, datetime.now(UTC))
+        code = competition.sources.get(self.id)
+        if not competition.enabled or not code or not re.fullmatch(r"20\d{2}-\d{2}", season):
+            raise ProviderFault("coverage_unavailable")
+        if not re.fullmatch(r"[A-Za-z0-9.]{1,10}", code):
+            raise ProviderFault("invalid_competition_mapping")
+        if self.id == "openfootball":
+            path, params, key = f"/master/{season}/{code}.json", {}, "matches"
+        elif self.id == "football_data":
+            path, params, key = (
+                f"/v4/competitions/{code}/matches",
+                {"season": season[:4]},
+                "matches",
+            )
+        else:
+            status, _ = await self._get("/status", {})
+            account = status.get("response") if isinstance(status, dict) else None
+            subscription = account.get("subscription") if isinstance(account, dict) else None
+            if (
+                not isinstance(subscription, dict)
+                or str(subscription.get("plan")).lower() != "free"
+            ):
+                raise ProviderFault("free_account_unverified")
+            path, params, key = "/fixtures", {"league": code, "season": season[:4]}, "response"
+        raw, url = await self._get(path, params)
+        if not isinstance(raw, dict) or raw.get("errors"):
+            raise ProviderFault("upstream_access_or_coverage")
+        rows = raw.get(key)
+        if (
+            not isinstance(rows, list)
+            or not 1 <= len(rows) <= MAX_ROWS
+            or raw.get("paging", {}).get("total", 1) != 1
+        ):
+            raise ProviderFault("invalid_or_incomplete_snapshot")
+        now = datetime.now(UTC)
+        try:
+            return [self.normalize(row, competition, season, url, now) for row in rows]
+        except (KeyError, ValueError, TypeError, AttributeError):
+            raise ProviderFault("invalid_fixture_payload") from None
+
+    def normalize(
+        self, row: Any, competition: Competition, season: str, url: str, now: datetime
+    ) -> Fixture:
+        kickoff = None
+        status = "unknown"
+        match = None
+        published = None
+        if self.id == "openfootball":
+            home, away = team(row["team1"]), team(row["team2"])
+            source_id = f"{home.id}:{away.id}"
+            day = date.fromisoformat(row["date"])
+            values = row.get("score") or {}
+            match = (
+                score(values.get("ft"), values.get("ht"))
+                if isinstance(values, dict)
+                else score(values)
+            )
+            status = "finished" if match else "listed"
+        elif self.id == "football_data":
+            home, away = team(row["homeTeam"]["name"]), team(row["awayTeam"]["name"])
+            source_id = str(row["id"])
+            kickoff = datetime.fromisoformat(row["utcDate"])
+            day = kickoff.date()
+            status = {
+                "FINISHED": "finished",
+                "SCHEDULED": "scheduled",
+                "TIMED": "scheduled",
+                "POSTPONED": "postponed",
+                "CANCELLED": "cancelled",
+            }.get(row["status"], "unknown")
+            if status == "finished":
+                full = row["score"]["fullTime"]
+                match = score([full["home"], full["away"]])
+            if row.get("lastUpdated"):
+                published = datetime.fromisoformat(row["lastUpdated"])
+        else:
+            fixture = row["fixture"]
+            home, away = team(row["teams"]["home"]["name"]), team(row["teams"]["away"]["name"])
+            source_id = str(fixture["id"])
+            kickoff = datetime.fromisoformat(fixture["date"])
+            day = kickoff.date()
+            status = {
+                "FT": "finished",
+                "NS": "scheduled",
+                "PST": "postponed",
+                "CANC": "cancelled",
+            }.get(fixture["status"]["short"], "unknown")
+            if status == "finished":
+                goals = row["goals"]
+                match = score([goals["home"], goals["away"]])
+        return Fixture.model_validate(
+            {
+                "competition": competition.id,
+                "season": season,
+                "home": home,
+                "away": away,
+                "source_date": day,
+                "kickoff": kickoff,
+                "status": status,
+                "result": match,
+                "source": SourceObservation(
+                    provider=self.id,
+                    source_id=source_id,
+                    url=url,
+                    retrieved_at=now,
+                    published_at=published,
+                ),
+            }
+        )
+
+
+class MockFootballProvider:
+    id = "mock"
+    capabilities = BASE_CAPABILITIES
+
+    def __init__(self, records: list[Fixture]) -> None:
+        self.records = records
+
+    async def fixtures(self, competition: Competition, season: str) -> list[Fixture]:
+        return [
+            item
+            for item in self.records
+            if item.competition == competition.id and item.season == season
+        ]

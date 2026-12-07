@@ -181,3 +181,5 @@ TASK-007 adds owner-scoped batch delegation, disabled-by-default model discovery
 evaluation set. See [TASK-007](docs/tasks/TASK-007.md) for commands and provider onboarding.
 
 TASK-008 adds [durable scheduling and platform specialists](docs/tasks/TASK-008.md).
+
+TASK-009 adds the [auditable football domain](docs/tasks/TASK-009.md).

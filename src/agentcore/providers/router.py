@@ -225,7 +225,7 @@ class ModelRouter:
                 or self.registry.cloud[model.provider].blocked_until <= monotonic()
             )
         ]
-        if strategy == "EXPLICIT_MODEL":
+        if strategy == "EXPLICIT_MODEL" or request.explicit_model is not None:
             return tuple(model for model in items if model.id == request.explicit_model)
         if strategy in {"LOCAL_FIRST", "FREE_CLOUD_FIRST"}:
             items.sort(
@@ -245,7 +245,10 @@ class ModelRouter:
         if command == "models":
             entries = [
                 f"{model.id}: {model.provider}/{model.model} ({model.revision})"
-                for model in self.catalog.for_agent("master")
+                for model in (
+                    *self.catalog.for_agent("master"),
+                    *self.catalog.for_agent("cloud_evaluation"),
+                )
             ]
             return "\n".join(entries) or "Etkin model yok."
         if command == "modelstatus":
