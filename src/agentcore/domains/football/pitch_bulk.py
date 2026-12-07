@@ -664,6 +664,39 @@ def persist_player_links(football: "FootballService") -> dict[str, int]:
     return {"players": len(targets), "matched": sum(len(ids) == 1 for ids in targets.values())}
 
 
+def recheck_mappings(football: "FootballService") -> dict[str, int]:
+    changed = matched = before = 0
+    stamp = datetime.now(UTC)
+    with football.repository.sessions.begin() as db:
+        if not db.scalar(text("SELECT pg_try_advisory_xact_lock(913790439)")):
+            raise ProviderFault("pitch_ingestion_busy")
+        for (competition, season), payload in cached_listings(football).items():
+            rows, old = payload["fixtures"], payload["mapping"]
+            assert isinstance(rows, list) and isinstance(old, dict)
+            revised = reconcile_listing(rows, football.records(season, competition))
+            before += sum(
+                isinstance(item, dict) and item.get("status") == "matched" for item in old.values()
+            )
+            matched += sum(item["status"] == "matched" for item in revised.values())
+            if revised != old:
+                changed += 1
+                ResearchStore.put(
+                    db,
+                    f"pitch-list:{competition}:{season}:{stamp.isoformat()}",
+                    "pitch_listing",
+                    {**payload, "mapping": revised},
+                    stamp,
+                )
+    players = persist_player_links(football)
+    return {
+        "changed_scopes": changed,
+        "matched_before": before,
+        "matched_after": matched,
+        "players_total": players["players"],
+        "players_matched": players["matched"],
+    }
+
+
 async def scheduled_bulk(
     football: "FootballService",
     context: AgentContext,

@@ -126,10 +126,13 @@ notify_on_success = false
 
 [[schedules]]
 id = "football_daily_refresh"
-workflow = "football_fixture"
+workflow = "football_daily_preparation"
 cron = "45 7 * * *"
 missed = "skip"
+notify_on_success = true
 priority = 25
+max_attempts = 2
+retry_seconds = 20
 
 [[schedules]]
 id = "football_daily_research"
@@ -138,13 +141,14 @@ cron = "0 8 * * *"
 missed = "skip"
 grace_seconds = 900
 priority = 40
+max_attempts = 2
+retry_seconds = 20
 notify_on_success = true
 
 [[schedules]]
 id = "football_daily_verification"
 workflow = "football_daily_verification"
-cron = "8 8 * * *"
-missed = "skip"
+manual_only = true
 
 [[schedules]]
 id = "football_daily_settlement"
@@ -171,4 +175,16 @@ notify_on_success = true
 id = "football_challenger"
 workflow = "football_challenger"
 cron = "35 8 1 * *"
+notify_on_success = true
+
+[[schedules]]
+id = "football_prospective_test"
+workflow = "football_prospective_test"
+manual_only = true
+notify_on_success = true
+
+[[schedules]]
+id = "football_advanced_counts"
+workflow = "football_advanced_counts"
+cron = "55 11 * * 1"
 notify_on_success = true

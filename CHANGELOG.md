@@ -34,3 +34,5 @@
 - TASK-010.1 adds reviewed football source enrichment, archive event coverage and daily source monitoring.
 
 - TASK-011 adds cutoff-anchored daily football research, independent audit, settlement and controlled challenger evaluation.
+
+- TASK-011.1 adds a durable preparation gate, live prospective tests and independent count experiments.

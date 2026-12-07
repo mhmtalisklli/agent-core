@@ -22,7 +22,7 @@ from agentcore.communication.repository import CommunicationRepository
 from agentcore.domains.football.alternative_sources import pitch_research, sportsdb_probe
 from agentcore.domains.football.enrichment import enrich as enrich_football
 from agentcore.domains.football.pitch_bulk import coverage as pitch_coverage
-from agentcore.domains.football.pitch_bulk import pitch_bulk
+from agentcore.domains.football.pitch_bulk import pitch_bulk, recheck_mappings
 from agentcore.domains.football.supplemental import import_wyscout, squads
 from agentcore.local.control import (
     Control,
@@ -421,6 +421,7 @@ def main() -> None:
     bulk.add_argument("--requests", type=int, default=0)
     bulk.add_argument("--refresh", action="store_true")
     football.add_parser("pitch-coverage")
+    football.add_parser("pitch-reconcile")
     football.add_parser("sportsdb-probe")
     platform = commands.add_parser("schedule")
     platform.add_argument("action", choices=["list", "run", "pause", "resume"])
@@ -436,6 +437,7 @@ def main() -> None:
             "sportsdb-probe",
             "pitch-bulk",
             "pitch-coverage",
+            "pitch-reconcile",
         }:
             settings = local_settings()
             database = database_for(settings)
@@ -457,6 +459,8 @@ def main() -> None:
                     report = asyncio.run(
                         pitch_bulk(service, maximum=arguments.requests, refresh=arguments.refresh)
                     )
+                elif arguments.action == "pitch-reconcile":
+                    report = recheck_mappings(service)
                 elif arguments.action == "pitch-coverage":
                     report = pitch_coverage(service)
                 elif arguments.action == "sportsdb-probe":

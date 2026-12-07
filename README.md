@@ -189,3 +189,5 @@ TASK-010 adds [statistical football research and immutable predictions](docs/tas
 See [TASK-010.1](docs/tasks/TASK-010.1.md) for source permissions, coverage and local data operations.
 
 [Daily football research and evaluation](docs/tasks/TASK-011.md)
+
+[Operational readiness and advanced football models](docs/tasks/TASK-011.1.md)

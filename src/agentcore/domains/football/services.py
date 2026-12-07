@@ -15,6 +15,7 @@ from agentcore.domains.football.contracts import (
     IngestionReport,
     TeamForm,
 )
+from agentcore.domains.football.daily.advanced import advanced
 from agentcore.domains.football.daily.service import DailyInput, DailyReport, DailyResearch
 from agentcore.domains.football.data_research import DataReport, DataResearch
 from agentcore.domains.football.pitch_bulk import match_evidence, scheduled_bulk
@@ -406,9 +407,11 @@ class FootballService:
                 (name, "1.0.0"): typed_agent(DailyInput, method)
                 for name, method in (
                     ("football_daily_research", self.daily_research.daily),
+                    ("football_daily_preparation", self.daily_research.prepare),
                     ("football_daily_verification", self.daily_research.verify),
                     ("football_performance", self.daily_research.performance),
                     ("football_challenger", self.daily_research.experiment),
+                    ("football_advanced_counts", partial(advanced, self)),
                 )
             }
         )

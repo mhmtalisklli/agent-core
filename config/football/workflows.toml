@@ -244,3 +244,46 @@ agent = "football_challenger"
 agent_version = "1.0.0"
 source = "run"
 terminal = true
+
+[[workflows]]
+id = "football_daily_preparation"
+version = "1.0.0"
+entrypoint = "prepare"
+
+[[workflows.nodes]]
+id = "prepare"
+agent = "football_daily_preparation"
+agent_version = "1.0.0"
+source = "run"
+terminal = true
+
+[[workflows]]
+id = "football_prospective_test"
+version = "1.0.0"
+entrypoint = "research"
+
+[[workflows.nodes]]
+id = "research"
+agent = "football_daily_research"
+agent_version = "1.0.0"
+source = "run"
+next = "verify"
+
+[[workflows.nodes]]
+id = "verify"
+agent = "football_daily_verification"
+agent_version = "1.0.0"
+source = "run"
+terminal = true
+
+[[workflows]]
+id = "football_advanced_counts"
+version = "1.0.0"
+entrypoint = "evaluate"
+
+[[workflows.nodes]]
+id = "evaluate"
+agent = "football_advanced_counts"
+agent_version = "1.0.0"
+source = "run"
+terminal = true

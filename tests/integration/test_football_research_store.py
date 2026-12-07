@@ -304,7 +304,7 @@ async def test_daily_all_competitions_and_independent_audit(service):
     generated = football.daily_research.run(request, start + timedelta(minutes=5))
     assert generated.coverage == dict.fromkeys(football.enabled, 1)
     with repository.sessions() as db:
-        run = DailyRun.model_validate(db.get(ResearchRow, f"daily-v1:{day}").data)
+        run = DailyRun.model_validate(db.get(ResearchRow, f"daily-v2:{day}").data)
     assert len(run.rows) == 10
     assert all(
         set(row.probabilities) == set(CATEGORIES) and row.snapshot.references for row in run.rows
@@ -320,3 +320,70 @@ async def test_daily_all_competitions_and_independent_audit(service):
     )
     assert checked.status == "verified"
     assert checked.coverage == generated.coverage
+
+
+@pytest.mark.anyio
+async def test_preparation_stages_are_durable_and_gate_daily_output(service, monkeypatch):
+    from datetime import date, timedelta
+    from pathlib import Path
+
+    from agentcore.contracts import AgentContext
+    from agentcore.domains.football.contracts import IngestionReport
+    from agentcore.domains.football.daily import service as daily_module
+    from agentcore.domains.football.daily.service import DailyInput, window
+    from agentcore.domains.football.repositories import FootballRepository
+    from agentcore.domains.football.services import FootballService
+
+    football = FootballService(
+        FootballRepository(service.sessions), Path("config/football/catalog.toml")
+    )
+    day = date(2300, 1, 1) + timedelta(days=uuid4().int % 20000)
+    cutoff, _ = window(day)
+    stages = []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=UTC):
+            return (cutoff - timedelta(minutes=10)).astimezone(tz)
+
+    async def fixture(context, data):
+        stages.append("fixture")
+        return IngestionReport(
+            title="test",
+            status="verified",
+            competition="multi",
+            season=football.current,
+            coverage=dict.fromkeys(football.enabled, 1),
+        )
+
+    async def pitch(service, **kw):
+        stages.append("details")
+        return {"status": "ready", "requests": 3}
+
+    async def quality(context, data):
+        stages.append("quality")
+        return IngestionReport(
+            title="test", status="verified", competition="multi", season=football.current
+        )
+
+    monkeypatch.setattr(daily_module, "datetime", Clock)
+    monkeypatch.setattr(daily_module, "pitch_bulk", pitch)
+    monkeypatch.setattr(daily_module, "pitch_coverage", lambda service: {"detail_records": 1})
+    monkeypatch.setattr(football, "sync", fixture)
+    monkeypatch.setattr(football, "quality", quality)
+    context = AgentContext(
+        run_id=uuid4(), correlation_id=uuid4(), permissions=frozenset({"football:prepare"})
+    )
+    first = await football.daily_research.prepare(context, DailyInput(day=day))
+    second = await football.daily_research.prepare(context, DailyInput(day=day))
+    assert first == second
+    assert stages == ["fixture", "details", "quality"]
+    assert football.daily_research.preparation(day, cutoff)["status"] == "verified"
+    assert football.daily_research.preparation(day, cutoff - timedelta(minutes=15)) is None
+    tomorrow = day + timedelta(days=1)
+    blocked = football.daily_research.run(
+        DailyInput(day=tomorrow),
+        window(tomorrow)[0] + timedelta(minutes=1),
+        require_preparation=True,
+    )
+    assert any("hazırlık eksik" in item for item in blocked.lines)
