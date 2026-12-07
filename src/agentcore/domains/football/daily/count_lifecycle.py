@@ -16,6 +16,8 @@ from agentcore.contracts import AgentContext, Contract, Payload, RunStatus
 from agentcore.domains.football.daily.math import score
 from agentcore.domains.football.pitch_bulk import match_evidence_many
 from agentcore.domains.football.repositories import identity
+from agentcore.domains.football.research.factor_engine import FactorVector
+from agentcore.domains.football.research.factor_models import Fitted
 from agentcore.domains.football.research.features import Feature, label
 from agentcore.domains.football.research.service import Request
 from agentcore.domains.football.research.store import ResearchRow, ResearchStore
@@ -52,6 +54,7 @@ class Candidate(Contract):
     validation: int
     test: int
     dispersion: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    fitted: Fitted | None = None
 
 
 class CountForecast(Contract):
@@ -252,21 +255,85 @@ def available(db: Session, cutoff: datetime) -> dict[str, list[tuple[str, Candid
 
 
 def forecasts(
-    feature: Feature, candidates: list[tuple[str, Candidate, bool]]
+    feature: Feature,
+    candidates: list[tuple[str, Candidate, bool]],
+    expanded: FactorVector | None = None,
 ) -> list[CountForecast]:
     from agentcore.domains.football.daily.advanced import estimate
 
-    return [
-        CountForecast(
-            candidate=key,
-            category=model.category,
-            mean=estimate(vector(feature), list(model.weights)),
-            baseline=model.baseline,
-            active=active,
-            dispersion=model.dispersion,
+    result = []
+    for key, model, active in candidates:
+        if model.fitted:
+            if (
+                expanded is None
+                or expanded.fixture != feature.fixture
+                or expanded.cutoff != feature.cutoff
+            ):
+                continue
+            mu = model.fitted.predict(expanded.inputs(), feature.competition, model.baseline)
+        else:
+            mu = estimate(vector(feature), list(model.weights))
+        result.append(
+            CountForecast(
+                candidate=key,
+                category=model.category,
+                mean=mu,
+                baseline=model.baseline,
+                active=active,
+                dispersion=model.dispersion,
+            )
         )
-        for key, model, active in candidates
-    ]
+    return result
+
+
+def register_multifactor(db: Session, report: Payload, now: datetime) -> None:
+    from agentcore.domains.football.research.challenger import ResearchModels
+
+    bundle = ResearchModels.model_validate(report["models"])
+    metrics = report["metrics"]
+    if not isinstance(metrics, dict) or not isinstance(counts := metrics.get("counts"), dict):
+        return
+    occupied = {
+        (model.league, model.category)
+        for group in available(db, now).values()
+        for _, model, _ in group
+    }
+    for category in TITLES.keys() & bundle.models.keys() & counts.keys():
+        result = counts[category]
+        if not isinstance(result, dict) or not isinstance(leagues := result.get("by_league"), dict):
+            continue
+        for league, diagnostics in leagues.items():
+            if (
+                (league, category) in occupied
+                or not isinstance(diagnostics, dict)
+                or diagnostics.get("decision") != "eligible_for_shadow"
+            ):
+                continue
+            model = bundle.models[category]
+            refs = bundle.references[category]
+            baseline = refs.get(league, refs["*"])
+            candidate = Candidate.model_validate(
+                {
+                    "category": category,
+                    "league": league,
+                    "dataset": bundle.dataset,
+                    "weights": (0.0,) * 6,
+                    "baseline": baseline,
+                    "threshold": max(1, round(baseline)),
+                    "train": diagnostics["train"],
+                    "validation": diagnostics["validation"],
+                    "test": diagnostics["test"],
+                    "fitted": model,
+                    "dispersion": model.dispersion,
+                }
+            )
+            ResearchStore.put(
+                db,
+                f"count-candidate:{category}:{league}:{bundle.dataset}",
+                "count_candidate",
+                candidate.model_dump(mode="json"),
+                now,
+            )
 
 
 def evaluate_shadows(football: FootballService, db: Session, now: datetime) -> list[str]:

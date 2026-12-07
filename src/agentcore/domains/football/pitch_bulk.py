@@ -20,7 +20,10 @@ from agentcore.domains.football.alternative_sources import (
     PitchAPIProvider,
     pitch_season,
 )
-from agentcore.domains.football.contracts import FootballInput, IngestionReport
+from agentcore.domains.football.contracts import (
+    FootballInput,
+    IngestionReport,
+)
 from agentcore.domains.football.pitch_identity import normalized_club
 from agentcore.domains.football.providers import MAX_BYTES, ProviderFault
 from agentcore.domains.football.repositories import FootballRepository, identity
@@ -178,15 +181,33 @@ def reconcile_listing(rows: list[Any], canonical: list[Any]) -> dict[str, Any]:
                 row["away_team"]["id"]: target.away.id,
             },
         }
-    reverse = Counter(item["canonical"] for item in result.values() if "canonical" in item)
+    reverse: dict[str, set[str]] = defaultdict(set)
+    for provider_id, decision in result.items():
+        if "canonical" in decision:
+            reverse[decision["canonical"]].add(provider_id)
+    canonicals = {identity(fixture): fixture for fixture in canonical}
     pair_dates = Counter(
         (group[0]["home_team"]["id"], group[0]["away_team"]["id"], group[0].get("date"))
         for group in by_id.values()
         if group[0].get("status") == "not_started"
     )
     for mid, item in result.items():
-        if "canonical" in item and reverse[item["canonical"]] > 1:
+        if "canonical" in item and len(reverse[item["canonical"]]) > 1:
             row = by_id[mid][0]
+            at = kickoff(row.get("time_utc"))
+            canonical_row = canonicals[item["canonical"]]
+            exact = {
+                other
+                for other in reverse[item["canonical"]]
+                if canonical_row.kickoff == kickoff(by_id[other][0].get("time_utc"))
+            }
+            independent = canonical_row.source.provider != "pitchapi" and (
+                canonical_row.corroboration is None
+                or canonical_row.corroboration.provider != "pitchapi"
+            )
+            if independent and at is not None and exact == {mid}:
+                item["evidence"] = "independent_exact_kickoff"
+                continue
             signature = (row["home_team"]["id"], row["away_team"]["id"], row.get("date"))
             status = (
                 "duplicate_schedule_conflict"
@@ -396,10 +417,10 @@ def detail_metadata(
                     '$.data.periods[*].shots[*].expected_goals ? (@.type() == "number")')
                 ELSE false END""").label("has_xg"),
                 literal_column("""CASE WHEN data->>'field'='lineups'
-                THEN COALESCE(jsonb_path_exists(data, '$.data.confirmed.home.starters
-                    ? (@.type() == "array" && @.size() == 11)')
-                     AND jsonb_path_exists(data, '$.data.confirmed.away.starters
-                    ? (@.type() == "array" && @.size() == 11)'), false)
+                    AND jsonb_typeof(data#>'{data,confirmed,home,starters}') = 'array'
+                    AND jsonb_typeof(data#>'{data,confirmed,away,starters}') = 'array'
+                THEN jsonb_array_length(data#>'{data,confirmed,home,starters}') = 11
+                    AND jsonb_array_length(data#>'{data,confirmed,away,starters}') = 11
                 ELSE false END""").label("confirmed_lineup"),
             )
         return [dict(row) for row in db.execute(query).mappings()]
@@ -456,15 +477,14 @@ async def collect(
     # Favor labels usable in research. Keep progressing through other core data and
     # preserve source-only records for reconciliation and later event experiments.
     priority_stats = [item for item in pending if item[2] in linked and item[-1] == "stats"]
+    has_stats = {match for match, field, _ in done if field == "stats"}
     other = sorted(
         (item for item in pending if item[2] not in linked or item[-1] != "stats"),
-        key=lambda item: (item[-1] in EXTRA, item[2] not in linked),
+        key=lambda item: (item[-1] in EXTRA, item[2] not in linked, item[2] not in has_stats),
     )
-    batches = (priority_stats[index : index + 2] for index in range(0, len(priority_stats), 2))
+    # Complete contiguous recent match detail while continuing to extend the statistics frontier.
     pending = upcoming + [
-        item
-        for stats, remaining_item in zip_longest(batches, other)
-        for item in [*(stats or []), *([remaining_item] if remaining_item else [])]
+        item for pair in zip_longest(priority_stats, other) for item in pair if item is not None
     ]
     remaining = max(0, maximum - adapter.attempts)
     profile_reserve = min(50, remaining // 10)
@@ -830,10 +850,15 @@ async def scheduled_bulk(
     request: FootballInput,
 ) -> IngestionReport:
     context.require("football:pitch-acquire")
+    from agentcore.domains.football.research.repair import recover_turkish_archive
+
     try:
         result = await pitch_bulk(football, maximum=220, incremental=True)
     except ProviderFault as error:
         result = {"status": str(error)}
+    repair = (
+        recover_turkish_archive(football, datetime.now(UTC)) if result["status"] == "ready" else {}
+    )
     return IngestionReport(
         title="PitchAPI veri alımı",
         status=str(result["status"]),
@@ -844,6 +869,11 @@ async def scheduled_bulk(
             f"PitchAPI · {result['status']} · HTTP {result.get('requests', 0)}",
             f"Kuyruk başlangıcı: {result.get('pending_at_start', 'bilinmiyor')}",
             f"Kota: {result.get('quota', {})}",
+            *(
+                [f"Arşivden doğrulanan skor {repair['results']}, saat {repair['kickoffs']}"]
+                if repair.get("records_changed")
+                else []
+            ),
         ],
     )
 

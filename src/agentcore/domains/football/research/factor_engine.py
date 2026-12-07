@@ -1,0 +1,632 @@
+"""One causal feature computation for archived analyses and audited match research."""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict, deque
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, time
+from itertools import groupby
+from statistics import mean, pstdev
+from typing import TYPE_CHECKING, Literal
+
+from pydantic import AwareDatetime, Field
+
+from agentcore.contracts import Contract
+from agentcore.domains.football.contracts import Fixture
+from agentcore.domains.football.pitch_bulk import match_evidence_many
+from agentcore.domains.football.repositories import identity
+from agentcore.domains.football.research.features import FeatureState, label
+from agentcore.domains.football.research.models import rates
+from agentcore.domains.football.research.native_features import (
+    NativeMatch,
+    NativeSide,
+    PlayerLine,
+    normalize,
+)
+
+if TYPE_CHECKING:
+    from agentcore.domains.football.services import FootballService
+
+FEATURE_VERSION: Literal["football-factors-v2"] = "football-factors-v2"
+FIELDS = ("stats", "players", "lineups", "events", "shots", "detail")
+WARM = 12
+STAT_FAMILIES: dict[str, str] = {
+    **dict.fromkeys(
+        ("goals", "conceded", "form3", "form12", "stability", "elo", "opponent_form"), "strength"
+    ),
+    **dict.fromkeys(
+        (
+            "xg",
+            "xga",
+            "shot_quality",
+            "shots",
+            "on_target",
+            "shots_allowed",
+            "big_chances",
+            "saves",
+        ),
+        "chance",
+    ),
+    **dict.fromkeys(
+        (
+            "possession",
+            "crosses",
+            "clearances",
+            "blocked_shots",
+            "defensive_blocks",
+            "box_touches",
+            "long_balls",
+            "aerials",
+            "set_xg",
+            "advanced_passes",
+            "passes",
+            "dribbles",
+            "inside_shots",
+            "tackles",
+            "interceptions",
+            "shot_box_share",
+            "formation_stability",
+        ),
+        "tactical",
+    ),
+    **dict.fromkeys(
+        ("corners", "corners_allowed", "fouls", "yellows", "reds", "ref_yellows", "ref_fouls"),
+        "discipline",
+    ),
+    **dict.fromkeys(
+        (
+            "continuity",
+            "player_xg90",
+            "player_xa90",
+            "starter_minutes",
+            "rotation",
+            "substitutions",
+        ),
+        "player",
+    ),
+    **dict.fromkeys(
+        ("rest", "points_per_match", "behind_leader", "remaining", "distance"), "context"
+    ),
+    **dict.fromkeys(("coach_continuity", "coach_change", "coach_formations"), "manager"),
+    **dict.fromkeys(
+        (
+            "half_one",
+            "half_two",
+            "late_leading_shots",
+            "late_trailing_shots",
+            "late_level_shots",
+            "post_goal_shots",
+            "post_red_shots",
+            "post_sub_shots",
+        ),
+        "events",
+    ),
+}
+
+
+class Measure(Contract):
+    value: float = Field(allow_inf_nan=False)
+    support: int = Field(ge=1)
+    available_at: AwareDatetime
+    fixtures: tuple[str, ...]
+
+
+class LineupScenario(Contract):
+    formation: str
+    historical_matches: int
+    shared_starters: int | None = None
+    starter_refs: tuple[str, ...] = ()
+
+
+class PlayerHistory(Contract):
+    reference: str
+    observed_matches: int
+    known_starts: int
+    lineup_samples: int
+    minutes: float
+    recent_minutes: float | None
+    xg_per_90: float | None
+    xa_per_90: float | None
+    slot: str | None = None
+    availability: Literal["unknown"] = "unknown"
+
+
+class FactorVector(Contract):
+    version: Literal["football-factors-v1", "football-factors-v2"] = FEATURE_VERSION
+    fixture: str
+    cutoff: AwareDatetime
+    mode: Literal["archive", "prospective"]
+    measures: dict[str, Measure]
+    scenarios: tuple[tuple[LineupScenario, ...], tuple[LineupScenario, ...]]
+    players: tuple[tuple[PlayerHistory, ...], tuple[PlayerHistory, ...]] = ((), ())
+
+    def inputs(self) -> dict[str, float]:
+        return {key: value.value for key, value in self.measures.items()}
+
+
+@dataclass(frozen=True)
+class PriorMatch:
+    fixture: str
+    day: date
+    at: datetime
+    kickoff_verified: bool
+    measures: dict[str, float]
+    availability: datetime
+    native: NativeSide | None
+    points: int
+    opponent_elo: float
+
+
+@dataclass(frozen=True)
+class Example:
+    fixture: Fixture
+    feature: FactorVector
+    targets: dict[str, int]
+    base_goals: tuple[float, float]
+    start_events: tuple[tuple[float, float, int], ...]
+
+
+def observed(fixture: Fixture) -> datetime:
+    retrieved = fixture.source.retrieved_at
+    return (
+        max(retrieved, fixture.corroboration.retrieved_at) if fixture.corroboration else retrieved
+    )
+
+
+def half_totals(fixture: Fixture, goals: tuple[int, int]) -> tuple[int, int] | None:
+    half = fixture.result.half_time if fixture.result else None
+    if half is None or any(not 0 <= h <= g for h, g in zip(half, goals, strict=True)):
+        return None
+    return sum(half), sum(goals) - sum(half)
+
+
+def participation(history: Sequence[PriorMatch]) -> dict[str, tuple[float, float]]:
+    known = [row.native.starters for row in history if row.native and row.native.starters]
+    if len(known) < 3:
+        return {}
+    counts = Counter(item for starters in known for item in starters)
+    return {
+        player: (0.85 if player in known[-1] else 0.15, (appearances + 1) / (len(known) + 2))
+        for player, appearances in counts.items()
+    }
+
+
+class RollingFactors:
+    def __init__(self, fixtures: Sequence[Fixture]) -> None:
+        self.rating = FeatureState()
+        self.club: dict[str, deque[PriorMatch]] = defaultdict(lambda: deque(maxlen=WARM))
+        self.league_sum: Counter[str] = Counter()
+        self.league_n: Counter[str] = Counter()
+        self.league_at: dict[str, datetime] = {}
+        self.season_points: Counter[tuple[str, str]] = Counter()
+        self.season_played: Counter[tuple[str, str]] = Counter()
+        self.season_games = Counter(
+            (item.season, club.id) for item in fixtures for club in (item.home, item.away)
+        )
+        self.season_at: dict[str, datetime] = {}
+        self.referees: dict[str, deque[PriorMatch]] = defaultdict(lambda: deque(maxlen=30))
+
+    def update(self, fixture: Fixture, native: NativeMatch | None) -> None:
+        result = label(fixture)
+        if result is None:
+            return
+        ends = max(observed(fixture), native.available_at) if native else observed(fixture)
+        stamp = fixture.kickoff or datetime.combine(fixture.source_date, time.min, UTC)
+        half = half_totals(fixture, result)
+        for index, (team, opponent) in enumerate(
+            ((fixture.home, fixture.away), (fixture.away, fixture.home))
+        ):
+            won, conceded = result[index], result[1 - index]
+            points = 3 if won > conceded else int(won == conceded)
+            measures: dict[str, float] = {"goals": won, "conceded": conceded}
+            if half is not None:
+                measures.update(half_one=half[0], half_two=half[1])
+            side = native.sides[index] if native else None
+            if side and native:
+                measures.update(side.stats)
+                for original, allowed in (
+                    ("xg", "xga"),
+                    ("shots", "shots_allowed"),
+                    ("corners", "corners_allowed"),
+                ):
+                    if original in native.sides[1 - index].stats:
+                        measures[allowed] = native.sides[1 - index].stats[original]
+                if "xg" in measures and measures.get("shots", 0) > 0:
+                    measures["shot_quality"] = measures["xg"] / measures["shots"]
+                if side.players:
+                    measures.update(player_impact(side.players, side.starters))
+            previous = self.club[team.id]
+            source = PriorMatch(
+                identity(fixture),
+                fixture.source_date,
+                stamp,
+                fixture.kickoff is not None,
+                measures,
+                ends,
+                side,
+                points,
+                self.rating.elo[opponent.id],
+            )
+            previous.append(source)
+            self.season_points[fixture.season, team.id] += points
+            self.season_played[fixture.season, team.id] += 1
+            self.season_at[fixture.season] = max(self.season_at.get(fixture.season, ends), ends)
+            self.league_sum.update(measures)
+            self.league_n.update(measures.keys())
+            for key in measures:
+                self.league_at[key] = max(self.league_at.get(key, ends), ends)
+            if native and native.referee:
+                self.referees[native.referee].append(source)
+        self.rating.update(fixture)
+
+    def snapshot(
+        self,
+        fixture: Fixture,
+        cutoff: datetime,
+        mode: Literal["archive", "prospective"],
+        referee: tuple[str, datetime] | None = None,
+    ) -> FactorVector:
+        measures: dict[str, Measure] = {}
+        sides = []
+        squads = []
+        for prefix, own, other in (
+            ("home", fixture.home, fixture.away),
+            ("away", fixture.away, fixture.home),
+        ):
+            rows = list(self.club[own.id])
+            recent = rows[-5:]
+            for name in {name for row in rows for name in row.measures}:
+                supported = [(row, row.measures[name]) for row in rows if name in row.measures]
+                if len(supported) < 2:
+                    continue
+                weights = [
+                    0.5 ** (max(0, (cutoff.date() - row.day).days) / 28) for row, _ in supported
+                ]
+                local = sum(
+                    weight * value for weight, (_, value) in zip(weights, supported, strict=True)
+                ) / sum(weights)
+                prior = self.league_sum[name] / self.league_n[name]
+                strength = len(supported) / (len(supported) + 4)
+                # The league prior is pooled with the team sample and supplies the center.
+                adjusted = strength * local + (1 - strength) * prior
+                scope = [row for row, _ in supported]
+                measures[f"{prefix}.{name}"] = measurement(adjusted, scope, self.league_at[name])
+                if name in {"xg", "shots", "corners", "yellows", "possession"}:
+                    measures[f"{prefix}.{name}_relative"] = measurement(
+                        adjusted - prior, scope, self.league_at[name]
+                    )
+            if rows:
+                self._canonical_features(measures, prefix, fixture, own.id, other.id, rows, mode)
+            shapes = self._context_features(measures, prefix, recent)
+            sides.append(shapes)
+            squads.append(player_history(recent) if mode == "prospective" else ())
+        if referee is not None and (records := self.referees.get(referee[0])):
+            for name in ("yellows", "fouls"):
+                valid = [row for row in records if name in row.measures]
+                if len(valid) >= 6:
+                    value = measurement(mean(row.measures[name] for row in valid), valid)
+                    measures[f"ref_{name}"] = value.model_copy(
+                        update={"available_at": max(value.available_at, referee[1])}
+                    )
+        add_interactions(measures)
+        return FactorVector(
+            fixture=identity(fixture),
+            cutoff=cutoff,
+            mode=mode,
+            measures=dict(sorted(measures.items())),
+            scenarios=(sides[0], sides[1]),
+            players=(squads[0], squads[1]),
+        )
+
+    def _canonical_features(
+        self,
+        measures: dict[str, Measure],
+        side: str,
+        item: Fixture,
+        club: str,
+        opponent: str,
+        rows: list[PriorMatch],
+        mode: str,
+    ) -> None:
+        measures[f"{side}.elo"] = measurement(
+            (self.rating.elo[club] - self.rating.elo[opponent]) / 400, rows
+        )
+        for width in (3, 12):
+            window = rows[-width:]
+            if len(window) >= 2:
+                measures[f"{side}.form{width}"] = measurement(
+                    mean(row.points for row in window), window
+                )
+        if len(rows) >= 3:
+            measures[f"{side}.stability"] = measurement(
+                pstdev(row.measures["goals"] for row in rows), rows
+            )
+        comparable = [
+            row for row in rows if abs(row.opponent_elo - self.rating.elo[opponent]) <= 100
+        ]
+        if len(comparable) >= 2:
+            measures[f"{side}.opponent_form"] = measurement(
+                mean(row.points for row in comparable), comparable
+            )
+        if item.kickoff is not None and rows[-1].kickoff_verified:
+            days = (item.kickoff - rows[-1].at).total_seconds() / 86400
+            if 0 < days <= 30:
+                measures[f"{side}.rest"] = measurement(days, rows[-1:])
+        played = self.season_played[item.season, club]
+        if played >= 3 and not item.competition.startswith("uefa_"):
+            points = self.season_points[item.season, club]
+            other = [
+                total for (season, _), total in self.season_points.items() if season == item.season
+            ]
+            until = self.season_at[item.season]
+            for name, value in (
+                ("points_per_match", points / played),
+                ("behind_leader", max(other) - points),
+                ("remaining", max(0, self.season_games[item.season, club] - played)),
+            ):
+                if name == "remaining" and mode == "archive":
+                    continue  # Archive replay cannot see a fixture list as of that historical date.
+                measures[f"{side}.{name}"] = Measure(
+                    value=value,
+                    support=played,
+                    available_at=until,
+                    fixtures=tuple(row.fixture for row in rows),
+                )
+
+    @staticmethod
+    def _context_features(
+        measures: dict[str, Measure], side: str, recent: list[PriorMatch]
+    ) -> tuple[LineupScenario, ...]:
+        lineups = [
+            row for row in recent if row.native and row.native.starters and row.native.formation
+        ]
+        coaches = [row for row in recent if row.native and row.native.coach]
+        if len(coaches) >= 2:
+            names = [row.native.coach for row in coaches if row.native]
+            measures[f"{side}.coach_continuity"] = measurement(
+                names.count(names[-1]) / len(names), coaches
+            )
+            measures[f"{side}.coach_change"] = measurement(
+                float(names[-1] != names[-2]), coaches[-2:]
+            )
+            formations = {
+                row.native.formation
+                for row in coaches
+                if row.native and row.native.coach == names[-1] and row.native.formation
+            }
+            if formations:
+                measures[f"{side}.coach_formations"] = measurement(float(len(formations)), coaches)
+        if len(lineups) < 2:
+            return ()
+        known = [row.native for row in lineups if row.native]
+        modal = Counter(value.formation for value in known if value.formation)
+        measures[f"{side}.formation_stability"] = measurement(
+            max(modal.values()) / len(known), lineups
+        )
+        pairs = [
+            len(set(a.starters) & set(b.starters))
+            for a, b in zip(known[:-1], known[1:], strict=True)
+        ]
+        measures[f"{side}.continuity"] = measurement(mean(pairs) / 11, lineups)
+        measures[f"{side}.rotation"] = measurement(11 - mean(pairs), lineups)
+        scenarios = []
+        for shape, count in modal.most_common(2):
+            reference = next(value for value in reversed(known) if value.formation == shape)
+            scenarios.append(
+                LineupScenario(
+                    formation=shape,
+                    historical_matches=count,
+                    shared_starters=len(set(reference.starters) & set(known[-1].starters)),
+                    starter_refs=reference.starters,
+                )
+            )
+        if len(scenarios) == 1 and len({side.starters for side in known}) > 1:
+            alternate = next(
+                side for side in reversed(known) if side.starters != known[-1].starters
+            )
+            if alternate.formation:
+                scenarios.append(
+                    LineupScenario(
+                        formation=alternate.formation,
+                        historical_matches=sum(
+                            side.starters == alternate.starters for side in known
+                        ),
+                        shared_starters=len(set(alternate.starters) & set(known[-1].starters)),
+                        starter_refs=alternate.starters,
+                    )
+                )
+        return tuple(scenarios)
+
+
+def player_impact(players: Sequence[PlayerLine], starters: tuple[str, ...]) -> dict[str, float]:
+    values: dict[str, float] = {}
+    for field in ("xg", "xa"):
+        eligible = [player for player in players if getattr(player, field) is not None]
+        if len(eligible) >= 3:
+            values[f"player_{field}90"] = (
+                90
+                * sum(getattr(player, field) for player in eligible)
+                / sum(player.minutes for player in eligible)
+            )
+    if (
+        starters
+        and len(selected := [player for player in players if player.identifier in starters]) == 11
+    ):
+        values["starter_minutes"] = mean(player.minutes for player in selected)
+    return values
+
+
+def player_history(past: Sequence[PriorMatch]) -> tuple[PlayerHistory, ...]:
+    appearances: dict[str, list[PlayerLine]] = defaultdict(list)
+    starts: Counter[str] = Counter()
+    lineups = 0
+    latest: dict[str, float] = {}
+    native = [match.native for match in past if match.native]
+    for team in native:
+        for line in team.players:
+            appearances[line.identifier].append(line)
+        if team.starters:
+            lineups += 1
+            starts.update(team.starters)
+    if native:
+        latest = {line.identifier: line.minutes for line in native[-1].players}
+    result = []
+    for player, rows in sorted(appearances.items()):
+        if len(rows) < 2:
+            continue
+        rates = player_impact(rows, ())
+        position = Counter(line.role for line in rows if line.role)
+        result.append(
+            PlayerHistory(
+                reference=player,
+                observed_matches=len(rows),
+                known_starts=starts[player],
+                lineup_samples=lineups,
+                minutes=sum(row.minutes for row in rows),
+                recent_minutes=latest.get(player),
+                xg_per_90=rates.get("player_xg90"),
+                xa_per_90=rates.get("player_xa90"),
+                slot=position.most_common(1)[0][0] if position else None,
+            )
+        )
+    return tuple(result)
+
+
+def measurement(
+    value: float, support: Sequence[PriorMatch], league_at: datetime | None = None
+) -> Measure:
+    available = max(row.availability for row in support)
+    return Measure(
+        value=round(value, 8),
+        support=len(support),
+        available_at=max(available, league_at or available),
+        fixtures=tuple(row.fixture for row in support),
+    )
+
+
+INTERACTIONS = {
+    "strength_possession": ("elo", "possession", False),
+    "crosses_clearances": ("crosses", "clearances", True),
+    "crosses_blocks": ("crosses", "defensive_blocks", True),
+    "possession_defence": ("possession", "interceptions", True),
+    "width_box": ("crosses", "box_touches", False),
+    "volume_quality": ("shots", "shot_quality", False),
+    "set_pieces_aerial": ("set_xg", "aerials", False),
+    "participation_attack": ("continuity", "player_xg90", False),
+    "rest_rotation": ("rest", "rotation", False),
+    "manager_formation": ("coach_change", "formation_stability", False),
+    "standing_attack": ("behind_leader", "xg", False),
+}
+
+
+def add_interactions(measures: dict[str, Measure]) -> None:
+    for term, (left, right, against) in INTERACTIONS.items():
+        for side, other in (("home", "away"), ("away", "home")):
+            one = measures.get(f"{side}.{left}")
+            two = measures.get(f"{other if against else side}.{right}")
+            if one and two:
+                measures[f"{side}.interaction_{term}"] = Measure(
+                    value=round(one.value * two.value, 8),
+                    support=min(one.support, two.support),
+                    available_at=max(one.available_at, two.available_at),
+                    fixtures=tuple(sorted(set(one.fixtures + two.fixtures))),
+                )
+
+
+def past_fixtures(fixtures: Sequence[Fixture], cutoff: datetime) -> list[Fixture]:
+    return sorted(
+        (
+            row
+            for row in fixtures
+            if label(row) is not None
+            and observed(row) <= cutoff
+            and (row.kickoff < cutoff if row.kickoff else row.source_date < cutoff.date())
+        ),
+        key=lambda row: (
+            row.kickoff or datetime.combine(row.source_date, time.min, UTC),
+            identity(row),
+        ),
+    )
+
+
+def live_vectors(
+    football: FootballService,
+    grouped: Mapping[str, list[Fixture]],
+    targets: Sequence[Fixture],
+    cutoff: datetime,
+) -> dict[str, FactorVector]:
+    output = {}
+    for league in sorted({target.competition for target in targets}):
+        group = grouped[league]
+        matches = [item for item in targets if item.competition == league]
+        past = past_fixtures(group, cutoff)
+        relevant = {identity(row) for row in past}
+        native = match_evidence_many(
+            football, relevant | {identity(item) for item in matches}, cutoff, fields=FIELDS
+        )
+        rolling = RollingFactors(group)
+        for item in past:
+            rolling.update(item, normalize(item, native.get(identity(item), {})))
+        for item in matches:
+            detail = native.get(identity(item), {}).get("detail", {})
+            value = detail.get("data")
+            referee = (
+                value.get("referee")
+                if isinstance(value, dict) and detail.get("phase") == "pre_match"
+                else None
+            )
+            assignment = (
+                (referee.strip().casefold(), datetime.fromisoformat(str(detail["available_at"])))
+                if isinstance(referee, str) and referee.strip()
+                else None
+            )
+            output[identity(item)] = rolling.snapshot(item, cutoff, "prospective", assignment)
+    return output
+
+
+def archive_examples(
+    football: FootballService, grouped: Mapping[str, list[Fixture]], cutoff: datetime
+) -> Iterator[Example]:
+    for fixtures in grouped.values():
+        past = past_fixtures(fixtures, cutoff)
+        evidence = match_evidence_many(football, {identity(f) for f in past}, cutoff, fields=FIELDS)
+        rolling = RollingFactors(fixtures)
+        ordered = sorted(past, key=lambda row: (row.source_date, identity(row)))
+        for day, batch in groupby(ordered, key=lambda row: row.source_date):
+            updates = []
+            at = datetime.combine(day, time.min, UTC)
+            for fixture in batch:
+                native = normalize(fixture, evidence.get(identity(fixture), {}))
+                updates.append((fixture, native))
+                if native is None or not any(side.stats for side in native.sides):
+                    continue
+                base = rolling.rating.feature(fixture, at, "archive")
+                if min(base.home_games, base.away_games) < 2:
+                    continue
+                goals = label(fixture)
+                assert goals is not None
+                target = {
+                    **native.labels,
+                    "home_goals": goals[0],
+                    "away_goals": goals[1],
+                    "total_goals": sum(goals),
+                }
+                if (half := half_totals(fixture, goals)) is not None:
+                    target["first_half_goals"], target["second_half_goals"] = half
+                start_events: list[tuple[float, float, int]] = []
+                for club, side in zip((fixture.home, fixture.away), native.sides, strict=True):
+                    if side.starters:
+                        start_events.extend(
+                            (last, learned, int(key in side.starters))
+                            for key, (last, learned) in participation(rolling.club[club.id]).items()
+                        )
+                yield Example(
+                    fixture,
+                    rolling.snapshot(fixture, at, "archive"),
+                    target,
+                    rates(base),
+                    tuple(start_events),
+                )
+            for fixture, native in updates:
+                rolling.update(fixture, native)

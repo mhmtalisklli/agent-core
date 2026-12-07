@@ -274,6 +274,7 @@ class Specialists:
         for index in range(limit):
             case = cases[(start + index) % len(cases)]
             request = ProviderRequest(
+                budget_class="evaluation",
                 model=model.model,
                 model_version=model.revision,
                 prompt_version=hashlib.sha256(prompt.encode()).hexdigest()[:16],

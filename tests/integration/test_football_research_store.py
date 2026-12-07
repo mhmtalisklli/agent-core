@@ -4,6 +4,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy.orm import sessionmaker
 
+from agentcore.domains.football.research.inventory import FACTORS
 from agentcore.domains.football.research.store import ResearchRow, ResearchStore
 
 pytestmark = pytest.mark.postgres
@@ -318,6 +319,14 @@ async def test_daily_all_competitions_and_independent_audit(service):
         run = DailyRun.model_validate(db.get(ResearchRow, f"daily-v2:{day}").data)
         assert not any(snapshot.day == day for snapshot, _ in audited_matches(db, run.end))
     assert len(run.rows) == 10
+    assert run.evidence_version == 3
+    assert all(
+        row.factor_review is not None
+        and len(row.factor_review.factors) == len(FACTORS)
+        and row.factor_review.categories["result"].production_factor_inputs
+        == ("venue_attack_defence", "competition_strength")
+        for row in run.rows
+    )
     assert all(
         set(row.probabilities) == set(CATEGORIES) and row.snapshot.references for row in run.rows
     )

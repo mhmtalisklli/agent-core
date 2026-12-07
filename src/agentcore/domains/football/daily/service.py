@@ -52,6 +52,10 @@ from agentcore.domains.football.pitch_bulk import (
 from agentcore.domains.football.pitch_bulk import coverage as pitch_coverage
 from agentcore.domains.football.providers import ProviderFault
 from agentcore.domains.football.repositories import identity
+from agentcore.domains.football.research.accountability import FixtureReview, assess
+from agentcore.domains.football.research.challenger import freshest
+from agentcore.domains.football.research.factor_engine import live_vectors
+from agentcore.domains.football.research.factor_performance import score_research
 from agentcore.domains.football.research.features import Feature, FeatureState, label
 from agentcore.domains.football.research.models import grid, rates
 from agentcore.domains.football.research.service import Request, Research
@@ -86,6 +90,7 @@ class DailyMatch(Contract):
     contributions: list[Contribution] = Field(default_factory=list)
     scenario: ScenarioReview | None = None
     count_forecasts: list[CountForecast] = Field(default_factory=list)
+    factor_review: FixtureReview | None = None
 
 
 class DailyRun(Contract):
@@ -100,7 +105,7 @@ class DailyRun(Contract):
     record_key: str | None = None
     limitations: list[str] = Field(default_factory=list)
     audit: dict[str, list[str]] = Field(default_factory=dict)
-    evidence_version: Literal[1, 2] = 1
+    evidence_version: Literal[1, 2, 3] = 1
     preparation_required: bool = False
 
 
@@ -474,6 +479,7 @@ class DailyResearch:
             grouped = self.research.rows(Request(), start)
             squads = squad_snapshots(db, self.football.current, start)
             counts_models = available(db, start)
+            challenger = freshest(db, start)
             rows = []
             counts = dict.fromkeys(grouped, 0)
             quarantine = {}
@@ -498,6 +504,9 @@ class DailyResearch:
                 {identity(item) for items in upcoming.values() for item in items},
                 start,
                 fields=("detail", "lineups"),
+            )
+            expanded = live_vectors(
+                self.football, grouped, [m for values in upcoming.values() for m in values], start
             )
             for league, fixtures in grouped.items():
                 if not upcoming[league]:
@@ -549,10 +558,20 @@ class DailyResearch:
                         factors=findings,
                         synthesis=conflicts,
                         abstention=reason,
-                        count_forecasts=forecasts(feature, counts_models.get(league, []))
+                        count_forecasts=forecasts(
+                            feature, counts_models.get(league, []), expanded[feature.fixture]
+                        )
                         if reason is None
                         else [],
                         probabilities=categories(grid(*rates(feature))) if reason is None else {},
+                        factor_review=assess(
+                            feature,
+                            expanded[feature.fixture],
+                            findings,
+                            reason is None,
+                            challenger,
+                            item.kickoff,
+                        ),
                     )
                     flags = audit(prediction, start, end, now)
                     if flags:
@@ -592,6 +611,14 @@ class DailyResearch:
                         "probabilities": {},
                         "count_forecasts": [],
                         "contributions": contribution_record(item.factors, False, item.scenario),
+                        "factor_review": assess(
+                            item.snapshot,
+                            expanded[item.fixture],
+                            item.factors,
+                            False,
+                            challenger,
+                            item.kickoff,
+                        ),
                     }
                 )
                 if item.probabilities and item.kickoff and item.kickoff <= created_at
@@ -609,7 +636,7 @@ class DailyResearch:
                 mode="prospective_test" if preview_key else "daily",
                 record_key=key,
                 limitations=limitations,
-                evidence_version=2,
+                evidence_version=3,
                 preparation_required=require_preparation,
             )
             kind = "daily_prospective_test" if preview_key else "daily_football"
@@ -647,11 +674,20 @@ class DailyResearch:
                 league: pregame_state(groups[league], run.start)
                 for league in {item.competition for item in run.rows} & groups.keys()
             }
-            if run.evidence_version == 2
+            if run.evidence_version >= 2
             else {}
         )
         with self.research.repository.sessions() as db:
             count_models = available(db, run.start)
+            challenger = freshest(db, run.start) if run.evidence_version == 3 else None
+        targets = [
+            source for item in run.rows if (source := evidence.get(item.fixture)) is not None
+        ]
+        expanded = (
+            live_vectors(self.football, groups, targets, run.start)
+            if run.evidence_version == 3
+            else {}
+        )
         prep = self.preparation(run.day, run.start) if run.preparation_required else None
         fresh = prep.get("fresh", []) if prep else []
         pitch = corroborated_kickoffs(self.football, run.start) if run.preparation_required else {}
@@ -662,7 +698,7 @@ class DailyResearch:
                 ref not in evidence for ref in item.snapshot.references
             ):
                 flags.append("missing_point_in_time_source")
-            if run.evidence_version == 2:
+            if run.evidence_version >= 2:
                 source = evidence.get(item.fixture)
                 state = states.get(item.competition)
                 if (
@@ -684,7 +720,11 @@ class DailyResearch:
                 ):
                     flags.append("kickoff_freshness_not_verified")
                 expected = (
-                    forecasts(item.snapshot, count_models.get(item.competition, []))
+                    forecasts(
+                        item.snapshot,
+                        count_models.get(item.competition, []),
+                        expanded.get(item.fixture),
+                    )
                     if item.probabilities
                     else []
                 )
@@ -692,6 +732,21 @@ class DailyResearch:
                     item.count_forecasts, key=lambda count: count.candidate
                 ):
                     flags.append("unreproducible_count_forecast")
+            if run.evidence_version == 3:
+                vector = expanded.get(item.fixture)
+                if vector is None or any(
+                    value.available_at > run.start for value in vector.measures.values()
+                ):
+                    flags.append("invalid_multi_factor_cutoff")
+                elif item.factor_review != assess(
+                    item.snapshot,
+                    vector,
+                    item.factors,
+                    bool(item.probabilities),
+                    challenger,
+                    item.kickoff,
+                ):
+                    flags.append("unreproducible_multi_factor_evidence")
             if item.scenario:
                 for team in item.scenario.teams:
                     past = [
@@ -787,10 +842,13 @@ class DailyResearch:
         since = now - timedelta(days=span) if span else None
         with self.research.repository.sessions() as db:
             first: dict[str, tuple[DailyRun, DailyMatch]] = {}
+            monitored = []
             for run, match in audited_matches(db, now):
                 prior = first.get(match.fixture)
                 if prior is None or (not prior[1].probabilities and match.probabilities):
                     first[match.fixture] = run, match
+                if match.factor_review and (since is None or (match.kickoff or run.start) >= since):
+                    monitored.append(match)
         latest = {
             identity(row): row
             for rows in self.research.rows(Request(), now).values()
@@ -885,6 +943,7 @@ class DailyResearch:
             "settlements": list[JsonValue](settlements),
             "metrics": {key: value.model_dump(mode="json") for key, value in measured.items()},
             "calibration_review": list[JsonValue](review),
+            "multifactor_research": score_research(self.football, monitored, latest, now),
             "simulation": simulation.model_dump(mode="json"),
         }
         with self.research.repository.sessions.begin() as db:

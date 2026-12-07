@@ -14,6 +14,7 @@ from agentcore.domains.football.pitch_bulk import (
     work_items,
 )
 from agentcore.domains.football.providers import ProviderFault, team
+from agentcore.domains.football.research.repair import reconcile_result
 
 
 def fixture():
@@ -51,6 +52,16 @@ def test_pitch_duplicate_times_do_not_become_canonical():
     assert [item["status"] for item in split.values()] == ["duplicate_schedule_conflict"] * 2
     assert all("canonical" not in item for item in split.values())
     assert reconcile_listing([second], [fixture()])["m_bbbbbb"]["status"] == "matched"
+    timed = fixture().model_copy(update={"kickoff": datetime(2027, 1, 17, 18, tzinfo=UTC)})
+    assert (
+        reconcile_listing([first, second], [timed])["m_bbbbbb"]["evidence"]
+        == "independent_exact_kickoff"
+    )
+    tied = {**second, "id": "m_cccccc"}
+    assert not any(
+        decision["status"] == "matched"
+        for decision in reconcile_listing([second, tied], [timed]).values()
+    )
 
 
 def test_old_detail_checkpoint_and_fallback_identity_are_conservative():
@@ -64,6 +75,25 @@ def test_old_detail_checkpoint_and_fallback_identity_are_conservative():
     unconfirmed = {"mapping": {"m_bbbbbb": {"canonical": "a" * 64, "status": "ambiguous"}}}
     assert unique_links([first, unconfirmed]) == {"m_aaaaaa": "a" * 64}
     assert not unique_links([first, conflict])
+
+
+def test_archive_repair_requires_agreeing_score_and_actual_detail():
+    at = datetime(2027, 1, 17, 18, tzinfo=UTC)
+    now = at + timedelta(days=1)
+    listing = {
+        **source_fixture("m_abcdef", at.isoformat()),
+        "status": "finished",
+        "score_home": 2,
+        "score_away": 1,
+        "round_name": "Round 12",
+    }
+    detail = {"phase": "post_match", "status": "observed", "match": "m_abcdef", "data": listing}
+    recovered = reconcile_result(fixture(), listing, detail, now)
+    assert recovered is not None and recovered.result is not None
+    assert recovered.kickoff == at and recovered.result.home == 2
+    assert recovered.corroboration.provider == "pitchapi"
+    assert reconcile_result(fixture(), {**listing, "score_home": 5}, detail, now) is None
+    assert reconcile_result(fixture(), listing, {**detail, "phase": "pre_match"}, now) is None
 
 
 def test_scope_round_robin_and_predicted_lineups():

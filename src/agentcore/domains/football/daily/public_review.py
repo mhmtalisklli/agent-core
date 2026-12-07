@@ -176,9 +176,12 @@ async def review_public_history(
         explicit_model=model,
         correlation_id=correlation,
         prompt_version="public-football-history-review-v2",
+        context_limit=2048,
+        output_limit=384,
         data_class=DataClass.PUBLIC,
         public_sharing_approved=True,
         native_read_plan=True,
+        budget_class="scheduled_research",
         schema_={
             "type": "object",
             "required": ["items"],

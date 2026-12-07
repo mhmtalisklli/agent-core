@@ -46,10 +46,18 @@ class ModelRouter:
         request: ProviderRequest,
         model: ModelConfig,
         fallback: bool,
+        *,
+        research_priority: bool = False,
+        evaluation: bool = False,
     ) -> UUID:
         now = datetime.now(UTC)
         day, month = self._boundaries(now)
-        ceiling = model.context_limit + model.output_limit
+        ceiling = request.context_limit + request.output_limit
+        daily_limit = self.settings.model_daily_tokens
+        if evaluation:
+            daily_limit -= min(6000, daily_limit // 5)
+        elif not research_priority:
+            daily_limit -= min(3500, daily_limit // 10)
         identifier = uuid4()
         with self.sessions.begin() as session:
             session.execute(text("SELECT pg_advisory_xact_lock(610037601)"))
@@ -67,7 +75,7 @@ class ModelRouter:
                     func.coalesce(func.sum(charge), 0),
                 ).where(ModelCallRow.created_at >= month)
             ).one()
-            if daily + ceiling > self.settings.model_daily_tokens or (
+            if daily + ceiling > daily_limit or (
                 monthly + ceiling > self.settings.model_monthly_tokens
             ):
                 raise ProviderError(ProviderErrorCode.BUDGET)
@@ -77,7 +85,10 @@ class ModelRouter:
                     .select_from(ModelCallRow)
                     .where(ModelCallRow.provider == model.provider, ModelCallRow.created_at >= day)
                 )
-                if calls is not None and calls >= self.settings.scheduler_cloud_daily_requests:
+                call_limit = self.settings.scheduler_cloud_daily_requests
+                if not research_priority:
+                    call_limit = max(1, call_limit - 1)
+                if calls is not None and calls >= call_limit:
                     raise ProviderError(ProviderErrorCode.BUDGET)
             session.add(
                 ModelCallRow(
@@ -125,6 +136,7 @@ class ModelRouter:
             raise ProviderError(ProviderErrorCode.BUSY)
         try:
             models = self.candidates(agent, request)
+            priority = request.budget_class == "scheduled_research" and request.externally_shareable
             last = ProviderErrorCode.UNAVAILABLE
             for index in range(
                 min(
@@ -135,6 +147,16 @@ class ModelRouter:
                 if not models:
                     break
                 model = models[min(index, len(models) - 1)]
+                context_limit = (
+                    min(model.context_limit, request.context_limit)
+                    if priority
+                    else model.context_limit
+                )
+                output_limit = (
+                    min(model.output_limit, request.output_limit)
+                    if priority
+                    else model.output_limit
+                )
                 if index and last not in {
                     ProviderErrorCode.INVALID_OUTPUT,
                     ProviderErrorCode.TIMEOUT,
@@ -145,17 +167,14 @@ class ModelRouter:
                     break
                 if index and len(models) == 1 and last != ProviderErrorCode.INVALID_OUTPUT:
                     break
-                if (
-                    sum(len(m.content.encode()) for m in request.messages)
-                    > model.context_limit - 256
-                ):
+                if sum(len(m.content.encode()) for m in request.messages) > context_limit - 256:
                     raise ProviderError(ProviderErrorCode.INVALID_REQUEST)
                 configured = request.model_copy(
                     update={
                         "model": model.model,
                         "model_version": model.revision,
-                        "context_limit": model.context_limit,
-                        "output_limit": model.output_limit,
+                        "context_limit": context_limit,
+                        "output_limit": output_limit,
                         "timeout_seconds": model.timeout_seconds,
                     }
                 )
@@ -169,7 +188,14 @@ class ModelRouter:
                             "messages": (instruction, *configured.messages),
                         }
                     )
-                reservation = self._reserve(owner, configured, model, bool(index))
+                reservation = self._reserve(
+                    owner,
+                    configured,
+                    model,
+                    bool(index),
+                    research_priority=priority,
+                    evaluation=request.budget_class == "evaluation",
+                )
                 start = monotonic()
                 usage = None
                 try:

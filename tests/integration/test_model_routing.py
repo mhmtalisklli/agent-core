@@ -1,4 +1,5 @@
 import asyncio
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
@@ -93,3 +94,19 @@ def test_budget_and_concurrency_refuse_without_model_io(settings, service):
             asyncio.run(router.interpret(uuid4(), request(), Intent.model_validate))
     finally:
         router._slot.release()
+
+
+def test_daily_reserve_protects_research_inside_existing_hard_cap(settings, service, monkeypatch):
+    limits = settings.model_copy(update={"model_daily_tokens": 600, "model_monthly_tokens": 600})
+    router = ModelRouter(limits, service.sessions, catalog(), ProviderRegistry())
+    # Future boundaries isolate this test from unrelated ledger entries in the shared test database.
+    monkeypatch.setattr(
+        router, "_boundaries", lambda now: (now + timedelta(days=1), now + timedelta(days=1))
+    )
+    configured = request().model_copy(update={"context_limit": 512, "output_limit": 64})
+    model = catalog().for_agent("master")[0]
+    with pytest.raises(ProviderError, match="budget_exhausted"):
+        router._reserve(uuid4(), configured, model, False)
+    token = router._reserve(uuid4(), configured, model, False, research_priority=True)
+    with service.sessions() as db:
+        assert db.get(ModelCallRow, token).reserved_tokens == 576

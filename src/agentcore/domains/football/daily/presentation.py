@@ -181,6 +181,22 @@ def render(
             scenario = render_scenarios(match.scenario)
             if scenario:
                 lines.extend(scenario[:2])
+        if match.factor_review:
+            verified = sum(
+                item.state != "missing_under_investigation"
+                for item in match.factor_review.factors.values()
+            )
+            total = len(match.factor_review.factors)
+            experiments = sum(
+                item.research_mean is not None for item in match.factor_review.categories.values()
+            )
+            lines.append(
+                f"{total} faktör değerlendirildi. {verified} faktör için kanıt veya senaryo var."
+            )
+            if experiments:
+                lines.append(
+                    f"{experiments} kategori çok değişkenli araştırma modelinde hesaplandı."
+                )
         if results:
             lines.append("Gerçek skor: " + results.get(match.fixture, "henüz doğrulanmadı"))
     lines.extend(

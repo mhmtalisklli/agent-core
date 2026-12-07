@@ -1,5 +1,6 @@
 """Chronological, category-specific count experiments with local reviewed data."""
 
+from asyncio import to_thread
 from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ from agentcore.domains.football.contracts import Fixture
 from agentcore.domains.football.daily.count_lifecycle import (
     evaluate_shadows,
     register_candidates,
+    register_multifactor,
     threshold_probability,
     vector,
 )
@@ -296,11 +298,17 @@ async def advanced(
     request: DailyInput,
 ) -> DailyReport:
     context.require("football:experiment")
+    from agentcore.domains.football.research.challenger import study
+
+    cutoff = datetime.now(UTC)
+    fixtures = football.research.rows(Request(), cutoff)
+    multifactor = await to_thread(study, football, fixtures, cutoff)
     rows = sample(football)
     signature = sha256(repr(rows).encode()).hexdigest()
     key = f"advanced-count:{VERSION}:{signature}"
     with football.repository.sessions.begin() as db:
         db.execute(text("SELECT pg_advisory_xact_lock(913790442)"))
+        register_multifactor(db, multifactor, datetime.now(UTC))
         if existing := db.get(ResearchRow, key):
             register_candidates(db, rows, signature, datetime.now(UTC))
             ready = evaluate_shadows(football, db, datetime.now(UTC))

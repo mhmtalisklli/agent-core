@@ -63,7 +63,12 @@ def study_hypotheses(
 
 
 def minute_states(
-    goal_events: list[Any], shots: list[Any], teams: tuple[str, str], final: tuple[int, int]
+    goal_events: list[Any],
+    shots: list[Any],
+    teams: tuple[str, str],
+    final: tuple[int, int],
+    *,
+    side: int | None = None,
 ) -> dict[str, tuple[int, int]]:
     """Count attempts by the shooter's preceding regulation score state, excluding goal minutes."""
     goals: dict[int, int] = {}
@@ -103,11 +108,13 @@ def minute_states(
             continue
         # Compare the same game interval. Substitutions and red cards remain confounders.
         if 61 <= minute <= 85:
-            for side, goals_for in enumerate(score):
-                lead = goals_for - score[1 - side]
+            for team, goals_for in enumerate(score):
+                if side is not None and team != side:
+                    continue
+                lead = goals_for - score[1 - team]
                 state = "leading" if lead > 0 else "trailing" if lead < 0 else "level"
                 result[state][0] += 1
-                result[state][1] += attempts[minute].count(side)
+                result[state][1] += attempts[minute].count(team)
     return {key: (values[0], values[1]) for key, values in result.items()}
 
 

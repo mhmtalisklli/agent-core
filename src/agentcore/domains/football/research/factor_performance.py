@@ -1,0 +1,99 @@
+"""Score immutable multi-factor research forecasts separately from production."""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
+from datetime import datetime
+from statistics import mean
+from typing import TYPE_CHECKING, Any
+
+from agentcore.domains.football.contracts import Fixture
+from agentcore.domains.football.pitch_bulk import match_evidence_many
+from agentcore.domains.football.research.factor_engine import half_totals
+from agentcore.domains.football.research.features import label
+
+if TYPE_CHECKING:
+    from agentcore.domains.football.daily.service import DailyMatch
+    from agentcore.domains.football.services import FootballService
+
+
+def score_research(
+    football: FootballService,
+    snapshots: Sequence[DailyMatch],
+    actual: Mapping[str, Fixture],
+    now: datetime,
+) -> dict[str, Any]:
+    from agentcore.domains.football.daily.advanced import labels, nll
+    from agentcore.domains.football.daily.math import GOAL_THRESHOLDS, score, targets
+    from agentcore.domains.football.daily.service import settlement_state
+
+    first: dict[tuple[str, str], DailyMatch] = {}
+    for record in snapshots:
+        review = record.factor_review
+        if (
+            review
+            and review.dataset
+            and any(entry.research_mean is not None for entry in review.categories.values())
+        ):
+            first.setdefault((review.dataset, record.fixture), record)
+    settled = {
+        row.fixture
+        for row in first.values()
+        if settlement_state(row, actual.get(row.fixture), now) == "settled"
+    }
+    details = match_evidence_many(football, settled, now, fields=("stats",))
+    counts: dict[str, list[tuple[int, float, float, float]]] = defaultdict(list)
+    goals: dict[str, list[tuple[list[float], int]]] = defaultdict(list)
+    waiting: Counter[str] = Counter()
+    for (dataset, key), row in first.items():
+        if key not in settled:
+            waiting[dataset] += 1
+            continue
+        fixture = actual[key]
+        observed = label(fixture)
+        review = row.factor_review
+        assert observed is not None and review is not None
+        truth = targets(*observed)
+        for minimum in GOAL_THRESHOLDS:
+            truth[f"at_least_{minimum}_goals"] = int(sum(observed) >= minimum)
+        for category, distribution in review.joint_goals.items():
+            goals[f"{dataset}:{row.competition}:{category}"].append((distribution, truth[category]))
+        detail = details.get(key, {}).get("stats", {})
+        if (
+            detail.get("phase") == "post_match"
+            and detail.get("status") == "observed"
+            and not row.competition.startswith("uefa_")
+        ):
+            truth.update(labels(detail.get("data")))
+        halves = half_totals(fixture, observed)
+        if halves is not None:
+            truth.update(first_half_goals=halves[0], second_half_goals=halves[1])
+        for category, decision in review.categories.items():
+            if (
+                decision.research_mean is not None
+                and decision.reference_mean is not None
+                and category in truth
+            ):
+                counts[f"{dataset}:{row.competition}:{category}"].append(
+                    (
+                        truth[category],
+                        decision.research_mean,
+                        decision.reference_mean,
+                        decision.dispersion,
+                    )
+                )
+    return {
+        "eligible_fixture_models": len(first),
+        "unsettled_by_dataset": dict(waiting),
+        "goal_scores": {key: score(rows).model_dump(mode="json") for key, rows in goals.items()},
+        "count_scores": {
+            key: {
+                "count": len(rows),
+                "mae": mean(abs(mu - y) for y, mu, _, _ in rows),
+                "log_loss": mean(nll(y, mu, shape) for y, mu, _, shape in rows),
+                "baseline_log_loss": mean(nll(y, base) for y, _, base, _ in rows),
+            }
+            for key, rows in counts.items()
+        },
+    }

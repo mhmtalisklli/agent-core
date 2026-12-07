@@ -1,0 +1,201 @@
+"""Deterministic regularized count models with shared coefficients and shrunk league offsets."""
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from math import exp, log
+
+import numpy as np
+from numpy.typing import NDArray
+from pydantic import Field
+
+from agentcore.contracts import Contract
+from agentcore.domains.football.research.factor_engine import STAT_FAMILIES
+
+MODEL_VERSION = "multi-factor-ridge-glm-v1"
+type Array = NDArray[np.float64]
+
+GROUPS = {
+    "goals": {"strength", "chance", "tactical", "player", "manager", "context", "events"},
+    "corners": {"strength", "chance", "tactical", "discipline", "player", "events"},
+    "cards": {"strength", "discipline", "tactical", "context", "player"},
+    "shots": {"strength", "chance", "tactical", "player", "manager", "events"},
+    "halves": {"strength", "chance", "player", "events", "context"},
+}
+TARGET_GROUP = {
+    "home_goals": "goals",
+    "away_goals": "goals",
+    "total_goals": "goals",
+    "corners": "corners",
+    "home_corners": "corners",
+    "away_corners": "corners",
+    "yellow_cards": "cards",
+    "red_cards": "cards",
+    "shots": "shots",
+    "shots_on_target": "shots",
+    "first_half_goals": "halves",
+    "second_half_goals": "halves",
+}
+INTERACTION_GROUPS = {
+    "strength_possession": {"goals", "shots", "corners"},
+    "crosses_clearances": {"corners"},
+    "crosses_blocks": {"corners", "shots"},
+    "possession_defence": {"goals", "shots", "corners"},
+    "width_box": {"goals", "shots", "corners"},
+    "volume_quality": {"goals", "shots"},
+    "set_pieces_aerial": {"goals", "shots"},
+    "participation_attack": {"goals", "shots"},
+    "rest_rotation": {"goals", "halves", "cards"},
+    "manager_formation": {"goals", "shots"},
+    "standing_attack": {"goals"},
+}
+
+
+def family(feature: str) -> str:
+    name = feature.rsplit(".", 1)[-1]
+    return (
+        "interactions"
+        if name.startswith("interaction_")
+        else STAT_FAMILIES.get(name.removesuffix("_relative"), "context")
+    )
+
+
+def applicable(feature: str, category: str) -> bool:
+    group = TARGET_GROUP[category]
+    sub = feature.rsplit(".", 1)[-1]
+    if sub.startswith("interaction_"):
+        return group in INTERACTION_GROUPS.get(sub.removeprefix("interaction_"), set())
+    return family(feature) in GROUPS[group] and sub != "remaining"
+
+
+@dataclass(frozen=True)
+class Point:
+    league: str
+    values: Mapping[str, float]
+    target: int
+    reference: float
+
+
+class Fitted(Contract):
+    category: str
+    names: tuple[str, ...]
+    centers: tuple[float, ...]
+    scales: tuple[float, ...]
+    weights: tuple[float, ...]
+    missing: tuple[float, ...]
+    intercept: float
+    league_offsets: dict[str, float]
+    penalty: float
+    dispersion: float = Field(default=0, ge=0, allow_inf_nan=False)
+
+    def predict(self, values: Mapping[str, float], league: str, reference: float) -> float:
+        effect = self.intercept + self.league_offsets.get(league, 0)
+        for name, center, scale, slope, missing in zip(
+            self.names,
+            self.centers,
+            self.scales,
+            self.weights,
+            self.missing,
+            strict=True,
+        ):
+            value = values.get(name)
+            effect += (
+                missing if value is None else slope * max(-5, min(5, (value - center) / scale))
+            )
+        return exp(min(5, max(-5, log(reference) + effect)))
+
+
+def fit(
+    points: Sequence[Point],
+    category: str,
+    penalty: float,
+    *,
+    excluded: frozenset[str] = frozenset(),
+    partial_pool: bool = True,
+) -> Fitted:
+    samples = len(points)
+    # Eligibility is measured on training rows. A value may be absent on later fixtures.
+    options = {
+        key
+        for row in points
+        for key in row.values
+        if applicable(key, category) and family(key) not in excluded
+    }
+    columns = []
+    names = []
+    centers = []
+    scales = []
+    indicators = []
+    for key in sorted(options):
+        raw = np.array([row.values.get(key, np.nan) for row in points], dtype=np.float64)
+        absent = np.isnan(raw)
+        valid = raw[~absent]
+        if valid.size < max(20, samples // 10):
+            continue
+        avg, scale = float(np.mean(valid)), float(np.std(valid))
+        if scale < 1e-8:
+            continue
+        names.append(key)
+        centers.append(avg)
+        scales.append(scale)
+        columns.append(np.where(absent, 0, np.clip((raw - avg) / scale, -5, 5)))
+        indicators.append(absent.astype(np.float64))
+    leagues = sorted({point.league for point in points}) if partial_pool else []
+    matrix: Array = np.column_stack(
+        [
+            np.ones(samples),
+            *columns,
+            *indicators,
+            *[
+                np.fromiter(
+                    (float(row.league == league) for row in points), dtype=np.float64, count=samples
+                )
+                for league in leagues
+            ],
+        ]
+    )
+    weights: Array = np.zeros(matrix.shape[1], dtype=np.float64)
+    target = np.array([row.target for row in points], dtype=np.float64)
+    offset = np.log(np.array([row.reference for row in points], dtype=np.float64))
+    regularization: Array = np.full(weights.size, penalty, dtype=np.float64)
+    regularization[0] = 1e-6
+    if leagues:
+        # Shared slopes and regularized per-league deviations from a pooled intercept.
+        regularization[-len(leagues) :] = penalty * 2
+
+    def objective(parameters: Array) -> float:
+        signal = offset + matrix @ parameters
+        if np.any(np.abs(signal) > 20):
+            return float("inf")
+        return float(
+            np.mean(np.exp(signal) - target * signal) + np.dot(regularization, parameters**2) / 2
+        )
+
+    for _ in range(22):
+        prediction = np.exp(offset + matrix @ weights)
+        gradient = (matrix.T @ (prediction - target)) / samples + regularization * weights
+        hessian = (matrix.T @ (prediction[:, None] * matrix)) / samples + np.diag(regularization)
+        step = np.linalg.solve(hessian, gradient)
+        if float(np.max(np.abs(step))) < 1e-7:
+            break
+        loss = objective(weights)
+        for damping in (1.0, 0.5, 0.25, 0.125, 0.0625):
+            candidate = weights - damping * step
+            if objective(candidate) < loss:
+                weights = candidate
+                break
+        else:
+            break
+    size = len(names)
+    return Fitted(
+        category=category,
+        names=tuple(names),
+        centers=tuple(centers),
+        scales=tuple(scales),
+        weights=tuple(float(v) for v in weights[1 : size + 1]),
+        missing=tuple(float(v) for v in weights[size + 1 : 2 * size + 1]),
+        intercept=float(weights[0]),
+        league_offsets={
+            key: float(value) for key, value in zip(leagues, weights[2 * size + 1 :], strict=True)
+        },
+        penalty=penalty,
+    )
