@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from pydantic import AwareDatetime, Field, JsonValue
 from sqlalchemy import select, text
 
-from agentcore.contracts import AgentContext, Contract, Payload
+from agentcore.contracts import AgentContext, Contract, Payload, WorkflowRun
 from agentcore.domains.football.contracts import Fixture, FootballInput
 from agentcore.domains.football.daily.evidence import (
     FACTOR_GROUPS,
@@ -144,6 +144,54 @@ class DailyResearch:
         self.football = football
         self.research = research
         self.store = ResearchStore(research.repository.sessions)
+
+    def saved_report(self, workflow: WorkflowRun, now: datetime) -> DailyRun | None:
+        """Recover today's audited presentation for reports created before this renderer."""
+        with self.research.repository.sessions() as db:
+            preview = workflow.workflow_id == "football_prospective_test"
+            day = now.astimezone(ISTANBUL).date()
+            key = f"daily-preview:{workflow.id}" if preview else f"daily-v2:{day}"
+            row = db.get(ResearchRow, key)
+            if row is None:
+                return None
+            run = DailyRun.model_validate(row.data)
+            if run.day != day:
+                return None
+            audits = db.scalars(
+                select(ResearchRow)
+                .where(
+                    ResearchRow.kind == "daily_audit",
+                    ResearchRow.created_at >= row.created_at,
+                    ResearchRow.created_at <= workflow.updated_at,
+                    ResearchRow.data["mode"].astext == run.mode,
+                    ResearchRow.data["day"].astext == day.isoformat(),
+                )
+                .limit(2)
+            ).all()
+            if len(audits) != 1:
+                return None
+            proof = audits[0].data
+            if proof.get("record_key") not in (None, key):
+                return None
+            if proof.get("record_key") is None and (
+                not preview or row.created_at < workflow.created_at
+            ):
+                return None
+            flags = proof.get("flags")
+            if not isinstance(flags, dict):
+                return None
+            failures = {fixture for fixture in flags} | set(run.audit)
+            return run.model_copy(
+                update={
+                    "rows": [match for match in run.rows if match.fixture not in failures],
+                    "audit": {fixture: [] for fixture in failures},
+                }
+            )
+
+    def present_saved(self, run: DailyRun) -> list[str]:
+        return message_pages(
+            render(run, {item.id: item.name for item in self.football.competitions}, audited=True)
+        )
 
     def findings(self, fixture: Fixture, feature: Feature, cutoff: datetime) -> list[Finding]:
         facts: dict[str, list[JsonValue]] = {

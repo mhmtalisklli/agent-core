@@ -12,13 +12,14 @@ class Topic(StrEnum):
     CORNERS = "corners"
     MODELS = "models"
     FOOTBALL = "football"
+    MATCH_COUNT = "match_count"
     ERROR = "error"
     ETA = "eta"
     WATCH = "watch"
 
 
 def topic(text: str) -> Topic | None:
-    value = text.translate(str.maketrans("Iİ", "ıi")).lower().strip(" .!?")
+    value = text.translate(str.maketrans("IİâÂ", "ıiaa")).lower().strip(" .!?")
     if value.startswith("/") or len(value) > 850:
         return None
     if re.fullmatch(r"(selam|merhaba|günaydın)([, ]+(nasılsın|iyi misin))?", value):
@@ -30,7 +31,8 @@ def topic(text: str) -> Topic | None:
         (Topic.HEALTH, r"^sistem(de sorun var mı| sağlıklı mı| ne durumda)$"),
         (Topic.DATA, r"^veri (toplama|alımı|kapsamı) ne durumda$"),
         (Topic.CORNERS, r"^korner (modeli|işi) ne durumda( peki)?$"),
-        (Topic.MODELS, r"^hangi yapay zekâ modellerimiz çalışıyor$"),
+        (Topic.MODELS, r"^hangi (yapay zeka )?model(?:imiz|lerimiz|ler) çalışıyor$"),
+        (Topic.MATCH_COUNT, r"^(bugün )?kaç maç(a (baktın|baktınız)| inceledin)( bugün)?$"),
         (Topic.FOOTBALL, r"^bugünkü araştırma sonuçlarını anlat$"),
         (Topic.ERROR, r"^bu hatayı araştırabilir misin$"),
     )

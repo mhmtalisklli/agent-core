@@ -288,56 +288,110 @@ class MasterAgent:
         if subject in {Topic.ETA, Topic.WATCH}:
             if Capability.RUNS not in context.operator.capabilities:
                 return Reply("Ali, işin kayıtlarına erişim yetkin yok.")
+            inbound = {
+                item.correlation_id for item in context.recent if item.direction == "inbound"
+            }
+            replies = {
+                item.correlation_id: item.run_id
+                for item in context.recent
+                if item.direction == "outbound" and item.correlation_id in inbound and item.run_id
+            }
             for item in reversed(context.recent):
-                if item.run_id:
-                    run = self.runs.owned_run(item.run_id, owner)
-                    if subject == Topic.WATCH:
-                        if run.status in {RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.WAITING}:
-                            return Reply(
-                                "Ali, bu işin sonucu kayda geçtiğinde "
-                                "haber vermek üzere isteğini kaydettim.",
-                                run.id,
-                                required_capability=Capability.RUNS,
-                                watch_run=True,
-                            )
+                if item.direction != "inbound":
+                    continue
+                previous = topic(item.content.text or "")
+                if previous == Topic.CORNERS:
+                    return Reply(
+                        "Ali, korner modelinin hazır olacağı doğrulanmış bir tarih veya "
+                        "bu hedefe bağlı tek bir iş kaydı yok."
+                    )
+                run_id = item.run_id or replies.get(item.correlation_id)
+                if run_id:
+                    run = self.runs.owned_run(run_id, owner)
+                    if subject == Topic.WATCH and run.status in {
+                        RunStatus.QUEUED,
+                        RunStatus.RUNNING,
+                        RunStatus.WAITING,
+                    }:
+                        return Reply(
+                            "Ali, bu işin sonucu kayda geçtiğinde haber vermek üzere "
+                            "isteğini kaydettim.",
+                            run.id,
+                            required_capability=Capability.RUNS,
+                            watch_run=True,
+                        )
                     return Reply(
                         f"Ali, sözünü ettiğin iş {STATUS[run.status]}. "
                         "Doğrulanmış bir bitiş tahmini bulunmuyor.",
                         run.id,
                         required_capability=Capability.RUNS,
                     )
-                if item.content.text and topic(item.content.text) in {Topic.CORNERS, Topic.DATA}:
-                    return Reply(
-                        "Ali, bu konu için doğrulanmış bir bitiş saati ya da "
-                        "izlenebilir tek bir iş yok."
-                    )
+                if previous == Topic.DATA:
+                    break
             return Reply("Ali, hangi işi kastettiğini söyler misin?")
         if self.football is None or self.scheduler is None or owner != self.scheduler.owner():
             return Reply("Ali, futbol araştırması kayıtlarına bu oturumdan erişemiyorum.")
+        if subject in {Topic.FOOTBALL, Topic.MATCH_COUNT}:
+            daily = self.football.daily_research
+            for workflow in ("football_daily_research", "football_prospective_test"):
+                found = self.scheduler.latest_report(workflow, owner)
+                saved = daily.saved_report(found, context.now) if found else None
+                if found is None or saved is None:
+                    continue
+                if subject == Topic.MATCH_COUNT:
+                    count = len(saved.rows)
+                    prepared = sum(bool(row.probabilities) for row in saved.rows)
+                    qualifier = "maç öncesi denemede " if saved.mode == "prospective_test" else ""
+                    return Reply(
+                        f"Ali, bugün {qualifier}{count} maç bağımsız kontrolden geçti. "
+                        f"{prepared} maç için olasılık hesabı kaydedildi.",
+                        found.id,
+                        required_capability=capability,
+                    )
+                pages = daily.present_saved(saved)
+                return Reply(
+                    pages[0],
+                    found.id,
+                    required_capability=capability,
+                    continuation=tuple(pages[1:]),
+                )
+            return Reply("Ali, bugüne ait denetlenmiş maç raporu bulamadım.")
         workflow = {
             Topic.CORNERS: "football_advanced_counts",
             Topic.DATA: "football_pitch_acquisition",
-            Topic.FOOTBALL: "football_daily_research",
         }[subject]
         report = self.scheduler.latest_report(workflow, owner)
         if report is None:
             return Reply("Ali, bu konu için henüz doğrulanmış bir uzman raporu yok.")
-        if subject == Topic.FOOTBALL:
-            pages = self.football_messages(workflow, report.output)
-            return Reply(
-                pages[0], report.id, required_capability=capability, continuation=tuple(pages[1:])
-            )
         if subject == Topic.CORNERS:
+            stored = self.football.daily_research.store.latest("advanced_count_evaluation")
+            results = stored[0].get("results") if stored else None
+            corners = results.get("corners") if isinstance(results, dict) else None
+            tests = corners.get("test") if isinstance(corners, dict) else None
+            evaluation = (
+                f"Geçmişten ayrılmış {tests} maçta denendi. "
+                if isinstance(tests, int)
+                else "Geçmiş maçlar üzerinde deney kaydı var. "
+            )
             return Reply(
-                "Ali, kornerler için tarihsel bir değerlendirme kaydı var. "
-                "Günlük maç raporlarında yayımlanan gol modeli korner olasılığı üretmiyor.",
+                "Ali, korner çalışması araştırma aşamasında. "
+                + evaluation
+                + "Günlük maçlar için korner olasılığı yayımlanmıyor.",
                 required_capability=capability,
             )
         usage = self.football.repository.usage().get("pitchapi")
-        quota = f" Bugünkü kayıtlı PitchAPI isteği: {usage}." if usage is not None else ""
+        quota = (
+            f" Bugün {usage:,} PitchAPI isteği kullanıldı.".replace(",", ".")
+            if usage is not None
+            else ""
+        )
+        data = report.output or {}
+        observed = data.get("observed")
+        batch = f" Bu partide {observed} veri kaydı işlendi." if isinstance(observed, int) else ""
         stamp = report.updated_at.astimezone(ZoneInfo("Europe/Istanbul")).strftime("%d.%m %H:%M")
         return Reply(
             f"Ali, son başarılı maç verisi toplama işi {stamp} İstanbul saatinde tamamlandı."
+            + batch
             + quota,
             report.id,
             required_capability=capability,

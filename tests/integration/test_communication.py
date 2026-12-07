@@ -618,3 +618,25 @@ def test_follow_up_survives_restart_and_projects_once(settings, service, harness
     finally:
         worker.stop.set()
         thread.join(10)
+
+
+def test_portable_turkish_questions_use_verified_records_without_a_model(service, harness):
+    _, _, _, provider, _ = harness
+    for question in (
+        "Selam nasılsın",
+        "Bugün ne yaptınız?",
+        "Sistemde sorun var mı?",
+        "Kaç maça baktın bugün",
+        "Hangi yapay zeka modelimiz çalışıyor",
+    ):
+        say(harness, question)
+    engine = communication(service, harness, ready=lambda: True)
+    with engine.start():
+        drain(engine)
+    replies = [item.content.text for item in provider.delivered]
+    assert len(replies) == 5
+    assert replies[0].startswith("Selam Ali")
+    assert "bugün 0 iş tamamlandı" in replies[1]
+    assert "veritabanı erişilebilir" in replies[2]
+    assert "futbol araştırması kayıtlarına" in replies[3]
+    assert "model yönlendiricisi" in replies[4]
