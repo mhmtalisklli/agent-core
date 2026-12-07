@@ -96,18 +96,46 @@ class FootballRepository:
                 for row in db.scalars(self.current(ObservationRow.identity.in_(identities)))
             }
             for key, item in zip(identities, fixtures, strict=True):
-                excluded = {"source": {"retrieved_at", "published_at"}}
+                old = current.get(key)
+                previous = Fixture.model_validate(old.payload) if old is not None else None
+                if (
+                    previous
+                    and previous.corroboration
+                    and not item.corroboration
+                    and item.source_date == previous.source_date
+                    and item.kickoff is None
+                    and item.source.provider == previous.source.provider
+                ):
+                    item = item.model_copy(
+                        update={
+                            "kickoff": previous.kickoff,
+                            "corroboration": previous.corroboration,
+                            "result": item.result or previous.result,
+                            "status": "finished" if item.result or previous.result else item.status,
+                        }
+                    )
+                observed = max(
+                    item.source.retrieved_at,
+                    item.corroboration.retrieved_at
+                    if item.corroboration
+                    else item.source.retrieved_at,
+                )
+                excluded = {
+                    "source": {"retrieved_at", "published_at"},
+                    "corroboration": {"retrieved_at", "published_at"},
+                }
                 serialized = item.model_dump_json(exclude=excluded, exclude_none=False)
                 if item.stage is None:
                     serialized = serialized.replace(',"stage":null', "", 1)
+                for field in ("regulation", "extra_time", "penalties", "corroboration"):
+                    serialized = serialized.replace(f',"{field}":null', "", 1)
                 digest = sha256(serialized.encode()).hexdigest()
-                old = current.get(key)
                 if old and old.fingerprint == digest:
                     unchanged += 1
                     continue
                 if old and old.provider != item.source.provider:
                     raise ProviderFault("conflicting_provider_mapping")
-                if old and item.source.retrieved_at < old.observed_at:
+                if old and observed < old.observed_at:
                     raise ProviderFault("out_of_order_observation")
                 inserted += old is None
                 changed += old is not None
@@ -118,7 +146,7 @@ class FootballRepository:
                         competition=item.competition,
                         season=item.season,
                         provider=item.source.provider,
-                        observed_at=item.source.retrieved_at,
+                        observed_at=observed,
                         fingerprint=digest,
                         payload=item.model_dump(mode="json"),
                     )

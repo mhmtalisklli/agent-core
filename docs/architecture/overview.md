@@ -73,3 +73,5 @@ workflow workers. [Platform events](../platform/events.md) are projected by the 
 through the durable outbox.
 
 The [football domain](../football/architecture.md) connects through versioned agent and workflow registrations.
+
+Football research uses [append-only evidence and independent audits](../football/research/predictions.md).

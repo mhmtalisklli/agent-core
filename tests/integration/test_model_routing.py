@@ -64,7 +64,10 @@ def test_router_repairs_once_and_keeps_unknown_usage(settings, service):
     registry = ProviderRegistry()
     registry.providers["mock"] = Fake()
     owner = uuid4()
-    router = ModelRouter(settings, service.sessions, catalog(), registry)
+    ample = settings.model_copy(
+        update={"model_daily_tokens": 10_000_000, "model_monthly_tokens": 20_000_000}
+    )
+    router = ModelRouter(ample, service.sessions, catalog(), registry)
     result = asyncio.run(router.interpret(owner, request(), Intent.model_validate))
     assert result.kind == "status" and calls == 2
     with service.sessions.begin() as session:

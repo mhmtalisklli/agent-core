@@ -183,3 +183,5 @@ evaluation set. See [TASK-007](docs/tasks/TASK-007.md) for commands and provider
 TASK-008 adds [durable scheduling and platform specialists](docs/tasks/TASK-008.md).
 
 TASK-009 adds the [auditable football domain](docs/tasks/TASK-009.md).
+
+TASK-010 adds [statistical football research and immutable predictions](docs/tasks/TASK-010.md).

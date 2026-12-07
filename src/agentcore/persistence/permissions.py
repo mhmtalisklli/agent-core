@@ -70,3 +70,4 @@ def grant_runtime_permissions(
     connection.execute(
         sql.SQL("GRANT SELECT, INSERT, UPDATE ON football.request_usage TO {}").format(target)
     )
+    connection.execute(sql.SQL("GRANT SELECT, INSERT ON football.research TO {}").format(target))

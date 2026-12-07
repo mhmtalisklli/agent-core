@@ -1,0 +1,284 @@
+{
+  "dataset_sha256": "d8338eacb19dac3077e3358711c3c0429b6cdc4c6fe54f67765552c9a2b7b4ed",
+  "mode": "arşiv simülasyonu",
+  "version": "football-baselines-v1",
+  "elapsed_ms": 3288,
+  "population": 13265,
+  "training": 7164,
+  "validation": 2353,
+  "test": 2436,
+  "excluded": 1312,
+  "models": {
+    "elo": {
+      "accuracy": 0.517241,
+      "brier": 0.595431,
+      "log_loss": 1.001757,
+      "ece": 0.048846
+    },
+    "equal": {
+      "accuracy": 0.502874,
+      "brier": 0.608691,
+      "log_loss": 1.019447,
+      "ece": 0.042792
+    },
+    "poisson": {
+      "accuracy": 0.477833,
+      "brier": 0.62339,
+      "log_loss": 1.039158,
+      "ece": 0.039428
+    },
+    "logistic": {
+      "accuracy": 0.495074,
+      "brier": 0.607209,
+      "log_loss": 1.014558,
+      "ece": 0.0466
+    },
+    "frequency": {
+      "accuracy": 0.435961,
+      "brier": 0.649522,
+      "log_loss": 1.073587,
+      "ece": 0.020838
+    },
+    "validation": {
+      "accuracy": 0.501232,
+      "brier": 0.608211,
+      "log_loss": 1.018765,
+      "ece": 0.044002
+    },
+    "dixon_coles": {
+      "accuracy": 0.477833,
+      "brier": 0.62307,
+      "log_loss": 1.038411,
+      "ece": 0.039155
+    }
+  },
+  "competitions": [
+    {
+      "competition": "eng_pl",
+      "population": 1900,
+      "observed_labels": 1900,
+      "train": 1065,
+      "validation": 391,
+      "test": 376,
+      "excluded": 68,
+      "windows": {
+        "test": [
+          "2025-08-15",
+          "2026-05-24"
+        ],
+        "train": [
+          "2021-09-17",
+          "2024-05-11"
+        ],
+        "validation": [
+          "2024-05-12",
+          "2025-05-25"
+        ]
+      },
+      "reason": null
+    },
+    {
+      "competition": "tur_sl",
+      "population": 648,
+      "observed_labels": 437,
+      "train": 230,
+      "validation": 77,
+      "test": 77,
+      "excluded": 264,
+      "windows": {
+        "test": [
+          "2025-08-24",
+          "2025-11-03"
+        ],
+        "train": [
+          "2024-09-15",
+          "2025-04-11"
+        ],
+        "validation": [
+          "2025-04-12",
+          "2025-08-18"
+        ]
+      },
+      "reason": null
+    },
+    {
+      "competition": "esp_ll",
+      "population": 1900,
+      "observed_labels": 1890,
+      "train": 1098,
+      "validation": 360,
+      "test": 363,
+      "excluded": 79,
+      "windows": {
+        "test": [
+          "2025-08-24",
+          "2026-05-24"
+        ],
+        "train": [
+          "2021-09-18",
+          "2024-08-26"
+        ],
+        "validation": [
+          "2024-08-27",
+          "2025-08-23"
+        ]
+      },
+      "reason": null
+    },
+    {
+      "competition": "deu_bl",
+      "population": 1530,
+      "observed_labels": 1530,
+      "train": 878,
+      "validation": 292,
+      "test": 294,
+      "excluded": 66,
+      "windows": {
+        "test": [
+          "2025-08-30",
+          "2026-05-16"
+        ],
+        "train": [
+          "2021-09-18",
+          "2024-09-01"
+        ],
+        "validation": [
+          "2024-09-13",
+          "2025-08-24"
+        ]
+      },
+      "reason": null
+    },
+    {
+      "competition": "ita_sa",
+      "population": 1900,
+      "observed_labels": 1890,
+      "train": 1112,
+      "validation": 342,
+      "test": 362,
+      "excluded": 84,
+      "windows": {
+        "test": [
+          "2025-08-31",
+          "2026-05-24"
+        ],
+        "train": [
+          "2021-09-21",
+          "2024-09-16"
+        ],
+        "validation": [
+          "2024-09-20",
+          "2025-08-30"
+        ]
+      },
+      "reason": null
+    },
+    {
+      "competition": "fra_l1",
+      "population": 1678,
+      "observed_labels": 1677,
+      "train": 996,
+      "validation": 297,
+      "test": 300,
+      "excluded": 85,
+      "windows": {
+        "test": [
+          "2025-08-16",
+          "2026-05-17"
+        ],
+        "train": [
+          "2021-09-12",
+          "2024-08-23"
+        ],
+        "validation": [
+          "2024-08-24",
+          "2025-08-15"
+        ]
+      },
+      "reason": null
+    },
+    {
+      "competition": "nld_ed",
+      "population": 1530,
+      "observed_labels": 1529,
+      "train": 862,
+      "validation": 278,
+      "test": 301,
+      "excluded": 89,
+      "windows": {
+        "test": [
+          "2025-08-08",
+          "2026-05-17"
+        ],
+        "train": [
+          "2021-09-17",
+          "2024-08-30"
+        ],
+        "validation": [
+          "2024-08-31",
+          "2025-05-18"
+        ]
+      },
+      "reason": null
+    },
+    {
+      "competition": "prt_pl",
+      "population": 1530,
+      "observed_labels": 1530,
+      "train": 845,
+      "validation": 291,
+      "test": 309,
+      "excluded": 85,
+      "windows": {
+        "test": [
+          "2025-05-17",
+          "2026-05-16"
+        ],
+        "train": [
+          "2021-09-11",
+          "2024-08-09"
+        ],
+        "validation": [
+          "2024-08-10",
+          "2025-05-16"
+        ]
+      },
+      "reason": null
+    },
+    {
+      "competition": "uefa_cl",
+      "population": 378,
+      "observed_labels": 288,
+      "train": 78,
+      "validation": 25,
+      "test": 54,
+      "excluded": 221,
+      "windows": {
+        "test": [
+          "2025-12-09",
+          "2026-01-28"
+        ],
+        "train": [
+          "2024-11-26",
+          "2025-10-21"
+        ],
+        "validation": [
+          "2025-10-22",
+          "2025-11-26"
+        ]
+      },
+      "reason": null
+    },
+    {
+      "competition": "uefa_el",
+      "population": 271,
+      "observed_labels": 0,
+      "train": 0,
+      "validation": 0,
+      "test": 0,
+      "excluded": 271,
+      "windows": {},
+      "reason": "insufficient_chronological_support"
+    }
+  ]
+}

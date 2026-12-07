@@ -1,5 +1,6 @@
 current_season = "2026-27"
 history_season = "2025-26"
+archive_seasons = ["2021-22", "2022-23", "2023-24", "2024-25", "2025-26"]
 provider = "openfootball"
 
 [[competitions]]

@@ -35,7 +35,7 @@ cron = "30 7 * * *"
 [[schedules]]
 id = "football_digest"
 workflow = "football_digest"
-cron = "30 8 * * 5"
+cron = "15 10 * * 5"
 
 notify_on_success = true
 
@@ -51,3 +51,61 @@ id = "football_europa_archive"
 workflow = "football_history"
 manual_only = true
 input = { season = "2024-25", competition = "uefa_el" }
+
+[[schedules]]
+id = "football_feature_engineering"
+workflow = "football_feature_engineering"
+cron = "45 9 * * *"
+max_duration_seconds = 240
+notify_on_success = false
+
+[[schedules]]
+id = "football_prediction"
+workflow = "football_prediction"
+cron = "15 10 * * *"
+max_duration_seconds = 240
+notify_on_success = false
+
+[[schedules]]
+id = "football_prediction_audit"
+workflow = "football_prediction_audit"
+cron = "45 10 * * *"
+max_duration_seconds = 240
+notify_on_success = false
+
+[[schedules]]
+id = "football_backtesting"
+workflow = "football_backtesting"
+cron = "15 11 * * 1"
+max_duration_seconds = 240
+notify_on_success = true
+
+[[schedules]]
+id = "football_history_2021_22"
+workflow = "football_history"
+manual_only = true
+input = { season = "2021-22" }
+
+[[schedules]]
+id = "football_history_2022_23"
+workflow = "football_history"
+manual_only = true
+input = { season = "2022-23" }
+
+[[schedules]]
+id = "football_history_2023_24"
+workflow = "football_history"
+manual_only = true
+input = { season = "2023-24" }
+
+[[schedules]]
+id = "football_history_2024_25"
+workflow = "football_history"
+manual_only = true
+input = { season = "2024-25" }
+
+[[schedules]]
+id = "football_champions_archive"
+workflow = "football_history"
+manual_only = true
+input = { season = "2024-25", competition = "uefa_cl" }

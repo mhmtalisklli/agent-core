@@ -30,6 +30,13 @@ class CommandName(StrEnum):
     MODELRESEARCH = "modelresearch"
     EVALUATE = "evaluate"
     EVALUATIONRESULTS = "evaluationresults"
+    FOOTBALLCOVERAGE = "footballcoverage"
+    FOOTBALLMODELS = "footballmodels"
+    MODELTRAIN = "modeltrain"
+    BACKTEST = "backtest"
+    BACKTESTRESULTS = "backtestresults"
+    FOOTBALLRESEARCH = "footballresearch"
+    PREDICTIONAUDIT = "predictionaudit"
     FOOTBALL = "football"
     LEAGUES = "leagues"
     FIXTURES = "fixtures"
@@ -74,6 +81,13 @@ CAPABILITIES = {
     CommandName.MODELRESEARCH: Capability.SUBMIT,
     CommandName.EVALUATE: Capability.SUBMIT,
     CommandName.EVALUATIONRESULTS: Capability.USAGE,
+    CommandName.FOOTBALLCOVERAGE: Capability.RUNS,
+    CommandName.FOOTBALLMODELS: Capability.RUNS,
+    CommandName.MODELTRAIN: Capability.SUBMIT,
+    CommandName.BACKTEST: Capability.SUBMIT,
+    CommandName.BACKTESTRESULTS: Capability.RUNS,
+    CommandName.FOOTBALLRESEARCH: Capability.RUNS,
+    CommandName.PREDICTIONAUDIT: Capability.SUBMIT,
     CommandName.FOOTBALL: Capability.RUNS,
     CommandName.LEAGUES: Capability.RUNS,
     CommandName.FIXTURES: Capability.RUNS,
@@ -132,6 +146,12 @@ def parse(message: str) -> Command | None:
             if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", arguments):
                 raise InvalidCommand("Geçerli bir zamanlama adı belirtin.")
             return Command(name=command, schedule=arguments)
+        if command in {CommandName.MODELTRAIN, CommandName.BACKTEST}:
+            if not re.fullmatch(
+                r"[a-z][a-z0-9_]{0,31} \d{4}-\d{2}-\d{2} \d{4}-\d{2}-\d{2}", arguments
+            ):
+                raise InvalidCommand("Bir organizasyon ve iki YYYY-AA-GG tarihi girin.")
+            return Command(name=command, argument=arguments)
         if command in {
             CommandName.TEAM,
             CommandName.FIXTURES,

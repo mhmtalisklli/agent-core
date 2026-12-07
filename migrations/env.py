@@ -3,11 +3,13 @@ from sqlalchemy import create_engine, pool
 
 from agentcore.communication import models as communication_models
 from agentcore.domains.football import repositories as football_repositories
+from agentcore.domains.football.research.store import ResearchRow
 from agentcore.settings import Settings
 
 settings = Settings()
 metadata = football_repositories.Base.metadata
 assert metadata is communication_models.Base.metadata
+assert ResearchRow.metadata is metadata
 
 
 def include_name(name, type_, parent_names):

@@ -19,6 +19,7 @@ from psycopg.conninfo import conninfo_to_dict
 from agentcore.communication.contracts import Capability, OperatorBinding, OperatorIdentity
 from agentcore.communication.engine import CommunicationEngine, provision_operator
 from agentcore.communication.repository import CommunicationRepository
+from agentcore.domains.football.enrichment import enrich as enrich_football
 from agentcore.local.control import (
     Control,
     private_directory,
@@ -396,19 +397,39 @@ def main() -> None:
     )
     football = commands.add_parser("football").add_subparsers(dest="action", required=True)
     football.add_parser("key").add_argument("provider", choices=["football_data", "api_football"])
+    football_enrich = football.add_parser("enrich")
+    football_enrich.add_argument("provider", choices=["football_data", "api_football"])
+    football_enrich.add_argument("competition")
+    football_enrich.add_argument("--owner-free", action="store_true", required=True)
     platform = commands.add_parser("schedule")
     platform.add_argument("action", choices=["list", "run", "pause", "resume"])
     platform.add_argument("name", nargs="?")
     arguments = parser.parse_args()
     command = arguments.command
     if command == "football":
-        if not sys.stdin.isatty():
-            raise SystemExit("Football credentials require a local interactive terminal")
-        key = getpass.getpass(f"{arguments.provider} token: ").strip()
-        if not 16 <= len(key) <= 512 or not key.isascii() or any(c.isspace() for c in key):
-            raise SystemExit("Invalid token format")
-        replace_private(RUNTIME / "football-keys" / arguments.provider, key.encode("ascii"))
-        print("Key stored locally. Free-account approval and source configuration are required.")
+        if arguments.action == "enrich":
+            settings = local_settings()
+            database = database_for(settings)
+            try:
+                service = football_for(settings, database)
+                if not service or arguments.competition not in service.enabled:
+                    raise ValueError("Competition not provisioned")
+                report = asyncio.run(
+                    enrich_football(service, arguments.provider, arguments.competition)
+                )
+                print(json.dumps(report, ensure_ascii=False))
+            finally:
+                database.dispose()
+        else:
+            if not sys.stdin.isatty():
+                raise SystemExit("Football credentials require a local interactive terminal")
+            key = getpass.getpass(f"{arguments.provider} token: ").strip()
+            if not 16 <= len(key) <= 512 or not key.isascii() or any(c.isspace() for c in key):
+                raise SystemExit("Invalid token format")
+            replace_private(RUNTIME / "football-keys" / arguments.provider, key.encode("ascii"))
+            print(
+                "Key stored locally. Free-account approval and source configuration are required."
+            )
     elif command == "schedule":
         settings = local_settings()
         if not settings.scheduler_enabled:

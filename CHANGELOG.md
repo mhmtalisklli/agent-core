@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add authenticated football enrichment, chronological baseline comparisons and immutable research forecasts.
+
 - Add an opt-in football domain, versioned observations and owner-verified synthetic model evaluation.
 
 - Add a durable scheduler, platform specialist workflows and owner-scoped event notifications.

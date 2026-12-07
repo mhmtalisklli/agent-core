@@ -381,11 +381,20 @@ def model_router(settings: Settings, engine: Engine) -> ModelRouter | None:
             for candidate in candidates
         ):
             raise ValueError("Cloud evaluation candidate is not in the reviewed free catalog")
+        routes = {**catalog.routes, "cloud_evaluation": tuple(item.id for item in candidates)}
+        if settings.football_public_analysis:
+            candidates = tuple(
+                item.model_copy(update={"agents": item.agents | {"football_analysis"}})
+                for item in candidates
+            )
+            routes["football_analysis"] = tuple(item.id for item in candidates)
         catalog = ModelCatalog(
             models=(*catalog.models, *candidates),
-            routes={**catalog.routes, "cloud_evaluation": tuple(item.id for item in candidates)},
+            routes=routes,
             strategy="LOCAL_FIRST",
-            external_policy="synthetic_only",
+            external_policy="synthetic_and_approved_public"
+            if settings.football_public_analysis
+            else "synthetic_only",
             fallback_enabled=catalog.fallback_enabled,
         )
     return ModelRouter(settings, sessionmaker(engine), catalog, ProviderRegistry())

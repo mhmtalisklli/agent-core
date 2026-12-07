@@ -42,6 +42,9 @@ class MatchResult(Contract):
     home: StrictInt = Field(ge=0, le=99)
     away: StrictInt = Field(ge=0, le=99)
     half_time: tuple[StrictInt, StrictInt] | None = None
+    regulation: tuple[StrictInt, StrictInt] | None = None
+    extra_time: tuple[StrictInt, StrictInt] | None = None
+    penalties: tuple[StrictInt, StrictInt] | None = None
 
 
 class MatchStatistics(Contract):
@@ -62,10 +65,13 @@ class Fixture(Contract):
     source_date: date
     stage: str | None = None
     kickoff: AwareDatetime | None = None
-    status: Literal["listed", "scheduled", "finished", "postponed", "cancelled", "unknown"]
+    status: Literal[
+        "listed", "scheduled", "finished", "postponed", "cancelled", "abandoned", "unknown"
+    ]
     result: MatchResult | None = None
     statistics: MatchStatistics | None = None
     source: SourceObservation
+    corroboration: SourceObservation | None = None
 
 
 class TeamForm(Contract):

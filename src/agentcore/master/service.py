@@ -18,6 +18,8 @@ from agentcore.communication.contracts import (
     OperatorIdentity,
 )
 from agentcore.contracts import ApprovalDecision, RunStatus, StartRun
+from agentcore.domains.football.research.models import MODEL_VERSION, NAMES
+from agentcore.domains.football.research.service import Request as ResearchRequest
 from agentcore.domains.football.services import FootballService
 from agentcore.master.commands import CAPABILITIES, Command, CommandName, InvalidCommand, parse
 from agentcore.master.delegation import prepare
@@ -71,6 +73,19 @@ SCHEDULE_COMMANDS = frozenset(
         CommandName.MODELRESEARCH,
         CommandName.EVALUATE,
         CommandName.EVALUATIONRESULTS,
+    }
+)
+
+
+RESEARCH_COMMANDS = frozenset(
+    {
+        CommandName.FOOTBALLCOVERAGE,
+        CommandName.FOOTBALLMODELS,
+        CommandName.MODELTRAIN,
+        CommandName.BACKTEST,
+        CommandName.BACKTESTRESULTS,
+        CommandName.FOOTBALLRESEARCH,
+        CommandName.PREDICTIONAUDIT,
     }
 )
 
@@ -224,6 +239,61 @@ class MasterAgent:
         except (ValueError, OSError, NotFound, Conflict):
             return ()
 
+    def _research(self, context: CommandContext, command: Command) -> Reply:
+        football = self.football
+        if football is None or self.scheduler is None:
+            return Reply("Futbol araştırması etkin değil.")
+        owner = context.operator.id
+        if self.scheduler.owner() != owner:
+            return Reply("Futbol araştırması için yetkiniz yok.")
+        name = command.name
+        if name == CommandName.FOOTBALLMODELS:
+            return Reply(f"{MODEL_VERSION} · " + ", ".join(NAMES))
+        if name == CommandName.FOOTBALLCOVERAGE:
+            rows = football.research.rows(ResearchRequest())
+            return Reply(
+                "\n".join(
+                    f"{key} · sezon {len({row.season for row in fixtures})} · kayıt {len(fixtures)}"
+                    f" · sonuç {sum(row.result is not None for row in fixtures)}"
+                    for key, fixtures in rows.items()
+                )
+            )
+        if name in {CommandName.BACKTESTRESULTS, CommandName.FOOTBALLRESEARCH}:
+            report = football.research.store.latest("evaluation")
+            if not report:
+                return Reply("Doğrulanmış araştırma raporu henüz yok.")
+            lines = report[0].get("lines")
+            return Reply("\n".join(str(line) for line in lines) if isinstance(lines, list) else "")
+        if name == CommandName.PREDICTIONAUDIT:
+            result = self.scheduler.control(
+                "football_prediction_audit", "run", owner, context.inbox_id
+            )
+            return Reply(f"Denetim kuyruğa alındı: {result}", UUID(result))
+        try:
+            key, start, end = command.argument.split()
+            data = ResearchRequest.model_validate({"competition": key, "start": start, "end": end})
+            if key not in football.research.competitions:
+                raise ValueError
+        except ValueError:
+            return Reply("Geçerli bir organizasyon ve kronolojik tarih aralığı belirtin.")
+        workflow = (
+            "football_statistical_modeling"
+            if name == CommandName.MODELTRAIN
+            else "football_backtesting"
+        )
+        run = self.runs.submit(
+            StartRun(
+                workflow_id=workflow,
+                input=data.model_dump(mode="json"),
+                idempotency_key=f"communication:{context.inbox_id}",
+            ),
+            actor=str(owner),
+            owner_id=owner,
+            origin_ref=context.inbox_id,
+            correlation_id=context.correlation_id,
+        )
+        return Reply(f"Araştırma kuyruğa alındı: {run.id}", run.id)
+
     def _football(self, context: CommandContext, command: Command) -> Reply:
         if not self.football or not self.scheduler:
             return Reply("Futbol alanı etkin değil.")
@@ -364,6 +434,8 @@ class MasterAgent:
         required = CAPABILITIES.get(name)
         if required is not None and required not in caps:
             return Reply("Bu işlem için yetkiniz yok.")
+        if name in RESEARCH_COMMANDS:
+            return self._research(context, command)
         if name in FOOTBALL_COMMANDS:
             return self._football(context, command)
         if name in SCHEDULE_COMMANDS:

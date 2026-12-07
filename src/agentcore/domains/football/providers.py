@@ -76,12 +76,19 @@ def team(name: str) -> Team:
     return Team(id=identity, name=normalized)
 
 
-def score(values: Any, half: Any = None) -> MatchResult | None:
+def score(values: Any, half: Any = None, **details: Any) -> MatchResult | None:
     if values is None or values == [None, None]:
         return None
     if not isinstance(values, list | tuple) or len(values) != 2:
         raise ProviderFault("invalid_score")
-    return MatchResult(home=values[0], away=values[1], half_time=half)
+    return MatchResult(home=values[0], away=values[1], half_time=half, **details)
+
+
+def score_pair(value: Any) -> tuple[int, int] | None:
+    if not isinstance(value, dict):
+        return None
+    home, away = value.get("home"), value.get("away")
+    return (home, away) if type(home) is int and type(away) is int else None
 
 
 class HTTPFootballProvider:
@@ -96,6 +103,7 @@ class HTTPFootballProvider:
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.id, self.budget, self.approved, self.transport = provider, budget, approved, transport
+        self.quota: dict[str, int] = {}
 
     async def _get(
         self, path: str, params: dict[str, str], *, as_text: bool = False
@@ -131,6 +139,13 @@ class HTTPFootballProvider:
                         + path,
                         params=params,
                     ) as result:
+                        for label in (
+                            "x-requests-available-minute",
+                            "x-ratelimit-requests-remaining",
+                        ):
+                            header = result.headers.get(label, "")
+                            if header.isdecimal() and len(header) <= 6:
+                                self.quota[label] = int(header)
                         if result.status_code == 429:
                             raise ProviderFault("rate_limited")
                         if result.status_code in {401, 403}:
@@ -165,6 +180,7 @@ class HTTPFootballProvider:
                 raise ProviderFault("invalid_season")
             path = {
                 ("tur_sl", "2026-27"): "/europe/master/turkey/2026-27_tr1.txt",
+                ("uefa_cl", "2024-25"): "/champions-league/master/2024-25/cl.txt",
                 ("uefa_cl", "2025-26"): "/champions-league/master/2025-26/cl.txt",
                 ("uefa_el", "2025-26"): "/champions-league/master/2025-26/elq.txt",
                 ("uefa_el", "2024-25"): "/champions-league/master/2024-25/el.txt",
@@ -220,6 +236,7 @@ class HTTPFootballProvider:
         status = "unknown"
         match = None
         published = None
+        stage = None
         if self.id == "openfootball":
             home, away = team(row["team1"]), team(row["team2"])
             source_id = f"{home.id}:{away.id}"
@@ -234,6 +251,7 @@ class HTTPFootballProvider:
         elif self.id == "football_data":
             home, away = team(row["homeTeam"]["name"]), team(row["awayTeam"]["name"])
             source_id = str(row["id"])
+            stage = row.get("stage") if competition.id.startswith("uefa_") else None
             kickoff = datetime.fromisoformat(row["utcDate"])
             day = kickoff.date()
             status = {
@@ -242,27 +260,52 @@ class HTTPFootballProvider:
                 "TIMED": "scheduled",
                 "POSTPONED": "postponed",
                 "CANCELLED": "cancelled",
+                "ABANDONED": "abandoned",
             }.get(row["status"], "unknown")
             if status == "finished":
-                full = row["score"]["fullTime"]
-                match = score([full["home"], full["away"]])
+                figures = row["score"]
+                full = score_pair(figures.get("fullTime"))
+                regular = score_pair(figures.get("regularTime"))
+                if figures.get("duration") == "REGULAR":
+                    regular = full
+                match = score(
+                    full,
+                    score_pair(figures.get("halfTime")),
+                    regulation=regular,
+                    extra_time=score_pair(figures.get("extraTime")),
+                    penalties=score_pair(figures.get("penalties")),
+                )
             if row.get("lastUpdated"):
                 published = datetime.fromisoformat(row["lastUpdated"])
         else:
             fixture = row["fixture"]
             home, away = team(row["teams"]["home"]["name"]), team(row["teams"]["away"]["name"])
             source_id = str(fixture["id"])
+            stage = (
+                row.get("league", {}).get("round") if competition.id.startswith("uefa_") else None
+            )
             kickoff = datetime.fromisoformat(fixture["date"])
             day = kickoff.date()
             status = {
                 "FT": "finished",
+                "AET": "finished",
+                "PEN": "finished",
+                "ABD": "abandoned",
                 "NS": "scheduled",
                 "PST": "postponed",
                 "CANC": "cancelled",
             }.get(fixture["status"]["short"], "unknown")
             if status == "finished":
-                goals = row["goals"]
-                match = score([goals["home"], goals["away"]])
+                goals = score_pair(row["goals"])
+                figures = row.get("score", {})
+                match = score(
+                    goals,
+                    score_pair(figures.get("halftime")),
+                    regulation=score_pair(figures.get("fulltime"))
+                    or (goals if fixture["status"]["short"] == "FT" else None),
+                    extra_time=score_pair(figures.get("extratime")),
+                    penalties=score_pair(figures.get("penalty")),
+                )
         return Fixture.model_validate(
             {
                 "competition": competition.id,
@@ -272,6 +315,7 @@ class HTTPFootballProvider:
                 "source_date": day,
                 "kickoff": kickoff,
                 "status": status,
+                "stage": stage,
                 "result": match,
                 "source": SourceObservation(
                     provider=self.id,

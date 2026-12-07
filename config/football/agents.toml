@@ -51,3 +51,66 @@ input_schema = "football.input@1"
 output_schema = "football.report@1"
 permissions = ['football:audit']
 policy = { timeout_seconds = 28, max_attempts = 1 }
+
+[[agents]]
+id = "football_feature_engineering"
+version = "1.0.0"
+implementation = "football_feature_engineering"
+input_schema = "football.research.input@1"
+output_schema = "football.research.report@1"
+permissions = ["football:research"]
+policy = { timeout_seconds = 60, max_attempts = 1 }
+
+[[agents]]
+id = "football_statistical_modeling"
+version = "1.0.0"
+implementation = "football_statistical_modeling"
+input_schema = "football.research.input@1"
+output_schema = "football.research.report@1"
+permissions = ["football:research"]
+policy = { timeout_seconds = 60, max_attempts = 1 }
+
+[[agents]]
+id = "football_prediction"
+version = "1.0.0"
+implementation = "football_prediction"
+input_schema = "football.research.input@1"
+output_schema = "football.research.report@1"
+permissions = ["football:prediction"]
+policy = { timeout_seconds = 60, max_attempts = 1 }
+
+[[agents]]
+id = "football_ensemble"
+version = "1.0.0"
+implementation = "football_ensemble"
+input_schema = "football.research.input@1"
+output_schema = "football.research.report@1"
+permissions = ["football:research"]
+policy = { timeout_seconds = 60, max_attempts = 1 }
+
+[[agents]]
+id = "football_analysis"
+version = "1.0.0"
+implementation = "football_analysis"
+input_schema = "football.research.input@1"
+output_schema = "football.research.report@1"
+permissions = ["football:research", "football:public-analysis"]
+policy = { timeout_seconds = 60, max_attempts = 1 }
+
+[[agents]]
+id = "football_prediction_audit"
+version = "1.0.0"
+implementation = "football_prediction_audit"
+input_schema = "football.research.input@1"
+output_schema = "football.research.report@1"
+permissions = ["football:research"]
+policy = { timeout_seconds = 60, max_attempts = 1 }
+
+[[agents]]
+id = "football_backtesting"
+version = "1.0.0"
+implementation = "football_backtesting"
+input_schema = "football.research.input@1"
+output_schema = "football.research.report@1"
+permissions = ["football:research"]
+policy = { timeout_seconds = 60, max_attempts = 1 }

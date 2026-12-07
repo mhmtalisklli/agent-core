@@ -21,6 +21,7 @@ from agentcore.domains.football.providers import (
     team,
 )
 from agentcore.domains.football.repositories import FootballRepository
+from agentcore.domains.football.research.service import Research
 
 
 class FootballService:
@@ -40,6 +41,11 @@ class FootballService:
             raise ValueError("Configure one to ten unique reviewed competitions")
         self.current: str = configuration["current_season"]
         self.history: str = configuration["history_season"]
+        self.archive_seasons: frozenset[str] = frozenset(
+            configuration.get("archive_seasons", [self.history])
+        )
+        self.research = Research(repository, tuple(item.id for item in self.competitions))
+        self.research.current_season = self.current
         self.provider = provider or HTTPFootballProvider(
             configuration["provider"],
             repository,
@@ -48,7 +54,7 @@ class FootballService:
 
     async def sync(self, context: AgentContext, data: FootballInput) -> IngestionReport:
         season = data.season or self.current
-        if season not in {self.current, self.history, "2024-25"}:
+        if season not in {self.current, *self.archive_seasons}:
             raise ValueError("Season is not provisioned")
         selected = list(self.enabled.values())
         if data.competition:
@@ -59,6 +65,10 @@ class FootballService:
 
         async def fetch(competition: Competition) -> tuple[list[Fixture], str | None]:
             async with gate:
+                if season != self.current and season != self.history:
+                    saved = self.repository.fixtures(competition.id, season)
+                    if saved:
+                        return saved, None
                 try:
                     return await self.provider.fixtures(competition, season), None
                 except ProviderFault as error:
@@ -200,7 +210,7 @@ class FootballService:
             selection = selection if ":" in argument else argument
         if selection and selection not in self.enabled:
             return ["Geçerli bir lig kodu kullanın. /leagues"]
-        if season not in {self.current, self.history, "2024-25"}:
+        if season not in {self.current, *self.archive_seasons}:
             return ["Bu sezon sorguya açık değil."]
         fixtures = self.records(season, selection or None)
         if kind == "results" and selection and not fixtures and season == self.current:
@@ -346,7 +356,7 @@ class FootballService:
         schemas.register("football.input@1", FootballInput)
         schemas.register("football.report@1", IngestionReport)
         tools = ToolRegistry()
-        return {
+        agents = {
             (name, "1.0.0"): typed_agent(
                 FootballInput,
                 tools.register(
@@ -370,3 +380,4 @@ class FootballService:
                 ("football_digest", "football:audit", "read_only", self.digest),
             )
         }
+        return {**agents, **self.research.register(schemas)}

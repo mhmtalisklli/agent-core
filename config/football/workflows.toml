@@ -81,3 +81,87 @@ agent = "football_match_data"
 agent_version = "1.0.0"
 source = "run"
 terminal = true
+
+[[workflows]]
+id = "football_feature_engineering"
+version = "1.0.0"
+entrypoint = "research"
+
+[[workflows.nodes]]
+id = "research"
+agent = "football_feature_engineering"
+agent_version = "1.0.0"
+source = "run"
+terminal = true
+
+[[workflows]]
+id = "football_statistical_modeling"
+version = "1.0.0"
+entrypoint = "research"
+
+[[workflows.nodes]]
+id = "research"
+agent = "football_statistical_modeling"
+agent_version = "1.0.0"
+source = "run"
+terminal = true
+
+[[workflows]]
+id = "football_prediction"
+version = "1.0.0"
+entrypoint = "research"
+
+[[workflows.nodes]]
+id = "research"
+agent = "football_prediction"
+agent_version = "1.0.0"
+source = "run"
+terminal = true
+
+[[workflows]]
+id = "football_ensemble"
+version = "1.0.0"
+entrypoint = "research"
+
+[[workflows.nodes]]
+id = "research"
+agent = "football_ensemble"
+agent_version = "1.0.0"
+source = "run"
+terminal = true
+
+[[workflows]]
+id = "football_analysis"
+version = "1.0.0"
+entrypoint = "research"
+
+[[workflows.nodes]]
+id = "research"
+agent = "football_analysis"
+agent_version = "1.0.0"
+source = "run"
+terminal = true
+
+[[workflows]]
+id = "football_prediction_audit"
+version = "1.0.0"
+entrypoint = "research"
+
+[[workflows.nodes]]
+id = "research"
+agent = "football_prediction_audit"
+agent_version = "1.0.0"
+source = "run"
+terminal = true
+
+[[workflows]]
+id = "football_backtesting"
+version = "1.0.0"
+entrypoint = "research"
+
+[[workflows.nodes]]
+id = "research"
+agent = "football_backtesting"
+agent_version = "1.0.0"
+source = "run"
+terminal = true

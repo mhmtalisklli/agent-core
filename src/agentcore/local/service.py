@@ -82,6 +82,15 @@ def schedule_plans(settings: Settings) -> dict[str, Schedule]:
                 manual_only=True,
                 input={"cloud": True, "candidate": candidate.id, "cases": 3, "token_budget": 15000},
             )
+    if settings.football_enabled and settings.football_public_analysis:
+        for provider in ("gemini", "groq"):
+            key = f"football_analysis_{provider}"
+            plans[key] = Schedule(
+                id=key,
+                workflow="football_analysis",
+                manual_only=True,
+                input={"explainer": provider},
+            )
     return plans
 
 
@@ -281,6 +290,8 @@ def serve(settings: Settings, control: Control) -> None:
         Specialists(settings, database, ready, router) if settings.scheduler_enabled else None
     )
     football = football_for(settings, database)
+    if football and settings.football_public_analysis:
+        football.research.router = router
     runs = runs_for(settings, database, specialists, football)
     worker = Worker(settings, runs)
     thread = Thread(target=worker.run, name="workflow-execution")
