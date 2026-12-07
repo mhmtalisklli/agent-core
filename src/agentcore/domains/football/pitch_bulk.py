@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
-from sqlalchemy import literal_column, select, text
+from sqlalchemy import func, literal_column, select, text
 
 from agentcore.contracts import AgentContext, Payload
 from agentcore.domains.football.alternative_sources import (
@@ -280,6 +280,21 @@ def cached_listings(football: "FootballService") -> dict[tuple[str, str], Payloa
         (str(row.data["competition"]), str(row.data["season"])): row.data
         for row in read_rows(football, "pitch_listing")
     }
+
+
+def statistics_match_count(football: "FootballService") -> int:
+    """Count current-season provider matches with verified match statistics."""
+    with football.repository.sessions() as db:
+        count = db.scalar(
+            select(func.count(ResearchRow.data["match"].astext.distinct())).where(
+                ResearchRow.kind == "pitch_detail",
+                ResearchRow.data["season"].astext == football.current,
+                ResearchRow.data["competition"].astext.in_(football.enabled),
+                ResearchRow.data["field"].astext == "stats",
+                ResearchRow.data["status"].astext == "observed",
+            )
+        )
+    return count or 0
 
 
 def detail_metadata(football: "FootballService") -> list[dict[str, Any]]:

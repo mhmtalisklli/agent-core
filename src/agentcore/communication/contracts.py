@@ -115,6 +115,8 @@ class ActionButton(Contract):
 
 class MessageContent(Contract):
     text: str | None = Field(default=None, min_length=1, max_length=4000)
+    read_scopes: tuple[Capability, ...] = ()
+    read_tools: tuple[str, ...] = ()
     action_id: UUID | None = None
     actions: tuple[ActionButton, ...] = Field(default=(), max_length=2)
     artifacts: tuple[ArtifactReference, ...] = Field(default=(), max_length=4)
@@ -178,6 +180,7 @@ class NotificationIntent(Contract):
 
 
 class HistoryMessage(Contract):
+    required_capability: Capability | None = None
     id: int
     direction: Direction
     correlation_id: UUID

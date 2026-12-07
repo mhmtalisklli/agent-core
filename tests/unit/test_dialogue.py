@@ -1,0 +1,87 @@
+import asyncio
+from typing import cast
+from uuid import uuid4
+
+from agentcore.communication.contracts import Capability
+from agentcore.master.dialogue import Dialogue, ReadTool
+from agentcore.providers.base import DataClass
+from agentcore.providers.router import ModelRouter
+
+
+def test_multiple_tools_and_synthesis_use_private_requests():
+    class SyntheticRouter:
+        def __init__(self):
+            self.requests = []
+            self.responses = iter(
+                [
+                    {
+                        "calls": [
+                            {"tool": "health"},
+                            {"tool": "pending"},
+                            {"tool": "unregistered"},
+                        ],
+                        "answer": "Veriler denetleniyor.",
+                    },
+                    {
+                        "answer": "Veritabanı erişilebilir, 2 iş bekliyor.",
+                        "sources": ["health", "pending"],
+                    },
+                ]
+            )
+
+        async def interpret(self, owner, request, validate, **kwargs):
+            self.requests.append(request)
+            return validate(next(self.responses))
+
+    router = SyntheticRouter()
+    dialogue = Dialogue(cast(ModelRouter, router))
+    result = asyncio.run(
+        dialogue.run(
+            "Veritabanı ve işler nasıl?",
+            uuid4(),
+            uuid4(),
+            (),
+            {
+                "health": ReadTool(
+                    "Health", Capability.STATUS, lambda _: "Veritabanı erişilebilir."
+                ),
+                "pending": ReadTool("Pending", Capability.RUNS, lambda _: "2 iş bekliyor."),
+            },
+            lambda _: True,
+        )
+    )
+    assert result is not None
+    assert result.calls == ("health", "pending")
+    assert result.scopes == {Capability.STATUS, Capability.RUNS}
+    assert all(item.data_class == DataClass.PRIVATE for item in router.requests)
+    assert "2 iş bekliyor" in router.requests[1].messages[1].content
+
+
+def test_revoked_tool_is_never_called():
+    class SyntheticRouter:
+        async def interpret(self, owner, request, validate, **kwargs):
+            return validate({"calls": [{"tool": "health"}]})
+
+    calls = []
+    decisions = iter([True, False])
+    result = asyncio.run(
+        Dialogue(cast(ModelRouter, SyntheticRouter())).run(
+            "Durum?",
+            uuid4(),
+            uuid4(),
+            (),
+            {
+                "health": ReadTool(
+                    "Health", Capability.STATUS, lambda _: calls.append("called") or "OK"
+                )
+            },
+            lambda _: next(decisions),
+        )
+    )
+    assert result is None and not calls
+
+
+def test_rejects_new_numbers_and_action_claims():
+    evidence = {"pending": "4 iş bekliyor."}
+    assert not Dialogue._grounded("9 iş bekliyor.", ("pending",), evidence, "")
+    assert not Dialogue._grounded("Takibi kaydettim.", ("pending",), evidence, "")

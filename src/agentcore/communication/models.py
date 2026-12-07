@@ -151,3 +151,15 @@ class FollowUpRow(Base):
     run_id: Mapped[UUID] = mapped_column(ForeignKey("workflow_runs.id"), primary_key=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ConditionWatchRow(Base):
+    __tablename__ = "communication_condition_watches"
+
+    conversation_id: Mapped[UUID] = mapped_column(
+        ForeignKey("communication_conversations.id"), primary_key=True
+    )
+    condition: Mapped[str] = mapped_column(String(24), primary_key=True)
+    registered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

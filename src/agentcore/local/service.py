@@ -18,6 +18,7 @@ from agentcore.domains.football.repositories import FootballRepository
 from agentcore.domains.football.services import FootballService
 from agentcore.examples.catalog import load_agents
 from agentcore.local.control import Control
+from agentcore.master.dialogue import Dialogue
 from agentcore.master.intents import TurkishInterpreter
 from agentcore.master.service import MasterAgent
 from agentcore.platform.schedule import Schedule
@@ -210,6 +211,9 @@ def telegram_loop(
                     master,
                     max_attempts=settings.telegram_max_attempts,
                     summary_hour=settings.daily_activity_summary_hour,
+                    dialogue=Dialogue(router)
+                    if interpreter is not None and router is not None
+                    else None,
                     send_interval=timedelta(seconds=settings.telegram_send_interval),
                 )
                 state["bot"] = bot.username

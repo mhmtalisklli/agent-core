@@ -1,11 +1,12 @@
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import String, exists, select, update
+from sqlalchemy import ColumnElement, String, exists, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, aliased
 
+from agentcore.communication.conditions import Condition
 from agentcore.communication.contracts import (
     Capability,
     CommunicationAccount,
@@ -24,6 +25,7 @@ from agentcore.communication.contracts import (
 from agentcore.communication.models import (
     AccountRow,
     ActionRow,
+    ConditionWatchRow,
     ConversationRow,
     DeliveryRow,
     FollowUpRow,
@@ -137,19 +139,20 @@ class CommunicationRepository:
         )
 
     def claim(
-        self,
-        account_id: UUID,
-        status: str,
-        now: datetime,
+        self, account_id: UUID, status: str, now: datetime, *, commands_only: bool = False
     ) -> MessageRow | None:
-        return self.session.scalar(
-            select(MessageRow)
-            .where(
-                MessageRow.account_id == account_id,
-                MessageRow.status == status,
-                MessageRow.retry_at <= now,
+        query = select(MessageRow).where(
+            MessageRow.account_id == account_id,
+            MessageRow.status == status,
+            MessageRow.retry_at <= now,
+        )
+        if commands_only:
+            query = query.where(
+                func.ltrim(MessageRow.content["text"].astext).startswith("/")
+                | MessageRow.content["action_id"].astext.is_not(None)
             )
-            .order_by(MessageRow.priority.desc(), MessageRow.sequence)
+        return self.session.scalar(
+            query.order_by(MessageRow.priority.desc(), MessageRow.sequence)
             .limit(1)
             .with_for_update(skip_locked=True)
         )
@@ -160,19 +163,47 @@ class CommunicationRepository:
         )
 
     def history(
-        self, conversation_id: UUID, *, before: int | None, limit: int
+        self,
+        conversation_id: UUID,
+        *,
+        before: int | None,
+        limit: int,
+        include_late_replies: bool = False,
     ) -> list[HistoryMessage]:
-        query = select(MessageRow).where(
-            MessageRow.conversation_id == conversation_id,
-            MessageRow.status.in_((InboxStatus.PROCESSED, DeliveryStatus.SENT)),
+        visible: ColumnElement[bool] = MessageRow.status.in_(
+            (InboxStatus.PROCESSED, DeliveryStatus.SENT)
         )
-        if before is not None:
+        if include_late_replies:
+            visible |= MessageRow.status.in_(
+                (DeliveryStatus.PENDING, DeliveryStatus.SENDING)
+            ) & MessageRow.dedup_key.startswith("reply:")
+        query = select(MessageRow).where(MessageRow.conversation_id == conversation_id, visible)
+        if before is not None and not include_late_replies:
             query = query.where(MessageRow.sequence < before)
+        elif before is not None:
+            inbound = aliased(MessageRow)
+            query = query.where(
+                (MessageRow.sequence < before)
+                | (
+                    (MessageRow.direction == Direction.OUTBOUND)
+                    & exists(
+                        select(inbound.id).where(
+                            inbound.conversation_id == conversation_id,
+                            inbound.direction == Direction.INBOUND,
+                            inbound.correlation_id == MessageRow.correlation_id,
+                            inbound.sequence < before,
+                        )
+                    )
+                )
+            )
         rows = self.session.scalars(query.order_by(MessageRow.sequence.desc()).limit(limit)).all()
         return [
             HistoryMessage(
                 id=row.sequence,
                 direction=Direction(row.direction),
+                required_capability=Capability(row.required_capability)
+                if row.required_capability
+                else None,
                 correlation_id=row.correlation_id,
                 created_at=row.created_at,
                 content=MessageContent.model_validate(row.content),
@@ -181,6 +212,16 @@ class CommunicationRepository:
             for row in reversed(rows)
             if row.content is not None
         ]
+
+    def dialogue_memory(self, conversation_id: UUID, operator_id: UUID) -> str:
+        recent = self.history(conversation_id, before=None, limit=24)
+        topics = list(
+            dict.fromkeys(name for item in reversed(recent) for name in item.content.read_tools)
+        )[:8]
+        preference = self.preference(operator_id)
+        return f"Bildirim önceliği: {preference.name}. " + (
+            "Daha önce kullanılan araçlar: " + ", ".join(topics) if topics else ""
+        )
 
     def enqueue(
         self,
@@ -275,6 +316,97 @@ class CommunicationRepository:
             )
             .limit(20)
         ).all()
+
+    def conditions(self, conversation: UUID, now: datetime) -> Sequence[ConditionWatchRow]:
+        return self.session.scalars(
+            select(ConditionWatchRow).where(
+                ConditionWatchRow.conversation_id == conversation,
+                ConditionWatchRow.expires_at > now,
+                ConditionWatchRow.resolved_at.is_(None),
+            )
+        ).all()
+
+    def watch_condition(self, conversation: UUID, condition: str, now: datetime) -> None:
+        self.session.execute(
+            insert(ConditionWatchRow)
+            .values(
+                conversation_id=conversation,
+                condition=condition,
+                registered_at=now,
+                expires_at=now + timedelta(days=7),
+            )
+            .on_conflict_do_update(
+                index_elements=[ConditionWatchRow.conversation_id, ConditionWatchRow.condition],
+                set_={
+                    "registered_at": now,
+                    "expires_at": now + timedelta(days=7),
+                    "resolved_at": None,
+                },
+                where=ConditionWatchRow.resolved_at.is_not(None)
+                | (ConditionWatchRow.expires_at <= now),
+            )
+        )
+
+    def coverage_conditions(
+        self, account_id: UUID, now: datetime
+    ) -> Sequence[tuple[ConditionWatchRow, ConversationRow, OperatorRow]]:
+        query = (
+            select(ConditionWatchRow, ConversationRow, OperatorRow)
+            .join(ConversationRow, ConversationRow.id == ConditionWatchRow.conversation_id)
+            .join(OperatorRow, OperatorRow.id == ConversationRow.operator_id)
+            .where(
+                ConversationRow.account_id == account_id,
+                OperatorRow.active.is_(True),
+                ConditionWatchRow.condition.startswith("coverage:"),
+                ConditionWatchRow.resolved_at.is_(None),
+                ConditionWatchRow.expires_at > now,
+            )
+            .limit(20)
+        )
+        return [(watch, chat, operator) for watch, chat, operator in self.session.execute(query)]
+
+    def completed_conditions(
+        self, account_id: UUID, now: datetime
+    ) -> Sequence[tuple[ConditionWatchRow, ConversationRow, OperatorRow, RunRow]]:
+        recovery = exists().where(
+            PlatformEventRow.kind == "service_recovered",
+            PlatformEventRow.data["run"].astext == RunRow.id.cast(String),
+            PlatformEventRow.created_at > ConditionWatchRow.registered_at,
+        )
+        query = (
+            select(ConditionWatchRow, ConversationRow, OperatorRow, RunRow)
+            .join(ConversationRow, ConversationRow.id == ConditionWatchRow.conversation_id)
+            .join(OperatorRow, OperatorRow.id == ConversationRow.operator_id)
+            .join(RunRow, RunRow.owner_id == OperatorRow.id)
+            .where(
+                ConversationRow.account_id == account_id,
+                OperatorRow.active.is_(True),
+                ConditionWatchRow.resolved_at.is_(None),
+                ConditionWatchRow.expires_at > now,
+                RunRow.status == RunStatus.SUCCEEDED,
+                RunRow.updated_at > ConditionWatchRow.registered_at,
+                (
+                    (ConditionWatchRow.condition == Condition.ACQUISITION)
+                    & (RunRow.workflow_id == "football_pitch_acquisition")
+                    & (RunRow.output["status"].astext == "ready")
+                )
+                | (
+                    (ConditionWatchRow.condition == Condition.EVALUATION)
+                    & (RunRow.workflow_id == "model_evaluation")
+                )
+                | (
+                    (ConditionWatchRow.condition == Condition.RECOVERY)
+                    & (RunRow.workflow_id == "system_monitor")
+                    & recovery
+                ),
+            )
+            .order_by(RunRow.updated_at)
+            .limit(20)
+        )
+        return [
+            (watch, chat, operator, run)
+            for watch, chat, operator, run in self.session.execute(query)
+        ]
 
     def follow_up(self, conversation_id: UUID, run_id: UUID, expires_at: datetime) -> None:
         self.session.execute(

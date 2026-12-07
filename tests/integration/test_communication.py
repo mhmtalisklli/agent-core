@@ -671,3 +671,99 @@ def test_model_overview_navigates_existing_permission_boundary(service, harness)
             assert wait_until(engine.process_next) and engine.deliver_next()
     assert "yetkin yok" in provider.delivered[0].content.text
     assert "bugün 0 iş tamamlandı" in provider.delivered[1].content.text
+
+
+def test_condition_watches_are_durable_and_only_match_future_evidence(service, harness):
+    from agentcore.communication.models import ConditionWatchRow
+    from agentcore.contracts import StartRun
+    from agentcore.persistence.models import RunRow
+
+    account, operator, _, provider, clock = harness
+
+    class OwnerSchedules:
+        def owner(self):
+            return operator.id
+
+    def research_result(when):
+        item = service.submit(
+            StartRun(
+                workflow_id="deterministic",
+                input={"values": [9]},
+                idempotency_key=str(uuid4()),
+            ),
+            owner_id=operator.id,
+        )
+        with service.sessions.begin() as db:
+            row = db.get(RunRow, item.id)
+            row.workflow_id = "football_pitch_acquisition"
+            row.status = RunStatus.SUCCEEDED
+            row.output = {"status": "ready"}
+            row.updated_at = when
+
+    research_result(clock.now - timedelta(minutes=1))
+    first = communication(service, harness)
+    first.master.scheduler = OwnerSchedules()
+    say(harness, "/watch acquisition")
+    with first.start():
+        drain(first)
+    assert any("takip kaydedildi" in item.content.text for item in provider.delivered)
+    assert not any("koşul doğrulandı" in item.content.text for item in provider.delivered)
+    with service.sessions() as db:
+        watch = db.scalar(
+            select(ConditionWatchRow)
+            .join(ConversationRow)
+            .where(
+                ConversationRow.account_id == account.id,
+                ConversationRow.operator_id == operator.id,
+            )
+        )
+        assert watch.resolved_at is None
+
+    research_result(clock.now + timedelta(seconds=1))
+    clock.advance(2)
+    second = communication(service, harness)
+    second.master.scheduler = OwnerSchedules()
+    with second.start():
+        drain(second)
+        drain(second)
+    deliveries = [
+        item for item in messages(service, account) if item.dedup_key.startswith("condition:")
+    ]
+    assert len(deliveries) == 1
+    assert deliveries[0].status == DeliveryStatus.SENT
+
+
+def test_dialogue_followups_wait_while_commands_remain_responsive(service, harness):
+    from agentcore.master.dialogue import DialogueResult
+
+    started, release = threading.Event(), threading.Event()
+    _, _, _, provider, _ = harness
+
+    class SlowDialogue:
+        async def run(self, text, owner, correlation, history, tools, authorize, memory):
+            if text == "İlk soru":
+                started.set()
+                assert release.wait(5)
+            else:
+                assert any(item.content.text == "İlk yanıt" for item in history)
+            return DialogueResult(
+                "İlk yanıt" if text == "İlk soru" else "Takip yanıtı", frozenset(), ()
+            )
+
+    engine = communication(service, harness)
+    engine.dialogue = SlowDialogue()
+    with engine.start():
+        try:
+            for message in ("İlk soru", "Peki bunun sonucu?", "/status"):
+                say(harness, message)
+            assert engine.poll() == 3 and engine.process_next()
+            assert started.wait(2)
+            assert engine.process_next() and engine.deliver_next()
+            assert not engine.process_next()
+            assert "veritabanı erişilebilir" in provider.delivered[0].content.text.lower()
+        finally:
+            release.set()
+        assert wait_until(engine.process_next) and engine.deliver_next()
+        assert engine.process_next()
+        assert wait_until(engine.process_next) and engine.deliver_next()
+    assert [entry.content.text for entry in provider.delivered[1:]] == ["İlk yanıt", "Takip yanıtı"]

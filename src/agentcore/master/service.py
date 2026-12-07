@@ -20,6 +20,7 @@ from agentcore.communication.contracts import (
     OperatorIdentity,
 )
 from agentcore.contracts import ApprovalDecision, RunStatus, StartRun
+from agentcore.domains.football.pitch_bulk import statistics_match_count
 from agentcore.domains.football.research.models import MODEL_VERSION, NAMES
 from agentcore.domains.football.research.service import Request as ResearchRequest
 from agentcore.domains.football.services import FootballService
@@ -272,6 +273,9 @@ class MasterAgent:
         if approvals:
             message += f" {approvals} iş için kararın gerekiyor."
         return message
+
+    def football_statistics_count(self) -> int:
+        return statistics_match_count(self.football) if self.football else 0
 
     def _converse(self, context: CommandContext, subject: Topic) -> Reply:
         owner = context.operator.id

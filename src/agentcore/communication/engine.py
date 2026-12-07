@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session, sessionmaker
 
+from agentcore.communication.conditions import condition_key, condition_label
 from agentcore.communication.contracts import (
     ActionButton,
     Capability,
@@ -34,9 +35,11 @@ from agentcore.communication.contracts import (
 from agentcore.communication.models import ActionRow, DeliveryRow
 from agentcore.communication.repository import CommunicationRepository
 from agentcore.contracts import RunStatus
-from agentcore.master.conversation import topic
+from agentcore.master.conversation import Topic, topic
+from agentcore.master.dialogue import Dialogue, DialogueResult
 from agentcore.master.intents import Intent
-from agentcore.master.service import STATUS, CommandContext, MasterAgent, arithmetic_intent
+from agentcore.master.read_tools import catalog
+from agentcore.master.service import STATUS, CommandContext, MasterAgent, Reply, arithmetic_intent
 from agentcore.observability.events import worker_event
 
 MAX_ATTEMPTS = 3
@@ -65,6 +68,7 @@ class CommunicationEngine:
         send_interval: timedelta = timedelta(milliseconds=250),
         max_attempts: int = MAX_ATTEMPTS,
         summary_hour: int | None = None,
+        dialogue: Dialogue | None = None,
     ) -> None:
         if send_interval < timedelta(0):
             raise ValueError("send_interval must be nonnegative")
@@ -76,10 +80,12 @@ class CommunicationEngine:
         self.send_interval = send_interval
         self.max_attempts = max_attempts
         self.summary_hour = summary_hour
+        self.dialogue = dialogue
+        self._next_coverage_check: datetime | None = None
         self.account_id = provider.account.id
         self._running = False
         self._pool: ThreadPoolExecutor | None = None
-        self._pending: tuple[InboxWork, Future[Intent]] | None = None
+        self._pending: tuple[InboxWork, Future[Intent | DialogueResult | None]] | None = None
 
     @contextmanager
     def _transaction(self) -> Iterator[CommunicationRepository]:
@@ -112,7 +118,7 @@ class CommunicationEngine:
                         raise ValueError("Communication account is not provisioned")
                     repo.recover(self.account_id, self.clock(), self.max_attempts)
                 self._running = True
-                if self.master.interpreter is not None:
+                if self.master.interpreter is not None or self.dialogue is not None:
                     self._pool = ThreadPoolExecutor(
                         max_workers=1, thread_name_prefix="agentcore-intent"
                     )
@@ -195,10 +201,12 @@ class CommunicationEngine:
                 raise PermissionError("Conversation access denied")
             return repo.history(conversation_id, before=before, limit=limit)
 
-    def _claim_inbound(self) -> InboxWork | None:
+    def _claim_inbound(self, *, commands_only: bool = False) -> InboxWork | None:
         now = self.clock()
         with self._transaction() as repo:
-            row = repo.claim(self.account_id, InboxStatus.RECEIVED, now)
+            row = repo.claim(
+                self.account_id, InboxStatus.RECEIVED, now, commands_only=commands_only
+            )
             if row is None:
                 return None
             identity = repo.identity(row.conversation_id) if row.conversation_id else None
@@ -230,7 +238,11 @@ class CommunicationEngine:
                 inbox_id=row.id,
                 correlation_id=row.correlation_id,
                 now=now,
-                recent=tuple(repo.history(conversation.id, before=row.sequence, limit=12)),
+                recent=tuple(
+                    repo.history(
+                        conversation.id, before=row.sequence, limit=12, include_late_replies=True
+                    )
+                ),
             )
             return InboxWork(
                 claim,
@@ -246,21 +258,48 @@ class CommunicationEngine:
             completed_work, future = self._pending
             self._pending = None
             try:
-                intent = future.result()
+                result = future.result()
             except Exception:
-                intent = None
-            return self._finish_inbound(completed_work, interpreted=True, intent=intent)
-        work = self._claim_inbound()
+                worker_event("communication_dialogue_failed")
+                result = None
+            return self._finish_inbound(
+                completed_work,
+                interpreted=True,
+                intent=result if isinstance(result, Intent) else None,
+                dialogue=result if isinstance(result, DialogueResult) else None,
+            )
+        work = self._claim_inbound(
+            commands_only=self.dialogue is not None and self._pending is not None
+        )
         if work is None:
             return False
         content = work.content
         interpreter = self.master.interpreter
-        if content.text and not content.action_id and topic(content.text):
+        if (
+            content.text
+            and not content.action_id
+            and (subject := topic(content.text))
+            and (self.dialogue is None or subject == Topic.WATCH)
+        ):
             return self._finish_inbound(work, interpreted=True)
         if interpreter and content.text and not content.action_id:
             explicit = arithmetic_intent(content.text)
             if explicit is not None:
                 return self._finish_inbound(work, interpreted=True, intent=explicit)
+        if (
+            self._pool is not None
+            and self.dialogue is not None
+            and not content.action_id
+            and content.text
+            and not content.text.lstrip().startswith("/")
+        ):
+            if self._pending is not None:
+                return self._finish_inbound(work, interpreted=True)
+            pending_result: Future[Intent | DialogueResult | None] = self._pool.submit(
+                asyncio.run, self._read_dialogue(work, content.text)
+            )
+            self._pending = (work, pending_result)
+            return True
         if (
             self._pool is not None
             and interpreter
@@ -270,7 +309,7 @@ class CommunicationEngine:
             if self._pending is not None:
                 return self._finish_inbound(work, interpreted=True)
             context = work.context
-            pending = self._pool.submit(
+            pending: Future[Intent | DialogueResult | None] = self._pool.submit(
                 asyncio.run,
                 interpreter.interpret(
                     content.text,
@@ -283,12 +322,38 @@ class CommunicationEngine:
             return True
         return self._finish_inbound(work)
 
+    async def _read_dialogue(self, work: InboxWork, text: str) -> DialogueResult | None:
+        assert self.dialogue is not None
+        context = work.context
+
+        def authorize(capability: Capability) -> bool:
+            with self._transaction() as repo:
+                current = repo.identity(context.conversation.id)
+                return bool(
+                    current
+                    and current[1].id == context.operator.id
+                    and capability in current[1].capabilities
+                )
+
+        with self._transaction() as repo:
+            memory = repo.dialogue_memory(context.conversation.id, context.operator.id)
+        return await self.dialogue.run(
+            text,
+            context.operator.id,
+            context.correlation_id,
+            context.recent,
+            catalog(self.master, context),
+            authorize,
+            memory,
+        )
+
     def _finish_inbound(
         self,
         work: InboxWork,
         *,
         interpreted: bool = False,
         intent: Intent | None = None,
+        dialogue: DialogueResult | None = None,
     ) -> bool:
         context = work.context
         if interpreted:
@@ -302,7 +367,13 @@ class CommunicationEngine:
                     return True
                 context = replace(context, operator=OperatorIdentity.model_validate(current[1]))
         try:
-            if interpreted:
+            if dialogue is not None:
+                reply = Reply(dialogue.text)
+            elif work.content.text and (
+                work.content.text.strip().split(maxsplit=1)[0:1] in (["/watch"], ["/unwatch"])
+            ):
+                reply = self._condition_command(context, work.content.text)
+            elif interpreted:
                 reply = self.master.handle(
                     context,
                     work.content,
@@ -332,7 +403,11 @@ class CommunicationEngine:
             row = repo.message(context.inbox_id)
             if row is None or row.claim_id != work.claim:
                 return False
-            if repo.identity(context.conversation.id) is None:
+            recipient = repo.identity(context.conversation.id)
+            if recipient is None:
+                row.status, row.content, row.claim_id = InboxStatus.REJECTED, None, None
+                return True
+            if dialogue and not dialogue.scopes.issubset(recipient[1].capabilities):
                 row.status, row.content, row.claim_id = InboxStatus.REJECTED, None, None
                 return True
             if reply.preference is not None:
@@ -349,7 +424,13 @@ class CommunicationEngine:
                     conversation_id=context.conversation.id,
                     correlation_id=context.correlation_id,
                     priority=NotificationPriority.NORMAL,
-                    content=reply.content(),
+                    content=reply.content()
+                    if dialogue is None
+                    else MessageContent(
+                        text=reply.text,
+                        read_scopes=tuple(sorted(dialogue.scopes)),
+                        read_tools=dialogue.calls,
+                    ),
                     required_capability=reply.required_capability,
                     dismiss_message_id=row.interaction_message_id
                     if reply.decision_recorded
@@ -373,6 +454,48 @@ class CommunicationEngine:
                     self.clock(),
                 )
         return True
+
+    def _condition_command(self, context: CommandContext, text: str) -> Reply:
+        scheduler = self.master.scheduler
+        if (
+            scheduler is None
+            or scheduler.owner() != context.operator.id
+            or not {Capability.RUNS, Capability.NOTIFICATIONS}.issubset(
+                context.operator.capabilities
+            )
+        ):
+            return Reply("Bu bildirim koşuluna erişim yetkin yok.")
+        command, _, target = text.strip().partition(" ")
+        now = self.clock()
+        with self._transaction() as repo:
+            current = repo.identity(context.conversation.id)
+            if not current or not {Capability.RUNS, Capability.NOTIFICATIONS}.issubset(
+                current[1].capabilities
+            ):
+                return Reply("Bu bildirim koşuluna erişim yetkin yok.")
+            active = repo.conditions(context.conversation.id, now)
+            if command == "/watch" and not target:
+                lines = [condition_label(item.condition) for item in active]
+                return Reply("\n".join(lines) or "Etkin koşul takibi yok.")
+            try:
+                condition = condition_key(target)
+            except ValueError:
+                return Reply(
+                    "İzlenebilir koşullar: acquisition, evaluation, recovery, coverage SAYI."
+                )
+            if command == "/watch":
+                if condition.startswith("coverage:") and self.master.football is None:
+                    return Reply("Futbol kapsamı ölçümü bu oturumda etkin değil.")
+                if len(active) >= 8 and condition not in {item.condition for item in active}:
+                    return Reply("Önce mevcut sekiz takipten birini sonlandır.")
+                repo.watch_condition(context.conversation.id, condition, now)
+            else:
+                for item in active:
+                    if item.condition == condition:
+                        item.resolved_at = now
+                        return Reply("Koşul takibi iptal edildi.")
+                return Reply("Bu koşul için etkin takip yok.")
+        return Reply(f"{condition_label(condition)} için yedi günlük takip kaydedildi.")
 
     def project_notifications(self) -> int:
         self._guard()
@@ -509,6 +632,62 @@ class CommunicationEngine:
                     ),
                     now,
                 )
+            for condition_watch, chat, operator, run in repo.completed_conditions(
+                self.account_id, now
+            ):
+                if condition_watch.resolved_at is not None:
+                    continue
+                condition_watch.resolved_at = now
+                if not {Capability.RUNS, Capability.NOTIFICATIONS}.issubset(operator.capabilities):
+                    continue
+                label = condition_label(condition_watch.condition)
+                repo.enqueue(
+                    self.account_id,
+                    NotificationIntent(
+                        event_key=f"condition:{chat.id}:{condition_watch.condition}:{run.id}",
+                        conversation_id=chat.id,
+                        correlation_id=run.correlation_id,
+                        priority=NotificationPriority.HIGH,
+                        content=MessageContent(
+                            text=f"Ali, takip ettiğin koşul doğrulandı. {label}.",
+                            read_scopes=(Capability.RUNS, Capability.NOTIFICATIONS),
+                        ),
+                        required_capability=Capability.NOTIFICATIONS,
+                        run_id=run.id,
+                    ),
+                    now,
+                )
+            if self.master.football and (
+                self._next_coverage_check is None or self._next_coverage_check <= now
+            ):
+                eligible = repo.coverage_conditions(self.account_id, now)
+                if eligible:
+                    count = self.master.football_statistics_count()
+                    for coverage, chat, operator in eligible:
+                        target = int(coverage.condition.partition(":")[2])
+                        if count < target:
+                            continue
+                        coverage.resolved_at = now
+                        if not {Capability.RUNS, Capability.NOTIFICATIONS}.issubset(
+                            operator.capabilities
+                        ):
+                            continue
+                        repo.enqueue(
+                            self.account_id,
+                            NotificationIntent(
+                                event_key=f"coverage:{chat.id}:{target}:{coverage.registered_at.timestamp()}",
+                                conversation_id=chat.id,
+                                correlation_id=uuid4(),
+                                priority=NotificationPriority.HIGH,
+                                content=MessageContent(
+                                    text="Ali, bu sezon istatistiği doğrulanan PitchAPI maç sayısı "
+                                    f"{count}. Takip ettiğin {target} maç hedefine ulaşıldı.",
+                                    read_scopes=(Capability.RUNS, Capability.NOTIFICATIONS),
+                                ),
+                            ),
+                            now,
+                        )
+                self._next_coverage_check = now + timedelta(minutes=1)
             local = now.astimezone(ZoneInfo("Europe/Istanbul"))
             if self.summary_hour is not None and local.hour >= self.summary_hour:
                 prefix = f"activity:{local.date().isoformat()}:"
@@ -575,6 +754,9 @@ class CommunicationEngine:
                 return None
             conversation, _ = identity
             content = MessageContent.model_validate(row.content)
+            if not set(content.read_scopes).issubset(identity[1].capabilities):
+                row.status, row.content = DeliveryStatus.SUPPRESSED, None
+                return None
             if any(
                 artifact.operator_id != conversation.operator_id for artifact in content.artifacts
             ):
