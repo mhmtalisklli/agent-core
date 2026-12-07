@@ -15,6 +15,7 @@ from agentcore.domains.football.contracts import (
     IngestionReport,
     TeamForm,
 )
+from agentcore.domains.football.daily.service import DailyInput, DailyReport, DailyResearch
 from agentcore.domains.football.data_research import DataReport, DataResearch
 from agentcore.domains.football.pitch_bulk import match_evidence, scheduled_bulk
 from agentcore.domains.football.providers import (
@@ -50,6 +51,7 @@ class FootballService:
         self.data_research = DataResearch(self)
         self.research = Research(repository, tuple(item.id for item in self.competitions))
         self.research.current_season = self.current
+        self.daily_research = DailyResearch(self, self.research)
         self.provider = provider or HTTPFootballProvider(
             configuration["provider"],
             repository,
@@ -396,5 +398,18 @@ class FootballService:
         )
         agents[("football_pitch_acquisition", "1.0.0")] = typed_agent(
             FootballInput, partial(scheduled_bulk, self)
+        )
+        schemas.register("football.daily-input@1", DailyInput)
+        schemas.register("football.daily-report@1", DailyReport)
+        agents.update(
+            {
+                (name, "1.0.0"): typed_agent(DailyInput, method)
+                for name, method in (
+                    ("football_daily_research", self.daily_research.daily),
+                    ("football_daily_verification", self.daily_research.verify),
+                    ("football_performance", self.daily_research.performance),
+                    ("football_challenger", self.daily_research.experiment),
+                )
+            }
         )
         return {**agents, **self.research.register(schemas)}

@@ -189,3 +189,58 @@ agent = "football_pitch_acquisition"
 agent_version = "1.0.0"
 source = "run"
 terminal = true
+
+[[workflows]]
+id = "football_daily_research"
+version = "1.0.0"
+entrypoint = "research"
+
+[[workflows.nodes]]
+id = "research"
+agent = "football_daily_research"
+agent_version = "1.0.0"
+source = "run"
+next = "verify"
+
+[[workflows.nodes]]
+id = "verify"
+agent = "football_daily_verification"
+agent_version = "1.0.0"
+source = "run"
+terminal = true
+
+[[workflows]]
+id = "football_daily_verification"
+version = "1.0.0"
+entrypoint = "research"
+
+[[workflows.nodes]]
+id = "research"
+agent = "football_daily_verification"
+agent_version = "1.0.0"
+source = "run"
+terminal = true
+
+[[workflows]]
+id = "football_performance"
+version = "1.0.0"
+entrypoint = "research"
+
+[[workflows.nodes]]
+id = "research"
+agent = "football_performance"
+agent_version = "1.0.0"
+source = "run"
+terminal = true
+
+[[workflows]]
+id = "football_challenger"
+version = "1.0.0"
+entrypoint = "research"
+
+[[workflows.nodes]]
+id = "research"
+agent = "football_challenger"
+agent_version = "1.0.0"
+source = "run"
+terminal = true

@@ -1,0 +1,126 @@
+from datetime import UTC, date, datetime, timedelta
+
+import pytest
+
+from agentcore.domains.football.daily.evidence import Finding, synthesize
+from agentcore.domains.football.daily.math import categories, score, simulate, targets, valid
+from agentcore.domains.football.daily.service import DailyMatch, audit, window
+from agentcore.domains.football.research.features import Feature
+from agentcore.domains.football.research.models import grid, rates
+
+
+def test_istanbul_window_is_half_open_and_fixed():
+    start, end = window(date(2026, 12, 7))
+    assert start == datetime(2026, 12, 7, 5, tzinfo=UTC)
+    assert end == datetime(2026, 12, 8, 5, tzinfo=UTC)
+    assert window(date(2026, 12, 8))[0] == end
+
+
+def test_joint_goal_categories_and_scoring():
+    p = categories(grid(1.5, 1.2))
+    assert all(map(valid, p.values()))
+    assert len(p["total_goals"]) == 25
+    assert targets(2, 1) == {
+        "result": 0,
+        "home_goals": 2,
+        "away_goals": 1,
+        "total_goals": 3,
+        "both_score": 1,
+    }
+    measured = score([([0.8, 0.2], 0), ([0.2, 0.8], 0)])
+    assert measured.accuracy == 0.5
+    assert measured.brier == pytest.approx(0.68)
+    assert measured.ece == pytest.approx(0.3)
+
+
+def test_synthesis_preserves_conflicts_and_drops_future_claims():
+    cutoff = datetime.now(UTC)
+    first = Finding(
+        factor="formation",
+        specialist="tactical",
+        source="first",
+        status="verified",
+        value="4-4-2",
+        observed_at=cutoff,
+    )
+    conflict = first.model_copy(update={"source": "second", "value": "3-5-2"})
+    future = first.model_copy(update={"observed_at": cutoff + timedelta(seconds=1)})
+    survived, flags = synthesize([first, first, conflict, future], cutoff)
+    assert survived == [first, conflict]
+    assert flags == ["conflict:formation", "unsupported:formation"]
+
+
+def test_audit_recomputes_and_rejects_late_or_manipulated_outputs():
+    start, end = window(date(2026, 12, 7))
+    f = Feature(
+        fixture="a",
+        competition="eng_pl",
+        season="2026-27",
+        cutoff=start,
+        available_at=start,
+        mode="prospective",
+        references=(),
+        state_sha256="a",
+        home_games=3,
+        away_games=3,
+        home_attack=1.5,
+        away_attack=1.2,
+        home_defense=1.1,
+        away_defense=1.1,
+        home_points=2,
+        away_points=1,
+        home_elo=1500,
+        away_elo=1500,
+        league_home=1.5,
+        league_away=1.2,
+        missing=(),
+    )
+    item = DailyMatch(
+        fixture="a",
+        opposition=("A", "B"),
+        competition="eng_pl",
+        kickoff=start + timedelta(hours=3),
+        source="source",
+        observed_at=start,
+        snapshot=f,
+        factors=[],
+        synthesis=[],
+        probabilities=categories(grid(*rates(f))),
+        abstention=None,
+    )
+    assert audit(item, start, end, start) == []
+    assert "late_or_unverified_kickoff" in audit(item, start, end, end)
+    altered = item.model_copy(update={"probabilities": {**item.probabilities, "result": [1, 0, 0]}})
+    assert "invalid_distribution" in audit(altered, start, end, start)
+
+
+def test_synthetic_simulation_is_bounded_and_seeded():
+    first = simulate(10, 100)
+    assert first == simulate(10, 100)
+    assert first != simulate(11, 100)
+    assert first.max_drawdown >= 0 and 0 <= first.negative_frequency <= 1
+    with pytest.raises(ValueError):
+        simulate(samples=20000)
+
+
+def test_historical_market_comparison_excludes_date_precision_and_future():
+    from agentcore.domains.football.daily.math import MarketObservation, historical_comparison
+
+    kickoff = datetime(2025, 1, 2, tzinfo=UTC)
+    item = MarketObservation(
+        source="synthetic",
+        reference="test",
+        license="synthetic",
+        historical_fixture="match",
+        category="result",
+        selection="home",
+        decimal_price=2,
+        timestamp_precision="minute",
+        observed_at=kickoff - timedelta(hours=1),
+        kickoff=kickoff,
+    )
+    invalid = item.model_copy(update={"timestamp_precision": "date"})
+    assert historical_comparison([item, invalid], kickoff) == {
+        ("match", "result", "home", "synthetic"): (0.5,),
+    }
+    assert historical_comparison([item], kickoff - timedelta(seconds=1)) == {}

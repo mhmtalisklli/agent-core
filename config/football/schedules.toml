@@ -123,3 +123,52 @@ workflow = "football_pitch_acquisition"
 cron = "7,37 * * * *"
 max_duration_seconds = 120
 notify_on_success = false
+
+[[schedules]]
+id = "football_daily_refresh"
+workflow = "football_fixture"
+cron = "45 7 * * *"
+missed = "skip"
+priority = 25
+
+[[schedules]]
+id = "football_daily_research"
+workflow = "football_daily_research"
+cron = "0 8 * * *"
+missed = "skip"
+grace_seconds = 900
+priority = 40
+notify_on_success = true
+
+[[schedules]]
+id = "football_daily_verification"
+workflow = "football_daily_verification"
+cron = "8 8 * * *"
+missed = "skip"
+
+[[schedules]]
+id = "football_daily_settlement"
+workflow = "football_performance"
+cron = "20 8 * * *"
+input = { period = "day" }
+notify_on_success = true
+
+[[schedules]]
+id = "football_weekly_performance"
+workflow = "football_performance"
+cron = "25 8 * * 1"
+input = { period = "week" }
+notify_on_success = true
+
+[[schedules]]
+id = "football_monthly_performance"
+workflow = "football_performance"
+cron = "30 8 1 * *"
+input = { period = "month" }
+notify_on_success = true
+
+[[schedules]]
+id = "football_challenger"
+workflow = "football_challenger"
+cron = "35 8 1 * *"
+notify_on_success = true

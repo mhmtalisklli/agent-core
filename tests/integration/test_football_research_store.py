@@ -214,3 +214,109 @@ async def test_pitch_checkpoint_and_point_in_time_read(service):
         )
     scope = coverage(football, snapshots)["scopes"][f"test:{football.current}"]
     assert scope["details"]["xg"] >= 1
+
+
+def test_daily_cutoff_is_repeatable_even_after_late_database_observation(service):
+    from datetime import date, timedelta
+    from pathlib import Path
+
+    from agentcore.domains.football.contracts import Fixture, SourceObservation
+    from agentcore.domains.football.daily.service import DailyInput, window
+    from agentcore.domains.football.providers import team
+    from agentcore.domains.football.repositories import FootballRepository
+    from agentcore.domains.football.services import FootballService
+
+    repository = FootballRepository(service.sessions)
+    football = FootballService(repository, Path("config/football/catalog.toml"))
+    day = date(2100, 1, 1) + timedelta(days=uuid4().int % 20000)
+    start, _ = window(day)
+
+    def fixture(retrieved_at):
+        return Fixture(
+            competition="eng_pl",
+            season=football.current,
+            source_date=day,
+            status="scheduled",
+            kickoff=start + timedelta(hours=4),
+            home=team(f"Test {uuid4()}"),
+            away=team(f"Test {uuid4()}"),
+            source=SourceObservation(
+                provider="openfootball",
+                source_id=str(uuid4()),
+                url="https://example.test",
+                retrieved_at=retrieved_at,
+            ),
+        )
+
+    repository.ingest([fixture(start - timedelta(minutes=1))])
+    request = DailyInput(day=day)
+    initial = football.daily_research.run(request, start + timedelta(minutes=20))
+    repository.ingest([fixture(start + timedelta(minutes=1))])
+    repeated = FootballService(repository, Path("config/football/catalog.toml"))
+    assert repeated.daily_research.run(request, start + timedelta(hours=5)) == initial
+    assert initial.coverage["eng_pl"] == 1
+
+
+@pytest.mark.anyio
+async def test_daily_all_competitions_and_independent_audit(service):
+    from datetime import date, timedelta
+    from pathlib import Path
+
+    from agentcore.contracts import AgentContext
+    from agentcore.domains.football.contracts import Fixture, MatchResult, SourceObservation
+    from agentcore.domains.football.daily.math import CATEGORIES
+    from agentcore.domains.football.daily.service import DailyInput, DailyRun, window
+    from agentcore.domains.football.providers import team
+    from agentcore.domains.football.repositories import FootballRepository
+    from agentcore.domains.football.services import FootballService
+
+    repository = FootballRepository(service.sessions)
+    football = FootballService(repository, Path("config/football/catalog.toml"))
+    day = date(2200, 1, 1) + timedelta(days=uuid4().int % 20000)
+    start, _ = window(day)
+    rows = []
+    for competition in football.enabled:
+        clubs = [team(f"Synthetic {uuid4()}") for _ in range(6)]
+        for index, (home, away) in enumerate(((0, 2), (0, 3), (4, 1), (5, 1), (0, 1))):
+            finished = index < 4
+            at = start + timedelta(days=index - 5) if finished else start + timedelta(hours=4)
+            rows.append(
+                Fixture(
+                    competition=competition,
+                    season=football.current,
+                    home=clubs[home],
+                    away=clubs[away],
+                    source_date=at.date(),
+                    kickoff=at,
+                    stage="League, 1" if competition.startswith("uefa_") else None,
+                    status="finished" if finished else "scheduled",
+                    result=MatchResult(home=2, away=1, regulation=(2, 1)) if finished else None,
+                    source=SourceObservation(
+                        provider="openfootball",
+                        source_id=str(uuid4()),
+                        url="https://example.test",
+                        retrieved_at=start - timedelta(minutes=1),
+                    ),
+                )
+            )
+    repository.ingest(rows)
+    request = DailyInput(day=day)
+    generated = football.daily_research.run(request, start + timedelta(minutes=5))
+    assert generated.coverage == dict.fromkeys(football.enabled, 1)
+    with repository.sessions() as db:
+        run = DailyRun.model_validate(db.get(ResearchRow, f"daily-v1:{day}").data)
+    assert len(run.rows) == 10
+    assert all(
+        set(row.probabilities) == set(CATEGORIES) and row.snapshot.references for row in run.rows
+    )
+    checked = await football.daily_research.verify(
+        AgentContext(
+            run_id=uuid4(),
+            correlation_id=uuid4(),
+            workflow_id="football_daily_research",
+            permissions=frozenset({"football:daily-audit"}),
+        ),
+        request,
+    )
+    assert checked.status == "verified"
+    assert checked.coverage == generated.coverage

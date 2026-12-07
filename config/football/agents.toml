@@ -132,3 +132,39 @@ input_schema = "football.input@1"
 output_schema = "football.report@1"
 permissions = ["football:pitch-acquire"]
 policy = { timeout_seconds = 60, max_attempts = 1 }
+
+[[agents]]
+id = "football_daily_research"
+version = "1.0.0"
+implementation = "football_daily_research"
+input_schema = "football.daily-input@1"
+output_schema = "football.daily-report@1"
+permissions = ["football:daily"]
+policy = { timeout_seconds = 60, max_attempts = 1 }
+
+[[agents]]
+id = "football_daily_verification"
+version = "1.0.0"
+implementation = "football_daily_verification"
+input_schema = "football.daily-input@1"
+output_schema = "football.daily-report@1"
+permissions = ["football:daily-audit"]
+policy = { timeout_seconds = 60, max_attempts = 1 }
+
+[[agents]]
+id = "football_performance"
+version = "1.0.0"
+implementation = "football_performance"
+input_schema = "football.daily-input@1"
+output_schema = "football.daily-report@1"
+permissions = ["football:daily"]
+policy = { timeout_seconds = 60, max_attempts = 1 }
+
+[[agents]]
+id = "football_challenger"
+version = "1.0.0"
+implementation = "football_challenger"
+input_schema = "football.daily-input@1"
+output_schema = "football.daily-report@1"
+permissions = ["football:experiment"]
+policy = { timeout_seconds = 60, max_attempts = 1 }
