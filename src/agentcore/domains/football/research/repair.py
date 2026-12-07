@@ -31,6 +31,7 @@ def reconcile_result(
     ):
         return None
     at = kickoff(detail.get("time_utc"))
+    retrieved_at = kickoff(record.get("retrieved_at"))
     home, away = detail.get("score_home"), detail.get("score_away")
     if (
         not isinstance(home, int)
@@ -48,7 +49,8 @@ def reconcile_result(
         or listing.get("status") != "finished"
         or detail.get("status") != "finished"
         or not at
-        or at >= now
+        or retrieved_at is None
+        or not at < retrieved_at <= now
         or at.astimezone(ZoneInfo("Europe/Istanbul")).date() != fixture.source_date
         or (fixture.kickoff is not None and fixture.kickoff != at)
         or at != kickoff(listing.get("time_utc"))
@@ -100,19 +102,20 @@ def recover_turkish_archive(football: "FootballService", now: datetime) -> dict[
     }
     records = football.records(football.history, "tur_sl")
     detailed = match_evidence_many(football, set(indexed), now, fields=("detail",))
-    updates, verified = [], []
+    updates = []
+    verified: dict[str, JsonValue] = {}
     counts = {"results": 0, "kickoffs": 0, "records_changed": 0}
     for fixture in records:
         key = identity(fixture)
-        if key in indexed and (
-            recovered := reconcile_result(
-                fixture, indexed[key], detailed.get(key, {}).get("detail", {}), now
-            )
-        ):
+        source = detailed.get(key, {}).get("detail", {})
+        if key in indexed and (recovered := reconcile_result(fixture, indexed[key], source, now)):
             counts["results"] += fixture.result is None
             counts["kickoffs"] += fixture.kickoff is None
             updates.append(recovered)
-            verified.append(key)
+            verified[key] = {
+                "source_match": source.get("match"),
+                "source_retrieved_at": source.get("retrieved_at"),
+            }
     if updates:
         inserted, changed, _ = football.repository.ingest(updates)
         counts["records_changed"] = inserted + changed
@@ -121,7 +124,7 @@ def recover_turkish_archive(football: "FootballService", now: datetime) -> dict[
                 db,
                 f"turkish-history-recovery:{now.isoformat()}",
                 "pitch_history_recovery",
-                {**counts, "canonical": list[JsonValue](verified)},
+                {**counts, "canonical": list[JsonValue](verified), "sources": verified},
                 now,
             )
     return counts

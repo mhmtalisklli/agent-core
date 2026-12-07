@@ -69,7 +69,10 @@ def integer_stats(data: Any) -> dict[str, tuple[int, int]]:
     return {key: next(iter(pairs)) for key, pairs in values.items() if key and len(pairs) == 1}
 
 
-def labels(data: Any) -> dict[str, int]:
+def labels(data: Any, *, competition: str = "") -> dict[str, int]:
+    # UEFA whole-match counts can include extra time.
+    if competition.startswith("uefa_"):
+        return {}
     values = integer_stats(data)
     result = {category: sum(values[key]) for category, key in KEYS.items() if key in values}
     if "corners" in values:

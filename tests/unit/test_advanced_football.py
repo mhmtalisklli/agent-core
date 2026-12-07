@@ -32,13 +32,14 @@ def test_count_labels_ignore_duplicates_agreeing_but_reject_conflict():
             },
         ]
     }
-    assert labels(data) == {
+    assert labels(data, competition="eng_pl") == {
         "corners": 2,
         "home_corners": 0,
         "away_corners": 2,
         "yellow_cards": 0,
         "shots_on_target": 2,
     }
+    assert labels(data, competition="uefa_el") == {}
 
 
 def test_count_models_use_independent_chronological_windows():

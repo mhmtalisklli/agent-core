@@ -263,7 +263,7 @@ def normalize(fixture: Fixture, data: Mapping[str, Payload]) -> NativeMatch | No
                 player_lines(good.get("players", {}).get("data"), teams[index], lineup_ids),
             )
         )
-    native_targets = {} if fixture.competition.startswith("uefa_") else labels(stats)
+    native_targets = labels(stats, competition=fixture.competition)
     referee_name = details.get("referee") if isinstance(details, dict) else None
     return NativeMatch(
         (sides[0], sides[1]),

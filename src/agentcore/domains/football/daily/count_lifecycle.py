@@ -364,7 +364,7 @@ def evaluate_shadows(football: FootballService, db: Session, now: datetime) -> l
         fixture = observed[snapshot.fixture]
         stats = details.get(snapshot.fixture, {}).get("stats", {})
         actual = (
-            labels(stats.get("data"))
+            labels(stats.get("data"), competition=fixture.competition)
             if (stats.get("status") == "observed" and stats.get("phase") == "post_match")
             else {}
         )

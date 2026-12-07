@@ -87,13 +87,26 @@ def test_archive_repair_requires_agreeing_score_and_actual_detail():
         "score_away": 1,
         "round_name": "Round 12",
     }
-    detail = {"phase": "post_match", "status": "observed", "match": "m_abcdef", "data": listing}
+    detail = {
+        "phase": "post_match",
+        "status": "observed",
+        "match": "m_abcdef",
+        "data": listing,
+        "retrieved_at": (at + timedelta(hours=3)).isoformat(),
+    }
     recovered = reconcile_result(fixture(), listing, detail, now)
     assert recovered is not None and recovered.result is not None
     assert recovered.kickoff == at and recovered.result.home == 2
     assert recovered.corroboration.provider == "pitchapi"
+    assert recovered.corroboration.retrieved_at == now
     assert reconcile_result(fixture(), {**listing, "score_home": 5}, detail, now) is None
     assert reconcile_result(fixture(), listing, {**detail, "phase": "pre_match"}, now) is None
+    assert reconcile_result(fixture(), listing, {**detail, "retrieved_at": None}, now) is None
+    future = now + timedelta(seconds=1)
+    assert (
+        reconcile_result(fixture(), listing, {**detail, "retrieved_at": future.isoformat()}, now)
+        is None
+    )
 
 
 def test_scope_round_robin_and_predicted_lineups():

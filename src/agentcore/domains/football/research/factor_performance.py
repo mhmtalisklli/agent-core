@@ -60,12 +60,8 @@ def score_research(
         for category, distribution in review.joint_goals.items():
             goals[f"{dataset}:{row.competition}:{category}"].append((distribution, truth[category]))
         detail = details.get(key, {}).get("stats", {})
-        if (
-            detail.get("phase") == "post_match"
-            and detail.get("status") == "observed"
-            and not row.competition.startswith("uefa_")
-        ):
-            truth.update(labels(detail.get("data")))
+        if detail.get("phase") == "post_match" and detail.get("status") == "observed":
+            truth.update(labels(detail.get("data"), competition=row.competition))
         halves = half_totals(fixture, observed)
         if halves is not None:
             truth.update(first_half_goals=halves[0], second_half_goals=halves[1])
