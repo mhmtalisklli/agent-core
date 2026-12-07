@@ -75,3 +75,5 @@ through the durable outbox.
 The [football domain](../football/architecture.md) connects through versioned agent and workflow registrations.
 
 Football research uses [append-only evidence and independent audits](../football/research/predictions.md).
+
+The [football data research extension](../tasks/TASK-010.1.md) persists source-scoped facts and coverage separately from the statistical prediction pipeline.

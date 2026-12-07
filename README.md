@@ -185,3 +185,5 @@ TASK-008 adds [durable scheduling and platform specialists](docs/tasks/TASK-008.
 TASK-009 adds the [auditable football domain](docs/tasks/TASK-009.md).
 
 TASK-010 adds [statistical football research and immutable predictions](docs/tasks/TASK-010.md).
+
+See [TASK-010.1](docs/tasks/TASK-010.1.md) for source permissions, coverage and local data operations.

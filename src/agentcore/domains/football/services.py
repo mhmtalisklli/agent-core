@@ -14,6 +14,7 @@ from agentcore.domains.football.contracts import (
     IngestionReport,
     TeamForm,
 )
+from agentcore.domains.football.data_research import DataReport, DataResearch
 from agentcore.domains.football.providers import (
     FootballProvider,
     HTTPFootballProvider,
@@ -44,6 +45,7 @@ class FootballService:
         self.archive_seasons: frozenset[str] = frozenset(
             configuration.get("archive_seasons", [self.history])
         )
+        self.data_research = DataResearch(self)
         self.research = Research(repository, tuple(item.id for item in self.competitions))
         self.research.current_season = self.current
         self.provider = provider or HTTPFootballProvider(
@@ -380,4 +382,8 @@ class FootballService:
                 ("football_digest", "football:audit", "read_only", self.digest),
             )
         }
+        schemas.register("football.data-report@1", DataReport)
+        agents[("football_data_research", "1.0.0")] = typed_agent(
+            FootballInput, self.data_research.run
+        )
         return {**agents, **self.research.register(schemas)}

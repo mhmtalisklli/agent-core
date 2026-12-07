@@ -52,12 +52,16 @@ class FootballRepository:
 
     def reserve(self, provider: str) -> None:
         now = datetime.now(UTC)
+        limit = min(
+            self.daily_limit,
+            {"football_charts": 25, "openligadb": 6}.get(provider, self.daily_limit),
+        )
         with self.sessions.begin() as db:
             db.execute(text("SELECT pg_advisory_xact_lock(913790421)"))
             row = db.get(UsageRow, (provider, now.date()))
             if row is None:
                 db.add(UsageRow(provider=provider, day=now.date(), requests=1, last_at=now))
-            elif row.requests >= self.daily_limit:
+            elif row.requests >= limit:
                 raise ProviderFault("daily_budget_exhausted")
             else:
                 row.requests += 1

@@ -80,6 +80,9 @@ SCHEDULE_COMMANDS = frozenset(
 RESEARCH_COMMANDS = frozenset(
     {
         CommandName.FOOTBALLCOVERAGE,
+        CommandName.FOOTBALLMISSING,
+        CommandName.FOOTBALLRESEARCHSOURCES,
+        CommandName.FOOTBALLDATASTATUS,
         CommandName.FOOTBALLMODELS,
         CommandName.MODELTRAIN,
         CommandName.BACKTEST,
@@ -247,6 +250,12 @@ class MasterAgent:
         if self.scheduler.owner() != owner:
             return Reply("Futbol araştırması için yetkiniz yok.")
         name = command.name
+        if name in {
+            CommandName.FOOTBALLMISSING,
+            CommandName.FOOTBALLRESEARCHSOURCES,
+            CommandName.FOOTBALLDATASTATUS,
+        }:
+            return Reply("\n".join(football.data_research.lines(name.value)))
         if name == CommandName.FOOTBALLMODELS:
             return Reply(f"{MODEL_VERSION} · " + ", ".join(NAMES))
         if name == CommandName.FOOTBALLCOVERAGE:

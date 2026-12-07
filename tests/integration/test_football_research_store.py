@@ -93,3 +93,62 @@ async def test_prospective_probabilities_with_persisted_evidence(service):
         "sentetik ileri tarihli özellik reddedildi"
         in (await research.audit(context, Request())).lines
     )
+
+
+@pytest.mark.anyio
+async def test_data_research_persists_squad_coverage_and_stable_fingerprint(service, monkeypatch):
+    from pathlib import Path
+
+    from agentcore.contracts import AgentContext
+    from agentcore.domains.football.contracts import FootballInput
+    from agentcore.domains.football.data_research import DataResearch
+    from agentcore.domains.football.repositories import FootballRepository
+    from agentcore.domains.football.services import FootballService
+    from agentcore.domains.football.supplemental import football_data_squads
+
+    async def catalog(self, provider, path):
+        return "verified", ["synthetic:2026"], {}
+
+    monkeypatch.setattr(DataResearch, "discover", catalog)
+    football = FootballService(
+        FootballRepository(service.sessions), Path("config/football/catalog.toml")
+    )
+    now = datetime.now(UTC)
+    squad = football_data_squads(
+        {
+            "teams": [{"id": 123, "name": "Synthetic", "squad": [{"id": 456, "name": "Player"}]}],
+            "count": 1,
+            "season": {"startDate": "2026-08-01"},
+        },
+        "eng_pl",
+        "2026-27",
+        "https://example.test",
+    )
+    with service.sessions.begin() as db:
+        ResearchStore.put(
+            db, f"squads:test:{uuid4()}", "squad_snapshot", squad.model_dump(mode="json"), now
+        )
+    context = AgentContext(
+        run_id=uuid4(),
+        correlation_id=uuid4(),
+        permissions=frozenset(
+            {
+                "football:data-research",
+            }
+        ),
+    )
+    first = await football.data_research.run(context, FootballInput())
+    second = await football.data_research.run(context, FootballInput())
+    assert set(first.coverage) == set(football.enabled)
+    assert first.fingerprint == second.fingerprint
+    rows = ResearchStore(service.sessions).latest("coverage_matrix")[0]["rows"]
+    provider = next(
+        row
+        for row in rows
+        if row["competition"] == "eng_pl"
+        and row["season"] == "2026-27"
+        and row["provider"] == "football_data"
+    )
+    assert provider["fields"]["players"] == 1
+    assert provider["fields"]["injuries"] is None
+    assert provider["quality"] == "observed"

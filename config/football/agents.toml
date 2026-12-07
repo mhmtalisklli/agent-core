@@ -114,3 +114,12 @@ input_schema = "football.research.input@1"
 output_schema = "football.research.report@1"
 permissions = ["football:research"]
 policy = { timeout_seconds = 60, max_attempts = 1 }
+
+[[agents]]
+id = "football_data_research"
+version = "1.0.0"
+implementation = "football_data_research"
+input_schema = "football.input@1"
+output_schema = "football.data-report@1"
+permissions = ["football:data-research"]
+policy = { timeout_seconds = 60, max_attempts = 1 }

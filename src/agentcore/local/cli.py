@@ -20,6 +20,8 @@ from agentcore.communication.contracts import Capability, OperatorBinding, Opera
 from agentcore.communication.engine import CommunicationEngine, provision_operator
 from agentcore.communication.repository import CommunicationRepository
 from agentcore.domains.football.enrichment import enrich as enrich_football
+from agentcore.domains.football.providers import HTTPFootballProvider
+from agentcore.domains.football.supplemental import import_wyscout, squads
 from agentcore.local.control import (
     Control,
     private_directory,
@@ -396,27 +398,58 @@ def main() -> None:
         "provider", choices=["gemini", "groq", "openrouter", "deepseek", "bedrock", "huggingface"]
     )
     football = commands.add_parser("football").add_subparsers(dest="action", required=True)
-    football.add_parser("key").add_argument("provider", choices=["football_data", "api_football"])
+    football.add_parser("key").add_argument(
+        "provider", choices=["football_data", "api_football", "api_ninjas"]
+    )
     football_enrich = football.add_parser("enrich")
-    football_enrich.add_argument("provider", choices=["football_data", "api_football"])
+    football_enrich.add_argument(
+        "provider", choices=["football_data", "api_football", "openligadb", "football_charts"]
+    )
     football_enrich.add_argument("competition")
+    football_enrich.add_argument("--season")
     football_enrich.add_argument("--owner-free", action="store_true", required=True)
+    football_squads = football.add_parser("squads")
+    football_squads.add_argument("competition")
+    football_squads.add_argument("--owner-free", action="store_true", required=True)
+    football.add_parser("wyscout").add_argument("archive")
+    api_coverage = football.add_parser("api-coverage")
+    api_coverage.add_argument("competition")
+    api_coverage.add_argument("--owner-free", action="store_true", required=True)
     platform = commands.add_parser("schedule")
     platform.add_argument("action", choices=["list", "run", "pause", "resume"])
     platform.add_argument("name", nargs="?")
     arguments = parser.parse_args()
     command = arguments.command
     if command == "football":
-        if arguments.action == "enrich":
+        if arguments.action in {"enrich", "squads", "wyscout", "api-coverage"}:
             settings = local_settings()
             database = database_for(settings)
             try:
                 service = football_for(settings, database)
-                if not service or arguments.competition not in service.enabled:
+                if not service or (
+                    arguments.action != "wyscout" and arguments.competition not in service.enabled
+                ):
                     raise ValueError("Competition not provisioned")
-                report = asyncio.run(
-                    enrich_football(service, arguments.provider, arguments.competition)
-                )
+                report: dict[str, int] | dict[str, int | str] | dict[str, object]
+                if arguments.action == "wyscout":
+                    report = import_wyscout(service, arguments.archive)
+                elif arguments.action == "squads":
+                    report = asyncio.run(squads(service, arguments.competition))
+                elif arguments.action == "api-coverage":
+                    api_provider = HTTPFootballProvider(
+                        "api_football", service.repository, approved=True
+                    )
+                    report = asyncio.run(
+                        api_provider.league_coverage(
+                            service.enabled[arguments.competition], service.current
+                        )
+                    )
+                else:
+                    report = asyncio.run(
+                        enrich_football(
+                            service, arguments.provider, arguments.competition, arguments.season
+                        )
+                    )
                 print(json.dumps(report, ensure_ascii=False))
             finally:
                 database.dispose()

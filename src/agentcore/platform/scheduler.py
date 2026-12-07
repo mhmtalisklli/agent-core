@@ -232,14 +232,19 @@ class Scheduler:
             notify=run.status == RunStatus.FAILED and item.attempt > 1 and item.state != "retry",
         )
         if succeeded and run.output:
-            if plan.notify_on_success:
+            fingerprint = run.output.get("fingerprint") if plan.notify_on_change else None
+            previous = self._previous(db, EventKind.REPORT, plan.id) if fingerprint else None
+            changed = isinstance(fingerprint, str) and (
+                previous is None or previous.data.get("fingerprint") != fingerprint
+            )
+            if plan.notify_on_success or changed:
                 record(
                     db,
                     f"report:{run.id}",
                     EventKind.REPORT,
                     plan.id,
                     now,
-                    {"run": str(run.id)},
+                    {"run": str(run.id), "fingerprint": fingerprint},
                     notify=True,
                 )
             self._observe(db, item, run, now)

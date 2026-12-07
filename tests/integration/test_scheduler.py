@@ -131,3 +131,34 @@ async def test_specialist_reports_and_budget_before_model_io(settings, service):
         await specialists.health(
             context.model_copy(update={"permissions": frozenset()}), HealthInput()
         )
+
+
+def test_report_fingerprint_notifies_only_on_change(service):
+    from agentcore.contracts import RunStatus
+    from agentcore.persistence.models import RunRow
+
+    owner = uuid4()
+    plan = schedule().model_copy(update={"notify_on_change": True})
+    scheduler = Scheduler(service, {plan.id: plan}, lambda: owner)
+    now = datetime.now(UTC)
+    scheduler.control(plan.id, "run", owner, uuid4())
+    with service.sessions.begin() as db:
+        occurrence = db.scalar(select(OccurrenceRow).where(OccurrenceRow.schedule_id == plan.id))
+        for offset, result in enumerate(("one", "one", "two", "two")):
+            run = RunRow(
+                id=uuid4(),
+                owner_id=owner,
+                status=RunStatus.SUCCEEDED,
+                workflow_id="deterministic",
+                output={"fingerprint": result},
+            )
+            scheduler._complete(db, occurrence, run, now + timedelta(seconds=offset))
+        reports = db.scalars(
+            select(PlatformEventRow)
+            .where(
+                PlatformEventRow.source == plan.id,
+                PlatformEventRow.kind == EventKind.REPORT,
+            )
+            .order_by(PlatformEventRow.created_at)
+        ).all()
+        assert [row.data["fingerprint"] for row in reports] == ["one", "two"]

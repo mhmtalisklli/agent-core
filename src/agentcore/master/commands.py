@@ -31,6 +31,9 @@ class CommandName(StrEnum):
     EVALUATE = "evaluate"
     EVALUATIONRESULTS = "evaluationresults"
     FOOTBALLCOVERAGE = "footballcoverage"
+    FOOTBALLDATASTATUS = "footballdatastatus"
+    FOOTBALLRESEARCHSOURCES = "footballresearchsources"
+    FOOTBALLMISSING = "footballmissing"
     FOOTBALLMODELS = "footballmodels"
     MODELTRAIN = "modeltrain"
     BACKTEST = "backtest"
@@ -82,6 +85,9 @@ CAPABILITIES = {
     CommandName.EVALUATE: Capability.SUBMIT,
     CommandName.EVALUATIONRESULTS: Capability.USAGE,
     CommandName.FOOTBALLCOVERAGE: Capability.RUNS,
+    CommandName.FOOTBALLDATASTATUS: Capability.RUNS,
+    CommandName.FOOTBALLRESEARCHSOURCES: Capability.RUNS,
+    CommandName.FOOTBALLMISSING: Capability.RUNS,
     CommandName.FOOTBALLMODELS: Capability.RUNS,
     CommandName.MODELTRAIN: Capability.SUBMIT,
     CommandName.BACKTEST: Capability.SUBMIT,

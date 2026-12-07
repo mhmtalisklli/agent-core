@@ -51,6 +51,9 @@ ROOTS = {
     "openfootball": "https://raw.githubusercontent.com/openfootball/football.json",
     "football_data": "https://api.football-data.org",
     "api_football": "https://v3.football.api-sports.io",
+    "openligadb": "https://api.openligadb.de",
+    "football_charts": "https://api.football-charts.com",
+    "api_ninjas": "https://api.api-ninjas.com",
 }
 MAX_BYTES = 1_500_000
 MAX_ROWS = 800
@@ -108,8 +111,10 @@ class HTTPFootballProvider:
     async def _get(
         self, path: str, params: dict[str, str], *, as_text: bool = False
     ) -> tuple[Any, str]:
-        headers = {}
-        if self.id != "openfootball":
+        headers = {"User-Agent": "AgentCore (+https://github.com/mhmtalisklli/agent-core)"}
+        if self.id not in {"openfootball", "openligadb", "football_charts"}:
+            if self.id == "api_ninjas":
+                raise ProviderFault("provider_storage_prohibited")
             if not self.approved:
                 raise ProviderFault("free_account_not_approved")
             try:
@@ -126,7 +131,7 @@ class HTTPFootballProvider:
             transport=self.transport,
             headers=headers,
         ) as client:
-            for attempt in range(2):
+            for attempt in range(1 if self.id == "openligadb" else 2):
                 self.budget.reserve(self.id)
                 try:
                     async with client.stream(
@@ -150,7 +155,7 @@ class HTTPFootballProvider:
                             raise ProviderFault("rate_limited")
                         if result.status_code in {401, 403}:
                             raise ProviderFault("authorization_or_coverage")
-                        if result.status_code >= 500 and attempt == 0:
+                        if result.status_code >= 500 and attempt == 0 and self.id != "openligadb":
                             await asyncio.sleep(0.3)
                             continue
                         if result.status_code != 200:
@@ -204,14 +209,7 @@ class HTTPFootballProvider:
                 "matches",
             )
         else:
-            status, _ = await self._get("/status", {})
-            account = status.get("response") if isinstance(status, dict) else None
-            subscription = account.get("subscription") if isinstance(account, dict) else None
-            if (
-                not isinstance(subscription, dict)
-                or str(subscription.get("plan")).lower() != "free"
-            ):
-                raise ProviderFault("free_account_unverified")
+            await self.verify_free()
             path, params, key = "/fixtures", {"league": code, "season": season[:4]}, "response"
         raw, url = await self._get(path, params)
         if not isinstance(raw, dict) or raw.get("errors"):
@@ -228,6 +226,60 @@ class HTTPFootballProvider:
             return [self.normalize(row, competition, season, url, now) for row in rows]
         except (KeyError, ValueError, TypeError, AttributeError):
             raise ProviderFault("invalid_fixture_payload") from None
+
+    async def verify_free(self) -> None:
+        if self.id != "api_football":
+            raise ProviderFault("unsupported_account_verification")
+        status, _ = await self._get("/status", {})
+        account = status.get("response") if isinstance(status, dict) else None
+        subscription = account.get("subscription") if isinstance(account, dict) else None
+        if (
+            not isinstance(subscription, dict)
+            or str(subscription.get("plan")).lower() != "free"
+            or subscription.get("active") is False
+        ):
+            raise ProviderFault("free_account_unverified")
+
+    async def league_coverage(self, competition: Competition, season: str) -> dict[str, object]:
+        code = competition.sources.get("api_football", "")
+        if (
+            not competition.enabled
+            or not code.isdecimal()
+            or not re.fullmatch(r"20\d{2}-\d{2}", season)
+        ):
+            raise ProviderFault("coverage_unavailable")
+        await self.verify_free()
+        payload, _ = await self._get("/leagues", {"id": code, "season": season[:4]})
+        if not isinstance(payload, dict) or payload.get("errors"):
+            raise ProviderFault("upstream_access_or_coverage")
+        rows = payload.get("response")
+        if not isinstance(rows, list) or len(rows) != 1:
+            raise ProviderFault("season_unavailable")
+        matches = [row for row in rows[0].get("seasons", []) if str(row.get("year")) == season[:4]]
+        if str(rows[0].get("league", {}).get("id")) != code or len(matches) != 1:
+            raise ProviderFault("season_unavailable")
+        coverage = matches[0].get("coverage")
+        if not isinstance(coverage, dict):
+            raise ProviderFault("coverage_unavailable")
+        fields = {
+            key: value
+            for key, value in coverage.items()
+            if key
+            in {
+                "fixtures",
+                "standings",
+                "players",
+                "injuries",
+                "top_scorers",
+                "top_assists",
+            }
+        }
+        return {
+            "competition": competition.id,
+            "season": season,
+            "coverage": fields,
+            "quota": self.quota,
+        }
 
     def normalize(
         self, row: Any, competition: Competition, season: str, url: str, now: datetime

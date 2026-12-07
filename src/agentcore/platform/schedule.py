@@ -22,6 +22,7 @@ class Schedule(Contract):
     manual_only: bool = False
     enabled: bool = True
     notify_on_success: bool = False
+    notify_on_change: bool = False
     missed: Literal["skip", "latest", "catch_up"] = "latest"
     catch_up_limit: int = Field(default=10, ge=1, le=30)
     grace_seconds: int = Field(default=60, ge=1, le=3600)
@@ -73,6 +74,8 @@ class Schedule(Contract):
         omit = {"catch_up_limit"} if self.missed != "catch_up" else set()
         if not self.notify_on_success:
             omit.add("notify_on_success")
+        if not self.notify_on_change:
+            omit.add("notify_on_change")
         if not self.manual_only:
             omit.add("manual_only")
         return sha256(self.model_dump_json(exclude=omit).encode()).hexdigest()

@@ -109,3 +109,10 @@ id = "football_champions_archive"
 workflow = "football_history"
 manual_only = true
 input = { season = "2024-25", competition = "uefa_cl" }
+
+[[schedules]]
+id = "football_data_research"
+workflow = "football_data_research"
+cron = "17 9 * * *"
+max_duration_seconds = 120
+notify_on_change = true
