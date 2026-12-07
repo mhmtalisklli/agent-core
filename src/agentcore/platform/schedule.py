@@ -1,0 +1,66 @@
+import tomllib
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from pathlib import Path
+from typing import Literal
+from zoneinfo import ZoneInfo
+
+from croniter import croniter
+from pydantic import AwareDatetime, Field, TypeAdapter, model_validator
+
+from agentcore.contracts import Contract, Payload
+
+
+class Schedule(Contract):
+    id: str = Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")
+    workflow: str = Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")
+    input: Payload = Field(default_factory=dict)
+    timezone: str = "Europe/Istanbul"
+    interval_seconds: int | None = Field(default=None, ge=5, le=604800)
+    cron: str | None = None
+    once: AwareDatetime | None = None
+    enabled: bool = True
+    missed: Literal["skip", "latest", "catch_up"] = "latest"
+    grace_seconds: int = Field(default=60, ge=1, le=3600)
+    max_duration_seconds: int = Field(default=120, ge=5, le=3600)
+    max_attempts: int = Field(default=1, ge=1, le=3)
+    retry_seconds: int = Field(default=60, ge=5, le=3600)
+    priority: int = Field(default=20, ge=10, le=40)
+
+    @model_validator(mode="after")
+    def validate_schedule(self) -> "Schedule":
+        ZoneInfo(self.timezone)
+        if sum(value is not None for value in (self.interval_seconds, self.cron, self.once)) != 1:
+            raise ValueError("Configure one schedule trigger")
+        if self.cron and (len(self.cron.split()) != 5 or not croniter.is_valid(self.cron)):
+            raise ValueError("Expected valid five-field cron")
+        return self
+
+    def following(self, after: datetime) -> datetime | None:
+        if self.once is not None:
+            return None
+        if self.interval_seconds is not None:
+            return after + timedelta(seconds=self.interval_seconds)
+        assert self.cron is not None
+        return (
+            croniter(self.cron, after.astimezone(ZoneInfo(self.timezone)))
+            .get_next(datetime)
+            .astimezone(UTC)
+        )
+
+    def first(self, now: datetime) -> datetime | None:
+        return self.once.astimezone(UTC) if self.once else self.following(now)
+
+    def fingerprint(self) -> str:
+        return sha256(self.model_dump_json().encode()).hexdigest()
+
+
+def load(path: Path) -> dict[str, Schedule]:
+    with path.open("rb") as stream:
+        rows = TypeAdapter(list[Schedule]).validate_python(tomllib.load(stream)["schedules"])
+    result = {row.id: row for row in rows}
+    if len(rows) > 32:
+        raise ValueError("At most 32 provisioned schedules are supported")
+    if len(rows) != len(result):
+        raise ValueError("Duplicate schedule ID")
+    return result

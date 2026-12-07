@@ -548,3 +548,41 @@ def test_batch_permissions_and_ambiguous_follow_up(service, harness):
     reply = provider.delivered[-1].content
     assert "Çalıştırma kimliğini belirtin" in reply.text
     assert not reply.artifacts
+
+
+def test_master_schedule_commands_and_durable_platform_outbox(service, harness):
+    from agentcore.platform.events import EventKind, record
+    from agentcore.platform.schedule import Schedule
+    from agentcore.platform.scheduler import Scheduler
+
+    account, operator, _, provider, clock = harness
+    plan = Schedule(
+        id=f"example_{uuid4().hex}",
+        workflow="deterministic",
+        interval_seconds=600,
+        input={"values": [2, 3]},
+    )
+    scheduler = Scheduler(service, {plan.id: plan}, lambda: operator.id)
+    first = communication(service, harness)
+    first.master.scheduler = scheduler
+    for command in (
+        f"/schedulepause {plan.id}",
+        f"/scheduleresume {plan.id}",
+        f"/runnow {plan.id}",
+    ):
+        say(harness, command)
+        with first.start():
+            drain(first)
+    assert "duraklatılmış" in provider.delivered[-3].content.text
+    assert "etkin" in provider.delivered[-2].content.text
+    assert "Kuyruğa alındı" in provider.delivered[-1].content.text
+    run = service.owned_runs(operator.id)[0]
+    key = f"test:{run.id}"
+    with service.sessions.begin() as db:
+        record(db, key, EventKind.RECOVERED, plan.id, clock(), {"run": str(run.id)}, notify=True)
+    for _ in range(2):
+        restarted = communication(service, harness)
+        restarted.master.scheduler = scheduler
+        with restarted.start():
+            drain(restarted)
+    assert sum(row.dedup_key == f"platform:{key}" for row in messages(service, account)) == 1

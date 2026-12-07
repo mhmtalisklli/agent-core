@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add a durable scheduler, platform specialist workflows and owner-scoped event notifications.
+
 - Persist bounded, owner-scoped task delegations and audit typed deterministic tools.
 - Classify provider data, discover disabled catalog candidates and record independent Turkish evaluations.
 

@@ -1,0 +1,26 @@
+[[agents]]
+id = "system_monitor"
+version = "1.0.0"
+implementation = "system_monitor"
+input_schema = "health.input@1"
+output_schema = "health.report@1"
+permissions = ["platform:health"]
+policy = { timeout_seconds = 10, max_attempts = 1 }
+
+[[agents]]
+id = "model_research"
+version = "1.0.0"
+implementation = "model_research"
+input_schema = "research.input@1"
+output_schema = "research.report@1"
+permissions = ["platform:catalog"]
+policy = { timeout_seconds = 30, max_attempts = 1 }
+
+[[agents]]
+id = "model_evaluation"
+version = "1.0.0"
+implementation = "model_evaluation"
+input_schema = "evaluation.input@1"
+output_schema = "evaluation.report@1"
+permissions = ["platform:evaluate"]
+policy = { timeout_seconds = 60, max_attempts = 1 }

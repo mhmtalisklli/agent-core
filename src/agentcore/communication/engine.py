@@ -409,6 +409,38 @@ class CommunicationEngine:
                     now,
                     suppressed=suppressed,
                 )
+            platform = repo.platform_notifications(self.account_id) if self.master.scheduler else ()
+            for platform_event, run, conversation in platform:
+                details, priority = self.master.platform_notification(
+                    platform_event.kind, run.id, platform_event.data.get("severity") == "critical"
+                )
+                identity = repo.identity(conversation.id)
+                suppressed = (
+                    identity is None
+                    or Capability.RUNS not in identity[1].capabilities
+                    or priority < repo.preference(conversation.operator_id)
+                )
+                repo.enqueue(
+                    self.account_id,
+                    NotificationIntent(
+                        event_key=f"platform:{platform_event.key}",
+                        conversation_id=conversation.id,
+                        correlation_id=run.correlation_id,
+                        priority=priority,
+                        run_id=run.id,
+                        content=MessageContent(
+                            text=details,
+                            artifacts=()
+                            if suppressed
+                            else self.master.platform_attachment(
+                                platform_event.kind, run.id, conversation.operator_id
+                            ),
+                        ),
+                        required_capability=Capability.RUNS,
+                    ),
+                    now,
+                    suppressed=suppressed,
+                )
             errors = repo.operational_errors(self.account_id)
             for row in errors:
                 assert row.conversation_id is not None
@@ -434,7 +466,7 @@ class CommunicationEngine:
                     now,
                     suppressed=suppressed,
                 )
-        return len(events) + len(errors)
+        return len(events) + len(errors) + len(platform)
 
     def _claim_delivery(self) -> tuple[UUID, OutboundMessage] | None:
         now = self.clock()

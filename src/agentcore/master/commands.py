@@ -1,3 +1,4 @@
+import re
 from enum import StrEnum
 from uuid import UUID
 
@@ -20,6 +21,15 @@ class CommandName(StrEnum):
     BATCH = "batch"
     BATCHSTATUS = "batchstatus"
     CAPABILITIES = "capabilities"
+    SCHEDULES = "schedules"
+    SCHEDULE = "schedule"
+    SCHEDULEPAUSE = "schedulepause"
+    SCHEDULERESUME = "scheduleresume"
+    RUNNOW = "runnow"
+    SYSTEMHEALTH = "systemhealth"
+    MODELRESEARCH = "modelresearch"
+    EVALUATE = "evaluate"
+    EVALUATIONRESULTS = "evaluationresults"
     CANCEL = "cancel"
     APPROVALS = "approvals"
     APPROVE = "approve"
@@ -45,6 +55,15 @@ CAPABILITIES = {
     CommandName.BATCH: Capability.SUBMIT,
     CommandName.BATCHSTATUS: Capability.RUNS,
     CommandName.CAPABILITIES: Capability.STATUS,
+    CommandName.SCHEDULES: Capability.RUNS,
+    CommandName.SCHEDULE: Capability.RUNS,
+    CommandName.SCHEDULEPAUSE: Capability.SUBMIT,
+    CommandName.SCHEDULERESUME: Capability.SUBMIT,
+    CommandName.RUNNOW: Capability.SUBMIT,
+    CommandName.SYSTEMHEALTH: Capability.STATUS,
+    CommandName.MODELRESEARCH: Capability.SUBMIT,
+    CommandName.EVALUATE: Capability.SUBMIT,
+    CommandName.EVALUATIONRESULTS: Capability.USAGE,
     CommandName.CANCEL: Capability.CANCEL,
     CommandName.APPROVALS: Capability.APPROVALS,
     CommandName.APPROVE: Capability.DECIDE,
@@ -62,6 +81,7 @@ CAPABILITIES = {
 class Command(Contract):
     name: CommandName
     identifier: UUID | None = None
+    schedule: str | None = None
     workflow: str | None = None
     payload: Payload | None = None
     delegation: DelegationRequest | None = None
@@ -82,6 +102,15 @@ def parse(message: str) -> Command | None:
     arguments = arguments.strip()
     try:
         command = CommandName(name[1:])
+        if command in {
+            CommandName.SCHEDULE,
+            CommandName.SCHEDULEPAUSE,
+            CommandName.SCHEDULERESUME,
+            CommandName.RUNNOW,
+        }:
+            if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", arguments):
+                raise InvalidCommand("Geçerli bir zamanlama adı belirtin.")
+            return Command(name=command, schedule=arguments)
         if command == CommandName.BATCH:
             if len(arguments) > 4096:
                 raise InvalidCommand("En fazla üç iş ve 4096 karakter kullanın.")

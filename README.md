@@ -179,3 +179,5 @@ explicit synthetic-only evaluation with eligible cloud providers.
 
 TASK-007 adds owner-scoped batch delegation, disabled-by-default model discovery and a frozen Turkish
 evaluation set. See [TASK-007](docs/tasks/TASK-007.md) for commands and provider onboarding.
+
+TASK-008 adds [durable scheduling and platform specialists](docs/tasks/TASK-008.md).

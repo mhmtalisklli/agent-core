@@ -21,6 +21,7 @@ from agentcore.contracts import ApprovalDecision, RunStatus, StartRun
 from agentcore.master.commands import CAPABILITIES, Command, CommandName, InvalidCommand, parse
 from agentcore.master.delegation import prepare
 from agentcore.master.intents import Intent, TurkishInterpreter
+from agentcore.platform.scheduler import Scheduler
 from agentcore.services.runs import Conflict, InvalidInput, NotFound, RunService
 
 
@@ -58,6 +59,21 @@ STATUS = {
 }
 
 
+SCHEDULE_COMMANDS = frozenset(
+    {
+        CommandName.SCHEDULES,
+        CommandName.SCHEDULE,
+        CommandName.SCHEDULEPAUSE,
+        CommandName.SCHEDULERESUME,
+        CommandName.RUNNOW,
+        CommandName.SYSTEMHEALTH,
+        CommandName.MODELRESEARCH,
+        CommandName.EVALUATE,
+        CommandName.EVALUATIONRESULTS,
+    }
+)
+
+
 class MasterAgent:
     def __init__(
         self,
@@ -67,12 +83,14 @@ class MasterAgent:
         provider_status: Callable[[], str] | None = None,
         report: Callable[[UUID, UUID], ArtifactReference] | None = None,
         interpreter: TurkishInterpreter | None = None,
+        scheduler: Scheduler | None = None,
     ) -> None:
         self.runs = runs
         self.worker_ready = worker_ready
         self.provider_status = provider_status
         self.report = report
         self.interpreter = interpreter
+        self.scheduler = scheduler
 
     def handle(
         self,
@@ -127,6 +145,97 @@ class MasterAgent:
             return Reply("Girdi, iş akışının şemasına uymuyor.")
         except Conflict:
             return Reply("İşlem bu kaydın mevcut durumuyla uyuşmuyor.")
+
+    def platform_notification(
+        self, kind: str, run_id: UUID, critical: bool = False
+    ) -> tuple[str, NotificationPriority]:
+        labels = {
+            "service_degraded": (
+                "AgentCore sağlık denetimi bir aksama doğruladı.",
+                NotificationPriority.HIGH,
+            ),
+            "service_recovered": (
+                "AgentCore sağlık denetimi toparlanmayı doğruladı.",
+                NotificationPriority.HIGH,
+            ),
+            "workflow_failed": (
+                "Zamanlanan iş yeniden denemelerden sonra başarısız.",
+                NotificationPriority.HIGH,
+            ),
+            "new_model_discovered": (
+                "Model kataloğu araştırma raporu hazır.",
+                NotificationPriority.NORMAL,
+            ),
+            "model_price_changed": (
+                "Model fiyatı değişikliği gözlemlendi.",
+                NotificationPriority.NORMAL,
+            ),
+            "evaluation_completed": (
+                "Sentetik model değerlendirme raporu hazır.",
+                NotificationPriority.NORMAL,
+            ),
+            "model_regression_detected": (
+                "Karşılaştırılabilir model ölçümünde gerileme var.",
+                NotificationPriority.HIGH,
+            ),
+            "provider_unavailable": ("Sağlayıcı erişilemiyor.", NotificationPriority.HIGH),
+            "provider_recovered": (
+                "Sağlayıcının erişilebilirliği doğrulandı.",
+                NotificationPriority.HIGH,
+            ),
+            "quota_exhausted": ("Sağlayıcı kotası doldu.", NotificationPriority.NORMAL),
+        }
+        label, priority = labels.get(
+            kind, ("Platform denetimi tamamlandı.", NotificationPriority.NORMAL)
+        )
+        return f"{label} /report {run_id}", NotificationPriority.CRITICAL if critical else priority
+
+    def platform_attachment(
+        self, kind: str, run_id: UUID, owner: UUID
+    ) -> tuple[ArtifactReference, ...]:
+        if self.report is None or kind != "evaluation_completed":
+            return ()
+        try:
+            return (self.report(run_id, owner),)
+        except (ValueError, OSError, NotFound, Conflict):
+            return ()
+
+    def _schedule(self, context: CommandContext, command: Command) -> Reply:
+        scheduler = self.scheduler
+        owner = context.operator.id
+        if scheduler is None:
+            return Reply("Zamanlayıcı etkin değil.")
+        if scheduler.owner() != owner:
+            return Reply("Bu zamanlayıcı için yetkiniz yok.")
+        name = command.name
+        if name == CommandName.SCHEDULES:
+            return Reply(
+                "\n".join(
+                    scheduler.control(key, "read", owner, context.inbox_id)
+                    for key in scheduler.plans
+                )
+            )
+        if name in {CommandName.SYSTEMHEALTH, CommandName.EVALUATIONRESULTS}:
+            workflow = "system_monitor" if name == CommandName.SYSTEMHEALTH else "model_evaluation"
+            run = scheduler.latest_report(workflow, owner)
+            if run is None:
+                return Reply("Doğrulanmış uzman raporu henüz yok.")
+            return Reply(f"{workflow}: {json.dumps(run.output, ensure_ascii=False)[:3500]}", run.id)
+        actions = {
+            CommandName.SCHEDULEPAUSE: "pause",
+            CommandName.SCHEDULERESUME: "resume",
+            CommandName.RUNNOW: "run",
+            CommandName.MODELRESEARCH: "run",
+            CommandName.EVALUATE: "run",
+        }
+        target = command.schedule or (
+            "model_research" if name == CommandName.MODELRESEARCH else "model_evaluation"
+        )
+        action = actions.get(name, "read")
+        result = scheduler.control(target, action, owner, context.inbox_id)
+        return (
+            Reply(f"Kuyruğa alındı: {result}", UUID(result)) if action == "run" else Reply(result)
+        )
 
     def _intent_command(self, context: CommandContext, message: str, intent: Intent) -> Command:
         if len(message) > 850:
@@ -199,6 +308,8 @@ class MasterAgent:
         required = CAPABILITIES.get(name)
         if required is not None and required not in caps:
             return Reply("Bu işlem için yetkiniz yok.")
+        if name in SCHEDULE_COMMANDS:
+            return self._schedule(context, command)
         if name == CommandName.START:
             granted = ", ".join(sorted(caps)) or "yok"
             return Reply(f"Merhaba {context.operator.display_name}. Yetkileriniz: {granted}.")
@@ -224,10 +335,15 @@ class MasterAgent:
             )
             return Reply(f"Uygulama veritabanı erişilebilir. Yürütücü: {worker}.{provider}{model}")
         if name == CommandName.AGENTS:
-            entries = [
-                f"{agent.id}@{agent.version}: {'etkin' if agent.active else 'devre dışı'}"
-                for agent in self.runs.agents()[: command.limit]
-            ]
+            entries = []
+            for agent in self.runs.agents()[: command.limit]:
+                category = (
+                    "uzman"
+                    if any(p.startswith("platform:") for p in agent.permissions)
+                    else "örnek"
+                )
+                status = "etkin" if agent.active else "devre dışı"
+                entries.append(f"{agent.id}@{agent.version}: {category} · {status}")
             return Reply(f"Kayıtlı ajan sayısı: {len(self.runs.agents())}.\n" + "\n".join(entries))
         if name == CommandName.WORKFLOWS:
             entries = sorted(

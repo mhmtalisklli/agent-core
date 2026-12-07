@@ -68,12 +68,20 @@ class AgentRegistry:
         path: Path,
         implementations: dict[tuple[str, str], Agent],
         schemas: SchemaRegistry,
+        extension: Path | None = None,
     ) -> AgentRegistry:
         with path.open("rb") as stream:
             config = tomllib.load(stream)
         if set(config) != {"agents"}:
             raise ValueError("Agent configuration must contain an agents array")
         definitions = TypeAdapter(list[AgentDefinition]).validate_python(config["agents"])
+        if extension is not None:
+            with extension.open("rb") as stream:
+                definitions.extend(
+                    TypeAdapter(list[AgentDefinition]).validate_python(
+                        tomllib.load(stream)["agents"]
+                    )
+                )
         return cls(definitions, implementations, schemas)
 
     def list(self) -> list[AgentDefinition]:

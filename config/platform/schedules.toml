@@ -1,0 +1,21 @@
+[[schedules]]
+id = "system_monitor"
+workflow = "system_monitor"
+interval_seconds = 300
+priority = 40
+max_attempts = 2
+
+[[schedules]]
+id = "model_research"
+workflow = "model_research"
+cron = "0 8 * * *"
+priority = 20
+input = { digest = true }
+
+[[schedules]]
+id = "model_evaluation"
+workflow = "model_evaluation"
+cron = "0 9 * * 1"
+priority = 10
+max_duration_seconds = 240
+input = { cases = 4, token_budget = 20000 }

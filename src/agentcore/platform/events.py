@@ -1,0 +1,42 @@
+from datetime import datetime
+from enum import StrEnum
+
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import Session
+
+from agentcore.contracts import Payload
+from agentcore.platform.models import PlatformEventRow
+
+
+class EventKind(StrEnum):
+    TRIGGERED = "scheduled_triggered"
+    COMPLETED = "workflow_completed"
+    FAILED = "workflow_failed"
+    HEALTH = "health_observed"
+    DEGRADED = "service_degraded"
+    RECOVERED = "service_recovered"
+    PROVIDER_UNAVAILABLE = "provider_unavailable"
+    PROVIDER_RECOVERED = "provider_recovered"
+    QUOTA = "quota_exhausted"
+    CATALOG = "catalog_observed"
+    NEW_MODEL = "new_model_discovered"
+    PRICE = "model_price_changed"
+    EVALUATED = "evaluation_completed"
+    REGRESSION = "model_regression_detected"
+
+
+def record(
+    db: Session,
+    key: str,
+    kind: EventKind,
+    source: str,
+    now: datetime,
+    data: Payload,
+    *,
+    notify: bool = False,
+) -> None:
+    db.execute(
+        insert(PlatformEventRow)
+        .values(key=key, kind=kind, source=source, created_at=now, data=data, notify=notify)
+        .on_conflict_do_nothing(index_elements=[PlatformEventRow.key])
+    )

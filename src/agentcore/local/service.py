@@ -3,20 +3,24 @@ from __future__ import annotations
 import signal
 from datetime import timedelta
 from functools import partial
+from pathlib import Path
 from threading import Event, Thread
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import Engine, create_engine, func, select, text
 from sqlalchemy.orm import sessionmaker
 
 from agentcore.communication.artifacts import ArtifactStore
 from agentcore.communication.engine import CommunicationEngine
-from agentcore.communication.models import AccountRow, MessageRow
+from agentcore.communication.models import AccountRow, ConversationRow, MessageRow, OperatorRow
 from agentcore.examples.catalog import load_agents
 from agentcore.local.control import Control
 from agentcore.master.intents import TurkishInterpreter
 from agentcore.master.service import MasterAgent
-from agentcore.providers.catalog import ModelCatalog, ProviderRegistry
+from agentcore.platform.schedule import load as load_schedules
+from agentcore.platform.scheduler import Scheduler
+from agentcore.platform.specialists import Specialists, model_router
 from agentcore.providers.router import ModelRouter
 from agentcore.services.runs import RunService
 from agentcore.settings import Settings
@@ -46,14 +50,17 @@ def database_for(settings: Settings) -> Engine:
     )
 
 
-def runs_for(settings: Settings, engine: Engine) -> RunService:
-    agents = load_agents(settings.agent_config)
+def runs_for(
+    settings: Settings, engine: Engine, specialists: Specialists | None = None
+) -> RunService:
+    agents = load_agents(settings.agent_config, specialists.register if specialists else None)
     return RunService(
         sessionmaker(engine),
         agents,
         WorkflowRegistry.load(
             settings.workflow_config,
             agents,
+            Path("config/platform/workflows.toml") if specialists else None,
         ),
     )
 
@@ -89,6 +96,8 @@ def telegram_loop(
     worker: Worker,
     stop: Event,
     state: dict[str, Any],
+    router: ModelRouter | None = None,
+    scheduler: Scheduler | None = None,
 ) -> None:
     if not settings.telegram_enabled:
         state["connectivity"] = "disabled"
@@ -115,15 +124,11 @@ def telegram_loop(
                 interpreter = None
                 if settings.model_enabled:
                     try:
-                        model_router = ModelRouter(
-                            settings,
-                            runs.sessions,
-                            ModelCatalog.load(settings.model_catalog),
-                            ProviderRegistry(),
-                        )
-                        interpreter = TurkishInterpreter(
-                            model_router, settings.model_prompt.read_text()
-                        )
+                        if router is None:
+                            router = model_router(settings, database)
+                        if router is None:
+                            raise ValueError("Missing model router")
+                        interpreter = TurkishInterpreter(router, settings.model_prompt.read_text())
                     except (ValueError, OSError):
                         state["model_configuration"] = "invalid"
                     else:
@@ -134,6 +139,7 @@ def telegram_loop(
                     report=artifacts.report,
                     provider_status=partial(provider_label, provider),
                     interpreter=interpreter,
+                    scheduler=scheduler,
                 )
                 communication = CommunicationEngine(
                     database,
@@ -184,26 +190,82 @@ def telegram_loop(
         stop.wait(min(settings.telegram_retry_ceiling, 2 ** min(failures, 8)))
 
 
+def scheduler_owner(settings: Settings, database: Engine) -> UUID | None:
+    with sessionmaker(database)() as db:
+        operators = db.scalars(
+            select(OperatorRow)
+            .join(ConversationRow, ConversationRow.operator_id == OperatorRow.id)
+            .where(
+                ConversationRow.account_id == settings.telegram_account_id,
+                OperatorRow.active.is_(True),
+            )
+            .distinct()
+            .limit(2)
+        ).all()
+        if len(operators) == 1 and {"status", "runs", "submit"} <= set(operators[0].capabilities):
+            return operators[0].id
+        return None
+
+
 def serve(settings: Settings, control: Control) -> None:
     database = database_for(settings)
-    runs = runs_for(settings, database)
-    worker = Worker(settings, runs)
     stop = Event()
-    thread = Thread(target=worker.run, name="workflow-execution")
     state: dict[str, Any] = {"communication_ready": False, "poller_owned": False}
+    scheduler: Scheduler | None = None
+    try:
+        router = model_router(settings, database)
+    except (ValueError, OSError):
+        router = None
+        state["model_configuration"] = "invalid"
+
+    def ready() -> dict[str, bool]:
+        return {
+            "application_ready": not stop.is_set(),
+            "execution_ready": worker.ready.is_set(),
+            "communication_ready": not settings.telegram_enabled
+            or bool(state["communication_ready"]),
+            "scheduler_ready": bool(scheduler and scheduler.ready.is_set()),
+        }
+
+    specialists = (
+        Specialists(settings, database, ready, router) if settings.scheduler_enabled else None
+    )
+    runs = runs_for(settings, database, specialists)
+    worker = Worker(settings, runs)
+    thread = Thread(target=worker.run, name="workflow-execution")
+    schedule_thread = None
+    if specialists:
+        scheduler = Scheduler(
+            runs,
+            load_schedules(settings.scheduler_catalog),
+            partial(scheduler_owner, settings, database),
+            poll_seconds=settings.scheduler_poll_seconds,
+            cooldown_seconds=settings.scheduler_cooldown_seconds,
+        )
+        schedule_thread = Thread(target=scheduler.run, args=(stop,), name="platform-scheduler")
 
     def snapshot() -> dict[str, Any]:
-        return {"status": "running", "execution_ready": worker.ready.is_set(), **state}
+        return {
+            "status": "running",
+            **state,
+            **ready(),
+            "scheduler_tick_ms": scheduler.last_tick_ms if scheduler else None,
+        }
 
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: stop.set())
     try:
         with control.serve(stop, snapshot):
             thread.start()
+            if schedule_thread:
+                schedule_thread.start()
             try:
-                telegram_loop(settings, database, runs, worker, stop, state)
+                telegram_loop(settings, database, runs, worker, stop, state, router, scheduler)
             finally:
+                stop.set()
                 worker.stop.set()
+                if schedule_thread:
+                    schedule_thread.join()
                 thread.join()
     finally:
         database.dispose()

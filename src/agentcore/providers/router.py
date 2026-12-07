@@ -71,6 +71,14 @@ class ModelRouter:
                 monthly + ceiling > self.settings.model_monthly_tokens
             ):
                 raise ProviderError(ProviderErrorCode.BUDGET)
+            if model.provider not in {"ollama", "mock"}:
+                calls = session.scalar(
+                    select(func.count())
+                    .select_from(ModelCallRow)
+                    .where(ModelCallRow.provider == model.provider, ModelCallRow.created_at >= day)
+                )
+                if calls is not None and calls >= self.settings.scheduler_cloud_daily_requests:
+                    raise ProviderError(ProviderErrorCode.BUDGET)
             session.add(
                 ModelCallRow(
                     id=identifier,
@@ -111,13 +119,19 @@ class ModelRouter:
         validate: Callable[[Payload], T],
         *,
         agent: str = "master",
+        single_attempt: bool = False,
     ) -> T:
         if not self._slot.acquire(blocking=False):
             raise ProviderError(ProviderErrorCode.BUSY)
         try:
             models = self.candidates(agent, request)
             last = ProviderErrorCode.UNAVAILABLE
-            for index in range(min(2 if self.catalog.fallback_enabled else 1, len(models) + 1)):
+            for index in range(
+                min(
+                    2 if self.catalog.fallback_enabled and not single_attempt else 1,
+                    len(models) + 1,
+                )
+            ):
                 if not models:
                     break
                 model = models[min(index, len(models) - 1)]

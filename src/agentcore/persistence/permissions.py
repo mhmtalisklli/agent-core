@@ -57,3 +57,9 @@ def grant_runtime_permissions(
     )
 
     connection.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE ON model_calls TO {}").format(target))
+    connection.execute(
+        sql.SQL(
+            "GRANT SELECT, INSERT, UPDATE ON platform_schedules, platform_occurrences TO {}"
+        ).format(target)
+    )
+    connection.execute(sql.SQL("GRANT SELECT, INSERT ON platform_events TO {}").format(target))

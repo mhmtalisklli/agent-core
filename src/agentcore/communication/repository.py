@@ -31,6 +31,7 @@ from agentcore.communication.models import (
 )
 from agentcore.contracts import TERMINAL_STATUSES, RunStatus
 from agentcore.persistence.models import ApprovalRow, RunEventRow, RunRow
+from agentcore.platform.models import PlatformEventRow
 
 
 class CommunicationRepository:
@@ -285,6 +286,32 @@ class CommunicationRepository:
         return [
             (event, run, conversation, approval)
             for event, run, conversation, approval in self.session.execute(query)
+        ]
+
+    def platform_notifications(
+        self, account_id: UUID
+    ) -> Sequence[tuple[PlatformEventRow, RunRow, ConversationRow]]:
+        outbox = aliased(MessageRow)
+        query = (
+            select(PlatformEventRow, RunRow, ConversationRow)
+            .join(RunRow, RunRow.id.cast(String) == PlatformEventRow.data["run"].astext)
+            .join(ConversationRow, ConversationRow.operator_id == RunRow.owner_id)
+            .join(OperatorRow, OperatorRow.id == ConversationRow.operator_id)
+            .where(
+                PlatformEventRow.notify.is_(True),
+                ConversationRow.account_id == account_id,
+                OperatorRow.active.is_(True),
+                ~exists().where(
+                    outbox.account_id == account_id,
+                    outbox.direction == Direction.OUTBOUND,
+                    outbox.dedup_key == ("platform:" + PlatformEventRow.key),
+                ),
+            )
+            .order_by(PlatformEventRow.created_at, PlatformEventRow.key, ConversationRow.id)
+            .limit(20)
+        )
+        return [
+            (event, run, conversation) for event, run, conversation in self.session.execute(query)
         ]
 
     def operational_errors(self, account_id: UUID) -> Sequence[MessageRow]:

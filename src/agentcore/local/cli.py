@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 from time import monotonic, sleep
 from typing import Any
+from uuid import uuid4
 
 from psycopg.conninfo import conninfo_to_dict
 
@@ -25,8 +26,17 @@ from agentcore.local.control import (
     replace_private,
     settings_file,
 )
-from agentcore.local.service import database_for, diagnostics, runs_for, serve
+from agentcore.local.service import (
+    database_for,
+    diagnostics,
+    runs_for,
+    scheduler_owner,
+    serve,
+)
 from agentcore.master.service import MasterAgent
+from agentcore.platform.schedule import load as load_schedules
+from agentcore.platform.scheduler import Scheduler
+from agentcore.platform.specialists import Specialists, model_router
 from agentcore.providers.base import ProviderError, ProviderRequest
 from agentcore.providers.catalog import ModelCatalog, ProviderRegistry
 from agentcore.providers.discovery import discover_openrouter
@@ -72,6 +82,15 @@ def local_settings(*, owner: bool = False) -> Settings:
                 key: value
                 for key, value in settings_file(model_config).items()
                 if key.startswith("AGENTCORE_MODEL_")
+            }
+        )
+    platform = RUNTIME / "platform.env"
+    if platform.exists():
+        values.update(
+            {
+                key: value
+                for key, value in settings_file(platform).items()
+                if key.startswith("AGENTCORE_SCHEDULER_")
             }
         )
     database_url = values["AGENTCORE_DATABASE_URL"]
@@ -371,9 +390,36 @@ def main() -> None:
     model.add_parser("key").add_argument(
         "provider", choices=["gemini", "groq", "openrouter", "deepseek", "bedrock", "huggingface"]
     )
+    platform = commands.add_parser("schedule")
+    platform.add_argument("action", choices=["list", "run", "pause", "resume"])
+    platform.add_argument("name", nargs="?")
     arguments = parser.parse_args()
     command = arguments.command
-    if command == "setup":
+    if command == "schedule":
+        settings = local_settings()
+        if not settings.scheduler_enabled:
+            raise SystemExit("Platform scheduler is disabled")
+        database = database_for(settings)
+        try:
+            owner = scheduler_owner(settings, database)
+            if owner is None:
+                raise SystemExit("No unique active platform operator")
+            specialists = Specialists(settings, database, dict, model_router(settings, database))
+            scheduler = Scheduler(
+                runs_for(settings, database, specialists),
+                load_schedules(settings.scheduler_catalog),
+                lambda: owner,
+            )
+            if arguments.action == "list":
+                for key in scheduler.plans:
+                    print(scheduler.control(key, "read", owner, uuid4()))
+            elif arguments.name:
+                print(scheduler.control(arguments.name, arguments.action, owner, uuid4()))
+            else:
+                raise SystemExit("A provisioned schedule name is required")
+        finally:
+            database.dispose()
+    elif command == "setup":
         setup()
     elif command == "start":
         start()

@@ -1,0 +1,17 @@
+# Optional isolated synthetic benchmark. The production Master route never uses this entry.
+external_policy = "synthetic_only"
+
+[routes]
+cloud_evaluation = ["platform_nemotron"]
+
+[[models]]
+id = "platform_nemotron"
+manufacturer = "NVIDIA"
+provider = "openrouter"
+model = "nvidia/nemotron-3.5-super-vl:free"
+revision = "unversioned"
+agents = ["cloud_evaluation"]
+capabilities = ["structured"]
+context_limit = 4096
+output_limit = 384
+timeout_seconds = 12

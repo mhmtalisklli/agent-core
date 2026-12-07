@@ -1,9 +1,10 @@
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated
 
 from pydantic import Field, StrictInt
 
-from agentcore.agents.registry import AgentRegistry, SchemaRegistry, typed_agent
+from agentcore.agents.registry import Agent, AgentRegistry, SchemaRegistry, typed_agent
 from agentcore.agents.tools import Tool, ToolRegistry
 from agentcore.contracts import AgentContext, Contract
 
@@ -66,7 +67,10 @@ async def report(context: AgentContext, data: DocumentAnalysis) -> DocumentRepor
     return DocumentReport(title="Document analysis", tags=sorted(set(data.words)), analysis=data)
 
 
-def load_agents(path: Path) -> AgentRegistry:
+def load_agents(
+    path: Path,
+    register: Callable[[SchemaRegistry], dict[tuple[str, str], Agent]] | None = None,
+) -> AgentRegistry:
     tools = ToolRegistry()
     arithmetic = tools.register(
         Tool("sum", "compute:sum", "read_only", ArithmeticInput, ArithmeticOutput, process)
@@ -91,16 +95,17 @@ def load_agents(path: Path) -> AgentRegistry:
             ("document.report@1", DocumentReport),
         ]
     )
-    return AgentRegistry.load(
-        path,
-        {
-            ("input_validation", "1.0.0"): typed_agent(ArithmeticInput, validate_input),
-            ("processing", "1.0.0"): typed_agent(ArithmeticInput, arithmetic.call),
-            ("result_validation", "1.0.0"): typed_agent(ArithmeticCheck, validate_result),
-            ("document_normalize", "1.0.0"): typed_agent(DocumentInput, normalize),
-            ("document_analyze", "1.0.0"): typed_agent(DocumentInput, analyze),
-            ("document_analyze", "1.0.1"): typed_agent(DocumentInput, document.call),
-            ("document_report", "1.0.0"): typed_agent(DocumentAnalysis, report),
-        },
-        schemas,
-    )
+    implementations = {
+        ("input_validation", "1.0.0"): typed_agent(ArithmeticInput, validate_input),
+        ("processing", "1.0.0"): typed_agent(ArithmeticInput, arithmetic.call),
+        ("result_validation", "1.0.0"): typed_agent(ArithmeticCheck, validate_result),
+        ("document_normalize", "1.0.0"): typed_agent(DocumentInput, normalize),
+        ("document_analyze", "1.0.0"): typed_agent(DocumentInput, analyze),
+        ("document_analyze", "1.0.1"): typed_agent(DocumentInput, document.call),
+        ("document_report", "1.0.0"): typed_agent(DocumentAnalysis, report),
+    }
+    extension = None
+    if register:
+        implementations.update(register(schemas))
+        extension = Path("config/platform/agents.toml")
+    return AgentRegistry.load(path, implementations, schemas, extension)

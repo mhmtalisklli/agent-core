@@ -67,3 +67,7 @@ Master Agent validates workflow allowlists and submits typed plans atomically. P
 produces reviewable observations independently of runtime routing and control. See
 [controlled delegation](../adr/0025-controlled-delegation.md) and
 [model data classification](../adr/0024-model-data-classification.md).
+
+The managed service runs PostgreSQL-backed scheduling alongside the existing communication and
+workflow workers. [Platform events](../platform/events.md) are projected by the Master Agent
+through the durable outbox.

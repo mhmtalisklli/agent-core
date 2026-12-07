@@ -1,0 +1,35 @@
+[[workflows]]
+id = "system_monitor"
+version = "1.0.0"
+entrypoint = "specialist"
+
+[[workflows.nodes]]
+id = "specialist"
+agent = "system_monitor"
+agent_version = "1.0.0"
+source = "run"
+terminal = true
+
+[[workflows]]
+id = "model_research"
+version = "1.0.0"
+entrypoint = "specialist"
+
+[[workflows.nodes]]
+id = "specialist"
+agent = "model_research"
+agent_version = "1.0.0"
+source = "run"
+terminal = true
+
+[[workflows]]
+id = "model_evaluation"
+version = "1.0.0"
+entrypoint = "specialist"
+
+[[workflows.nodes]]
+id = "specialist"
+agent = "model_evaluation"
+agent_version = "1.0.0"
+source = "run"
+terminal = true

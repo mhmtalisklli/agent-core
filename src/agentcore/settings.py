@@ -18,6 +18,13 @@ class Settings(BaseSettings):
     agent_config: Path = Path("config/agents/default.toml")
     workflow_config: Path = Path("config/workflows/default.toml")
     retention_days: int = Field(default=30, ge=1, le=3650)
+    scheduler_enabled: bool = False
+    scheduler_catalog: Path = Path("config/platform/schedules.toml")
+    scheduler_poll_seconds: float = Field(default=2, ge=1, le=60)
+    scheduler_cooldown_seconds: int = Field(default=900, ge=60, le=86400)
+    scheduler_public_catalog: bool = False
+    scheduler_cloud_catalog: Path | None = None
+    scheduler_cloud_daily_requests: int = Field(default=12, ge=1, le=20)
     model_enabled: bool = False
     model_catalog: Path = Path("config/models/default.toml")
     model_prompt: Path = Path("prompts/master/intent/v2.txt")
