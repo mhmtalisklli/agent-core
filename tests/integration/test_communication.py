@@ -194,7 +194,7 @@ def test_command_capabilities_history_pagination_and_unknown_cost(service, harne
     replies = [out.content.text for out in provider.delivered]
     assert "Bu işlem için yetkiniz yok." in replies
     assert any("Yürütücü: hazır değil" in reply for reply in replies)
-    assert any("Doğal dil işleme henüz etkin değil" in reply for reply in replies)
+    assert any("hangi işi veya bilgiyi kastettiğini" in reply for reply in replies)
     assert any("Token ve maliyet bilinmiyor" in reply for reply in replies)
     assert any("deterministic@1.0.0" in reply for reply in replies)
     assert any("processing@1.0.0" in reply for reply in replies)
@@ -364,7 +364,8 @@ def test_verified_notifications_approval_and_cross_owner_denial(settings, servic
         assert sum(item.action == "approval_granted" for item in audit) == 1
         replies = [item.content.text for item in provider.delivered]
         assert sum("Onay kaydedildi." == reply for reply in replies) == 2
-        assert sum("başarılı" in reply and '"total": 7' in reply for reply in replies) == 2
+        assert sum("başarılı" in reply and '"total": 7' in reply for reply in replies) == 1
+        assert "Ali, 2 sayının toplamı 7." in replies
         assert any("çıktı token: bilinmiyor" in reply and "USD): 0" in reply for reply in replies)
         assert any("mevcut durumuyla uyuşmuyor" in reply for reply in replies)
         assert sum("süresi dolmuş" in reply for reply in replies) == 2
@@ -511,7 +512,7 @@ def test_restarted_interpreter_resolves_stored_owner_run_reference(service, harn
     with restarted.start():
         assert restarted.poll() == 1 and restarted.process_next()
         assert wait_until(restarted.process_next) and restarted.deliver_next()
-    assert str(run.id) in provider.delivered[-1].content.text
+    assert str(run.id) not in provider.delivered[-1].content.text
     assert "iptal edildi" in provider.delivered[-1].content.text
 
 
@@ -586,3 +587,34 @@ def test_master_schedule_commands_and_durable_platform_outbox(service, harness):
         with restarted.start():
             drain(restarted)
     assert sum(row.dedup_key == f"platform:{key}" for row in messages(service, account)) == 1
+
+
+def test_follow_up_survives_restart_and_projects_once(settings, service, harness):
+    _, operator, binding, provider, _ = harness
+    say(harness, '/run deterministic {"values":[3,4]}')
+    say(harness, "Tamam, bitince bana haber ver.")
+    first = communication(service, harness)
+    with first.start():
+        drain(first)
+    (run,) = service.owned_runs(operator.id)
+    assert any("isteğini kaydettim" in msg.content.text for msg in provider.delivered)
+    provider.inject(
+        "unauthorized",
+        binding.recipient_id,
+        MessageContent(text="Tamam, bitince bana haber ver."),
+    )
+    worker = Worker(settings, service)
+    thread = Thread(target=worker.run)
+    thread.start()
+    try:
+        wait_until(lambda: service.get(run.id).status == RunStatus.SUCCEEDED)
+        engine = communication(service, harness)
+        with engine.start():
+            drain(engine)
+            drain(engine)
+        replies = [msg.content.text for msg in provider.delivered]
+        assert sum("haber vermemi istediğin" in reply for reply in replies) == 1
+        assert sum("isteğini kaydettim" in reply for reply in replies) == 1
+    finally:
+        worker.stop.set()
+        thread.join(10)

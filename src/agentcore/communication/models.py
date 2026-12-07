@@ -140,3 +140,14 @@ class ArtifactRow(Base):
     run_id: Mapped[UUID] = mapped_column(ForeignKey("workflow_runs.id"))
     operator_id: Mapped[UUID] = mapped_column(ForeignKey("communication_operators.id"))
     sha256: Mapped[str] = mapped_column(String(64))
+
+
+class FollowUpRow(Base):
+    __tablename__ = "communication_followups"
+
+    conversation_id: Mapped[UUID] = mapped_column(
+        ForeignKey("communication_conversations.id"), primary_key=True
+    )
+    run_id: Mapped[UUID] = mapped_column(ForeignKey("workflow_runs.id"), primary_key=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

@@ -1,12 +1,12 @@
 import asyncio
 import hashlib
-import json
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session, sessionmaker
@@ -34,6 +34,7 @@ from agentcore.communication.contracts import (
 from agentcore.communication.models import ActionRow, DeliveryRow
 from agentcore.communication.repository import CommunicationRepository
 from agentcore.contracts import RunStatus
+from agentcore.master.conversation import topic
 from agentcore.master.intents import Intent
 from agentcore.master.service import STATUS, CommandContext, MasterAgent, arithmetic_intent
 from agentcore.observability.events import worker_event
@@ -63,6 +64,7 @@ class CommunicationEngine:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         send_interval: timedelta = timedelta(milliseconds=250),
         max_attempts: int = MAX_ATTEMPTS,
+        summary_hour: int | None = None,
     ) -> None:
         if send_interval < timedelta(0):
             raise ValueError("send_interval must be nonnegative")
@@ -73,6 +75,7 @@ class CommunicationEngine:
         self.clock = clock
         self.send_interval = send_interval
         self.max_attempts = max_attempts
+        self.summary_hour = summary_hour
         self.account_id = provider.account.id
         self._running = False
         self._pool: ThreadPoolExecutor | None = None
@@ -252,6 +255,8 @@ class CommunicationEngine:
             return False
         content = work.content
         interpreter = self.master.interpreter
+        if content.text and not content.action_id and topic(content.text):
+            return self._finish_inbound(work, interpreted=True)
         if interpreter and content.text and not content.action_id:
             explicit = arithmetic_intent(content.text)
             if explicit is not None:
@@ -333,6 +338,10 @@ class CommunicationEngine:
             if reply.preference is not None:
                 repo.set_preference(context.operator.id, reply.preference)
             row.status, row.claim_id, row.run_id = InboxStatus.PROCESSED, None, reply.run_id
+            if reply.watch_run and reply.run_id:
+                repo.follow_up(
+                    context.conversation.id, reply.run_id, self.clock() + timedelta(days=7)
+                )
             repo.enqueue(
                 self.account_id,
                 NotificationIntent(
@@ -349,6 +358,20 @@ class CommunicationEngine:
                 ),
                 self.clock(),
             )
+            for index, page in enumerate(reply.continuation, start=1):
+                repo.enqueue(
+                    self.account_id,
+                    NotificationIntent(
+                        event_key=f"reply:{row.id}:{index}",
+                        conversation_id=context.conversation.id,
+                        correlation_id=context.correlation_id,
+                        priority=NotificationPriority.NORMAL,
+                        content=MessageContent(text=page),
+                        required_capability=reply.required_capability,
+                        run_id=reply.run_id,
+                    ),
+                    self.clock(),
+                )
         return True
 
     def project_notifications(self) -> int:
@@ -370,7 +393,9 @@ class CommunicationEngine:
                 allowed = capability in caps
                 stale = waiting and (approval is None or run.status != RunStatus.WAITING)
                 suppressed = (
-                    not allowed or stale or priority < repo.preference(conversation.operator_id)
+                    not allowed
+                    or stale
+                    or (not waiting and priority < repo.preference(conversation.operator_id))
                 )
                 buttons = []
                 if waiting and approval and not suppressed and Capability.DECIDE in caps:
@@ -388,27 +413,43 @@ class CommunicationEngine:
                             )
                         )
                         buttons.append(ActionButton(id=action_id, label=label))
-                details = f"{run.workflow_id} · {run.id} · {STATUS[status]}"
-                if run.error_code and status == RunStatus.FAILED:
-                    details += f" · hata kodu: {run.error_code}"
-                if status == RunStatus.SUCCEEDED and run.output is not None:
-                    details += "\nSonuç: " + json.dumps(run.output, ensure_ascii=False)
-                if waiting and approval:
-                    details += f" · onay: {approval.id}"
-                repo.enqueue(
-                    self.account_id,
-                    NotificationIntent(
-                        event_key=f"event:{event.id}",
-                        conversation_id=conversation.id,
-                        correlation_id=run.correlation_id,
-                        priority=priority,
-                        run_id=run.id,
-                        content=MessageContent(text=details[:4000], actions=tuple(buttons)),
-                        required_capability=capability,
-                    ),
-                    now,
-                    suppressed=suppressed,
+                pages = (
+                    self.master.football_messages(run.workflow_id, run.output)
+                    if status == RunStatus.SUCCEEDED
+                    else []
                 )
+                if not pages:
+                    details = f"Ali, başlattığın iş {STATUS[status]}."
+                    if waiting:
+                        details = "Ali, başlattığın iş devam etmek için onayını bekliyor."
+                    if status == RunStatus.SUCCEEDED and run.workflow_id in {
+                        "deterministic",
+                        "approval",
+                    }:
+                        output = run.output or {}
+                        total, count = output.get("total"), output.get("count")
+                        if isinstance(total, (int, float)) and isinstance(count, int):
+                            details = f"Ali, {count} sayının toplamı {total}."
+                    pages = [details]
+                for index, page in enumerate(pages):
+                    repo.enqueue(
+                        self.account_id,
+                        NotificationIntent(
+                            event_key=f"event:{event.id}"
+                            if index == 0
+                            else f"event:{event.id}:{index}",
+                            conversation_id=conversation.id,
+                            correlation_id=run.correlation_id,
+                            priority=priority,
+                            run_id=run.id,
+                            content=MessageContent(
+                                text=page, actions=tuple(buttons) if index == 0 else ()
+                            ),
+                            required_capability=capability,
+                        ),
+                        now,
+                        suppressed=suppressed,
+                    )
             platform = repo.platform_notifications(self.account_id) if self.master.scheduler else ()
             for platform_event, run, conversation in platform:
                 details, priority = self.master.platform_notification(
@@ -420,27 +461,73 @@ class CommunicationEngine:
                     or Capability.RUNS not in identity[1].capabilities
                     or priority < repo.preference(conversation.operator_id)
                 )
+                football = (
+                    self.master.football_messages(run.workflow_id, run.output)
+                    if platform_event.kind == "report_completed"
+                    else []
+                )
+                for index, page in enumerate(football[:1] or [details]):
+                    key = f"platform:{platform_event.key}"
+                    repo.enqueue(
+                        self.account_id,
+                        NotificationIntent(
+                            event_key=key if index == 0 else f"{key}:{index}",
+                            conversation_id=conversation.id,
+                            correlation_id=run.correlation_id,
+                            priority=priority,
+                            run_id=run.id,
+                            content=MessageContent(
+                                text=page,
+                                artifacts=()
+                                if suppressed or football and len(football) == 1
+                                else self.master.platform_attachment(
+                                    platform_event.kind, run.id, conversation.operator_id
+                                ),
+                            ),
+                            required_capability=Capability.RUNS,
+                        ),
+                        now,
+                        suppressed=suppressed,
+                    )
+            for watch, run, chat, operator in repo.completed_followups(self.account_id, now):
+                watch.resolved_at = now
+                if not {Capability.RUNS, Capability.NOTIFICATIONS}.issubset(operator.capabilities):
+                    continue
                 repo.enqueue(
                     self.account_id,
                     NotificationIntent(
-                        event_key=f"platform:{platform_event.key}",
-                        conversation_id=conversation.id,
+                        event_key=f"followup:{chat.id}:{run.id}",
+                        conversation_id=chat.id,
                         correlation_id=run.correlation_id,
-                        priority=priority,
-                        run_id=run.id,
+                        priority=NotificationPriority.HIGH,
                         content=MessageContent(
-                            text=details,
-                            artifacts=()
-                            if suppressed
-                            else self.master.platform_attachment(
-                                platform_event.kind, run.id, conversation.operator_id
-                            ),
+                            text=f"Ali, haber vermemi istediğin işin sonucu kayda geçti. "
+                            f"Durum: {STATUS[RunStatus(run.status)]}."
                         ),
                         required_capability=Capability.RUNS,
+                        run_id=run.id,
                     ),
                     now,
-                    suppressed=suppressed,
                 )
+            local = now.astimezone(ZoneInfo("Europe/Istanbul"))
+            if self.summary_hour is not None and local.hour >= self.summary_hour:
+                prefix = f"activity:{local.date().isoformat()}:"
+                for chat in repo.summary_recipients(self.account_id, prefix):
+                    repo.enqueue(
+                        self.account_id,
+                        NotificationIntent(
+                            event_key=f"{prefix}{chat.id}",
+                            conversation_id=chat.id,
+                            correlation_id=uuid4(),
+                            priority=NotificationPriority.NORMAL,
+                            content=MessageContent(
+                                text=self.master.activity(chat.operator_id, now)
+                            ),
+                            required_capability=Capability.RUNS,
+                        ),
+                        now,
+                        suppressed=repo.preference(chat.operator_id) > NotificationPriority.NORMAL,
+                    )
             errors = repo.operational_errors(self.account_id)
             for row in errors:
                 assert row.conversation_id is not None

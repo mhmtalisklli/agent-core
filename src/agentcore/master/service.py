@@ -4,8 +4,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from pydantic import JsonValue
+from sqlalchemy import func, select
 
 from agentcore.communication.contracts import (
     ArtifactReference,
@@ -22,8 +24,10 @@ from agentcore.domains.football.research.models import MODEL_VERSION, NAMES
 from agentcore.domains.football.research.service import Request as ResearchRequest
 from agentcore.domains.football.services import FootballService
 from agentcore.master.commands import CAPABILITIES, Command, CommandName, InvalidCommand, parse
+from agentcore.master.conversation import Topic, topic
 from agentcore.master.delegation import prepare
 from agentcore.master.intents import Intent, TurkishInterpreter
+from agentcore.persistence.models import RunRow
 from agentcore.platform.scheduler import Scheduler
 from agentcore.services.runs import Conflict, InvalidInput, NotFound, RunService
 
@@ -45,6 +49,8 @@ class Reply:
     preference: NotificationPriority | None = None
     required_capability: Capability | None = None
     decision_recorded: bool = False
+    watch_run: bool = False
+    continuation: tuple[str, ...] = ()
     artifacts: tuple[ArtifactReference, ...] = ()
 
     def content(self) -> MessageContent:
@@ -149,16 +155,20 @@ class MasterAgent:
                 return Reply(
                     "Bu arayüz şu anda yalnızca komutları ve onay işlemlerini destekliyor."
                 )
+            natural = not content.text.lstrip().startswith("/")
+            subject = topic(content.text)
+            if subject:
+                return self._converse(context, subject)
             command = parse(content.text)
             if command is None:
                 if not interpreted:
-                    return Reply("Doğal dil işleme henüz etkin değil. Komutlar için /help yazın.")
+                    return Reply("Ali, hangi işi veya bilgiyi kastettiğini biraz açar mısın?")
                 if intent is None:
-                    return Reply("Yerel yorumlama tamamlanamadı. Komutlar için /help yazın.")
+                    return Reply("Ali, hangi işi veya bilgiyi kastettiğini biraz açar mısın?")
                 if intent.kind == "conversation":
                     return Reply(
-                        "Merhaba! Ben AgentCore Master Agent. Yetkili iş akışları, "
-                        "durum, rapor ve kullanım kayıtları için yardımcı olurum."
+                        "Selam Ali! Bugünkü işler, sistem durumu veya "
+                        "futbol araştırması hakkında konuşabiliriz."
                     )
                 if intent.kind == "unsupported":
                     return Reply(
@@ -169,6 +179,8 @@ class MasterAgent:
                 command = self._intent_command(context, content.text, intent)
             reply = self.route(context, command, preference)
             capability = CAPABILITIES.get(command.name)
+            if natural and capability in context.operator.capabilities:
+                reply = self._present_command(context, command, reply)
             return (
                 replace(reply, required_capability=capability)
                 if (capability in context.operator.capabilities)
@@ -182,6 +194,167 @@ class MasterAgent:
             return Reply("Girdi, iş akışının şemasına uymuyor.")
         except Conflict:
             return Reply("İşlem bu kaydın mevcut durumuyla uyuşmuyor.")
+
+    def _present_command(self, context: CommandContext, command: Command, reply: Reply) -> Reply:
+        owner = context.operator.id
+        name = command.name
+        if name == CommandName.RUN and reply.run_id:
+            return replace(reply, text="Ali, işi sıraya aldım.")
+        if name == CommandName.TASK and reply.run_id:
+            run = self.runs.owned_run(reply.run_id, owner)
+            return replace(reply, text=f"Ali, sözünü ettiğin iş {STATUS[run.status]}.")
+        if name == CommandName.STATUS:
+            return self._converse(context, Topic.HEALTH)
+        if name == CommandName.ERRORS:
+            return self._converse(context, Topic.ERROR)
+        if name == CommandName.TASKS:
+            return replace(reply, text=self.activity(owner, context.now))
+        if name == CommandName.AGENTS:
+            agents = self.runs.agents()[: command.limit]
+            return replace(
+                reply,
+                text=f"Ali, baktığım {len(agents)} ajandan "
+                f"{sum(item.active for item in agents)} tanesi etkin.",
+            )
+        if name == CommandName.WORKFLOWS:
+            active = sum(
+                item.active and item.id in context.operator.workflows
+                for item in self.runs.workflows.definitions.values()
+            )
+            return replace(reply, text=f"Ali, çalıştırabileceğin {active} etkin iş akışı var.")
+        return reply
+
+    def activity(self, owner: UUID, now: datetime) -> str:
+        start = now.astimezone(ZoneInfo("Europe/Istanbul")).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        with self.runs.sessions() as db:
+            counts = dict(
+                db.execute(
+                    select(RunRow.status, func.count())
+                    .where(RunRow.owner_id == owner, RunRow.updated_at >= start)
+                    .group_by(RunRow.status)
+                ).all()
+            )
+        pending = sum(counts.get(status, 0) for status in (RunStatus.QUEUED, RunStatus.RUNNING))
+        return (
+            f"Ali, bugün {counts.get(RunStatus.SUCCEEDED, 0)} iş tamamlandı. "
+            f"{pending} iş sırada veya yürütülüyor, "
+            f"{counts.get(RunStatus.WAITING, 0)} iş onay bekliyor, "
+            f"{counts.get(RunStatus.FAILED, 0)} iş başarısız oldu."
+        )
+
+    def _converse(self, context: CommandContext, subject: Topic) -> Reply:
+        owner = context.operator.id
+        if subject == Topic.GREETING:
+            return Reply(
+                "Selam Ali, iyiyim. Bugünkü işler veya futbol araştırması hakkında konuşabiliriz."
+            )
+        capability = {
+            Topic.HEALTH: Capability.STATUS,
+            Topic.MODELS: Capability.USAGE,
+            Topic.WATCH: Capability.NOTIFICATIONS,
+        }.get(subject, Capability.RUNS)
+        if capability not in context.operator.capabilities:
+            return Reply("Ali, bu bilgiye veya işleme erişim yetkin yok.")
+        if subject == Topic.TODAY:
+            return Reply(self.activity(owner, context.now), required_capability=capability)
+        if subject == Topic.HEALTH:
+            self.runs.ready()
+            ready = self.worker_ready() if self.worker_ready else None
+            worker = {True: "hazır", False: "hazır değil", None: "henüz doğrulanmadı"}[ready]
+            return Reply(
+                f"Ali, veritabanı erişilebilir. İşleri yürüten servis {worker}.",
+                required_capability=capability,
+            )
+        if subject == Topic.MODELS:
+            if not self.interpreter:
+                return Reply("Ali, model yönlendiricisi bu oturumda etkin değil.")
+            router = self.interpreter.router
+            models = ", ".join(model.model for model in router.catalog.for_agent("master"))
+            return Reply(
+                f"Ali, sohbet için yapılandırılan modeller: {models or 'yok'}. "
+                f"Son model çağrısının durumu: {router.last_health}.",
+                required_capability=capability,
+            )
+        if subject == Topic.ERROR:
+            failures = self.runs.owned_runs(owner, failed=True)
+            return Reply(
+                "Ali, başarısız iş kaydı var. Hangi işi inceleyelim?"
+                if failures
+                else "Ali, erişebildiğim kayıtlarda başarısız iş görünmüyor.",
+                required_capability=capability,
+            )
+        if subject in {Topic.ETA, Topic.WATCH}:
+            if Capability.RUNS not in context.operator.capabilities:
+                return Reply("Ali, işin kayıtlarına erişim yetkin yok.")
+            for item in reversed(context.recent):
+                if item.run_id:
+                    run = self.runs.owned_run(item.run_id, owner)
+                    if subject == Topic.WATCH:
+                        if run.status in {RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.WAITING}:
+                            return Reply(
+                                "Ali, bu işin sonucu kayda geçtiğinde "
+                                "haber vermek üzere isteğini kaydettim.",
+                                run.id,
+                                required_capability=Capability.RUNS,
+                                watch_run=True,
+                            )
+                    return Reply(
+                        f"Ali, sözünü ettiğin iş {STATUS[run.status]}. "
+                        "Doğrulanmış bir bitiş tahmini bulunmuyor.",
+                        run.id,
+                        required_capability=Capability.RUNS,
+                    )
+                if item.content.text and topic(item.content.text) in {Topic.CORNERS, Topic.DATA}:
+                    return Reply(
+                        "Ali, bu konu için doğrulanmış bir bitiş saati ya da "
+                        "izlenebilir tek bir iş yok."
+                    )
+            return Reply("Ali, hangi işi kastettiğini söyler misin?")
+        if self.football is None or self.scheduler is None or owner != self.scheduler.owner():
+            return Reply("Ali, futbol araştırması kayıtlarına bu oturumdan erişemiyorum.")
+        workflow = {
+            Topic.CORNERS: "football_advanced_counts",
+            Topic.DATA: "football_pitch_acquisition",
+            Topic.FOOTBALL: "football_daily_research",
+        }[subject]
+        report = self.scheduler.latest_report(workflow, owner)
+        if report is None:
+            return Reply("Ali, bu konu için henüz doğrulanmış bir uzman raporu yok.")
+        if subject == Topic.FOOTBALL:
+            pages = self.football_messages(workflow, report.output)
+            return Reply(
+                pages[0], report.id, required_capability=capability, continuation=tuple(pages[1:])
+            )
+        if subject == Topic.CORNERS:
+            return Reply(
+                "Ali, kornerler için tarihsel bir değerlendirme kaydı var. "
+                "Günlük maç raporlarında yayımlanan gol modeli korner olasılığı üretmiyor.",
+                required_capability=capability,
+            )
+        usage = self.football.repository.usage().get("pitchapi")
+        quota = f" Bugünkü kayıtlı PitchAPI isteği: {usage}." if usage is not None else ""
+        stamp = report.updated_at.astimezone(ZoneInfo("Europe/Istanbul")).strftime("%d.%m %H:%M")
+        return Reply(
+            f"Ali, son başarılı maç verisi toplama işi {stamp} İstanbul saatinde tamamlandı."
+            + quota,
+            report.id,
+            required_capability=capability,
+        )
+
+    @staticmethod
+    def football_messages(workflow: str, output: dict[str, JsonValue] | None) -> list[str]:
+        if workflow not in {
+            "football_daily_research",
+            "football_prospective_test",
+            "football_performance",
+        }:
+            return []
+        pages = (output or {}).get("owner_messages")
+        if isinstance(pages, list) and pages and all(isinstance(page, str) for page in pages):
+            return [page for page in pages if isinstance(page, str)]
+        return ["Ali, doğrulanmış maç ayrıntıları bu raporda mevcut değil."]
 
     def platform_notification(
         self, kind: str, run_id: UUID, critical: bool = False
@@ -230,7 +403,7 @@ class MasterAgent:
         label, priority = labels.get(
             kind, ("Platform denetimi tamamlandı.", NotificationPriority.NORMAL)
         )
-        return f"{label} /report {run_id}", NotificationPriority.CRITICAL if critical else priority
+        return f"Ali, {label}", NotificationPriority.CRITICAL if critical else priority
 
     def platform_attachment(
         self, kind: str, run_id: UUID, owner: UUID

@@ -29,12 +29,14 @@ def test_runtime_can_execute_but_cannot_do_ddl_or_mutate_audit(settings):
         grant_runtime_permissions(owner, "agentcore_test", "agentcore_test_runtime")
 
     with psycopg.connect(url) as runtime:
+        runtime.execute("SELECT run_id FROM communication_followups LIMIT 1")
         for statement in (
             "CREATE TABLE public.agentcore_permission_probe (id int)",
             "UPDATE run_events SET action = 'probe' WHERE false",
             "UPDATE communication_operators SET active = false WHERE false",
             "UPDATE communication_accounts SET external_id = 'probe' WHERE false",
             "DELETE FROM communication_messages WHERE false",
+            "DELETE FROM communication_followups WHERE false",
             "UPDATE football.research SET data = '{}' WHERE false",
             "DELETE FROM football.research WHERE false",
         ):

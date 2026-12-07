@@ -207,6 +207,7 @@ def telegram_loop(
                     provider,
                     master,
                     max_attempts=settings.telegram_max_attempts,
+                    summary_hour=settings.daily_activity_summary_hour,
                     send_interval=timedelta(seconds=settings.telegram_send_interval),
                 )
                 state["bot"] = bot.username

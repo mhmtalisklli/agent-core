@@ -29,6 +29,7 @@ from agentcore.domains.football.daily.math import (
     targets,
     valid,
 )
+from agentcore.domains.football.daily.presentation import message_pages, render
 from agentcore.domains.football.pitch_bulk import coverage as pitch_coverage
 from agentcore.domains.football.pitch_bulk import match_evidence, pitch_bulk
 from agentcore.domains.football.providers import ProviderFault
@@ -86,6 +87,7 @@ class DailyReport(Contract):
     status: str = "verified"
     lines: list[str]
     coverage: dict[str, int] = Field(default_factory=dict)
+    owner_messages: list[str] = Field(default_factory=list)
 
 
 def window(day: date) -> tuple[datetime, datetime]:
@@ -468,17 +470,24 @@ class DailyResearch:
                 now,
             )
         if context.workflow_id in {"football_daily_research", "football_prospective_test"}:
-            verified = report(
-                run.model_copy(
-                    update={
-                        "rows": [item for item in run.rows if item.fixture not in failures],
-                        "audit": failures,
-                    }
+            publishable = run.model_copy(
+                update={
+                    "rows": [item for item in run.rows if item.fixture not in failures],
+                    "audit": failures,
+                }
+            )
+            verified = report(publishable)
+            messages = message_pages(
+                render(
+                    publishable,
+                    {item.id: item.name for item in self.football.competitions},
+                    audited=True,
                 )
             )
             return verified.model_copy(
                 update={
                     "lines": [*lines, *verified.lines],
+                    "owner_messages": messages,
                     "status": "quarantined" if failures else "verified",
                 }
             )
@@ -579,7 +588,28 @@ class DailyResearch:
                 payload,
                 now,
             )
+        period_label = {
+            "day": "Günlük",
+            "week": "Haftalık",
+            "month": "Aylık",
+            "cumulative": "Toplam",
+        }[request.period]
+        result_scores = measured.get("result")
+        overview = (
+            f"Ali, {period_label.lower()} futbol performansı. "
+            f"Maç öncesi {eligible - abstained} olasılık kaydı var. "
+            f"{abstained} maçta olasılık yayımlanmadı, {unresolved} maçın sonucu bekleniyor."
+        )
+        if result_scores:
+            overview += (
+                f" Gerçek sonuçla eşleşen {result_scores.count} maçta en olası yönün "
+                f"isabet oranı %{100 * result_scores.accuracy:.1f}."
+            )
+        else:
+            overview += " Gerçek sonuçla eşleşen değerlendirme henüz yok."
+        overview += " Sentetik deneyler bu ölçüme dahil edilmedi."
         return DailyReport(
+            owner_messages=[overview],
             title=f"Futbol performansı · {request.period}",
             lines=[
                 f"Aday {eligible} · çekimser {abstained} · sonuç bekleyen {unresolved}",

@@ -7,6 +7,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, aliased
 
 from agentcore.communication.contracts import (
+    Capability,
     CommunicationAccount,
     DeliveryOutcome,
     DeliveryStatus,
@@ -25,6 +26,7 @@ from agentcore.communication.models import (
     ActionRow,
     ConversationRow,
     DeliveryRow,
+    FollowUpRow,
     MessageRow,
     OperatorRow,
     PreferenceRow,
@@ -256,6 +258,58 @@ class CommunicationRepository:
 
     def delivery(self, message_id: UUID, number: int) -> DeliveryRow | None:
         return self.session.get(DeliveryRow, (message_id, number))
+
+    def summary_recipients(self, account_id: UUID, day_key: str) -> Sequence[ConversationRow]:
+        return self.session.scalars(
+            select(ConversationRow)
+            .join(OperatorRow)
+            .where(
+                ConversationRow.account_id == account_id,
+                OperatorRow.active.is_(True),
+                OperatorRow.capabilities.contains([Capability.RUNS]),
+                ~exists().where(
+                    MessageRow.account_id == account_id,
+                    MessageRow.direction == Direction.OUTBOUND,
+                    MessageRow.dedup_key == (day_key + ConversationRow.id.cast(String)),
+                ),
+            )
+            .limit(20)
+        ).all()
+
+    def follow_up(self, conversation_id: UUID, run_id: UUID, expires_at: datetime) -> None:
+        self.session.execute(
+            insert(FollowUpRow)
+            .values(conversation_id=conversation_id, run_id=run_id, expires_at=expires_at)
+            .on_conflict_do_update(
+                index_elements=[FollowUpRow.conversation_id, FollowUpRow.run_id],
+                set_={"expires_at": expires_at},
+                where=FollowUpRow.resolved_at.is_(None),
+            )
+        )
+
+    def completed_followups(
+        self, account_id: UUID, now: datetime
+    ) -> Sequence[tuple[FollowUpRow, RunRow, ConversationRow, OperatorRow]]:
+        query = (
+            select(FollowUpRow, RunRow, ConversationRow, OperatorRow)
+            .join(RunRow, RunRow.id == FollowUpRow.run_id)
+            .join(ConversationRow, ConversationRow.id == FollowUpRow.conversation_id)
+            .join(OperatorRow, OperatorRow.id == ConversationRow.operator_id)
+            .where(
+                ConversationRow.account_id == account_id,
+                OperatorRow.active.is_(True),
+                RunRow.owner_id == OperatorRow.id,
+                RunRow.status.in_(TERMINAL_STATUSES),
+                FollowUpRow.resolved_at.is_(None),
+                FollowUpRow.expires_at > now,
+            )
+            .order_by(FollowUpRow.expires_at)
+            .limit(20)
+        )
+        return [
+            (watch, run, chat, operator)
+            for watch, run, chat, operator in self.session.execute(query)
+        ]
 
     def notification_events(
         self,

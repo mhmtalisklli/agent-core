@@ -37,18 +37,31 @@ class ArtifactStore:
         run = self.runs.owned_run(run_id, owner_id)
         if run.status != RunStatus.SUCCEEDED or run.output is None:
             raise Conflict("Report requires a completed run")
-        content = json.dumps(
-            {"run_id": str(run.id), "workflow": run.workflow_id, "output": run.output},
-            ensure_ascii=False,
-            indent=2,
-            sort_keys=True,
-        ).encode("utf-8")
+        owner_pages = run.output.get("owner_messages")
+        readable = (
+            run.workflow_id
+            in {"football_daily_research", "football_prospective_test", "football_performance"}
+            and isinstance(owner_pages, list)
+            and bool(owner_pages)
+        )
+        if readable and isinstance(owner_pages, list):
+            content = "\n\n".join(page for page in owner_pages if isinstance(page, str)).encode()
+        else:
+            content = json.dumps(
+                {"run_id": str(run.id), "workflow": run.workflow_id, "output": run.output},
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            ).encode("utf-8")
         if len(content) > MAX_REPORT_SIZE:
             raise Conflict("Report exceeds the artifact size limit")
         artifact = ArtifactReference(
-            id=uuid5(NAMESPACE_URL, f"agentcore:report:{owner_id}:{run_id}"),
+            id=uuid5(
+                NAMESPACE_URL,
+                f"agentcore:report:{owner_id}:{run_id}" + (":owner-v1" if readable else ""),
+            ),
             media_type="text/plain",
-            display_name=f"agentcore-{run_id}.txt",
+            display_name="futbol-arastirmasi.txt" if readable else f"agentcore-{run_id}.txt",
             size_bytes=len(content),
             run_id=run_id,
             operator_id=owner_id,

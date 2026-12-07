@@ -53,6 +53,7 @@ class Settings(BaseSettings):
         min_length=1,
         max_length=2,
     )
+    daily_activity_summary_hour: int | None = Field(default=20, ge=0, le=23)
     telegram_language: Literal["tr"] = "tr"
     artifact_directory: Path = Path(".agentcore/artifacts")
     presentation_timezone: str = "UTC"

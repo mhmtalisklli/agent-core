@@ -43,7 +43,7 @@ def grant_runtime_permissions(
     connection.execute(
         sql.SQL(
             "GRANT SELECT, INSERT, UPDATE ON communication_messages, communication_deliveries,"
-            " communication_preferences TO {}"
+            " communication_preferences, communication_followups TO {}"
         ).format(target)
     )
     connection.execute(

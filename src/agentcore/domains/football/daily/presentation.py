@@ -1,0 +1,169 @@
+"""Summarize stored pre-match evidence for the owner."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
+
+if TYPE_CHECKING:
+    from agentcore.domains.football.daily.service import DailyMatch, DailyRun
+
+ISTANBUL = ZoneInfo("Europe/Istanbul")
+
+
+def decimal(value: float, places: int = 2) -> str:
+    return f"{value:.{places}f}".replace(".", ",")
+
+
+def percent(value: float) -> str:
+    return f"%{decimal(value * 100, 1)}"
+
+
+def context_line(match: DailyMatch) -> str:
+    verified = {fact.factor: fact.value for fact in match.factors if fact.status == "verified"}
+    indicators = []
+    for key, label in (
+        ("recent_form", "Form"),
+        ("scoring", "gol ort."),
+        ("opponent_strength", "güç puanı"),
+    ):
+        pair = verified.get(key)
+        if not isinstance(pair, list) or len(pair) != 2:
+            continue
+        home, away = pair
+        if not isinstance(home, (int, float)) or not isinstance(away, (int, float)):
+            continue
+        direction = home - away
+        if key == "opponent_strength":
+            direction = direction if abs(direction) >= 10 else 0
+            comparison = (
+                "ev sahibi önde"
+                if direction > 0
+                else "deplasman önde"
+                if direction < 0
+                else "yakın"
+            )
+            indicators.append(f"{label} {comparison}")
+        else:
+            indicators.append(f"{label} {decimal(home)}–{decimal(away)}")
+    if any(flag.startswith("conflict:") for flag in match.synthesis):
+        indicators.append("kaynaklar bazı bağlam bilgilerinde uyuşmuyor")
+    if not indicators:
+        return "Form ve güç karşılaştırması için doğrulanmış veri yok."
+    return " · ".join(indicators) + "."
+
+
+def render(
+    run: DailyRun,
+    competitions: Mapping[str, str],
+    *,
+    audited: bool,
+    results: Mapping[str, str] | None = None,
+) -> list[str]:
+    title = (
+        "gerçek fikstürlerle maç öncesi deneme"
+        if run.mode == "prospective_test"
+        else "günlük maç öncesi araştırma"
+    )
+    stamp = run.created_at.astimezone(ISTANBUL)
+    lines = [f"Ali, {stamp:%d.%m.%Y %H:%M:%S} İstanbul · {title}"]
+    if audited:
+        lines.append(
+            f"Bağımsız denetim: {len(run.rows)} maç geçti, {len(run.audit)} kayıt ayrıldı."
+        )
+    if not run.rows:
+        return [*lines, "Raporlanabilir maç kaydı bulunamadı."]
+
+    completeness = {
+        (sum(fact.status == "verified" for fact in row.factors), len(row.factors))
+        for row in run.rows
+    }
+    if len(completeness) == 1:
+        known, total = next(iter(completeness))
+        lines.append(
+            f"Her maçta {total} bağlam alanından {known}’ü doğrulandı."
+            if known == 4
+            else f"Doğrulanmış bağlam (her maç): {known}/{total} alan."
+        )
+    categories = (
+        ("starting_lineups", "ilk 11’ler"),
+        ("injuries", "sakatlıklar"),
+        ("suspensions", "cezalar"),
+        ("formation", "dizilişler"),
+        ("xg", "xG"),
+    )
+    common_missing = [
+        label
+        for key, label in categories
+        if all(
+            not any(f.factor == key and f.status == "verified" for f in row.factors)
+            for row in run.rows
+        )
+    ]
+    if common_missing:
+        lines.append("Bu maçlarda doğrulanamadı: " + ", ".join(common_missing) + ".")
+    lines.append("Form: maç başına puan. Form, gol ortalaması ve beklenen gol sırası ev/deplasman.")
+    if results is not None and not results:
+        lines.append("Gerçek skorlar henüz doğrulanmadı.")
+    for match in sorted(run.rows, key=lambda item: (item.kickoff is None, item.kickoff)):
+        home, away = match.opposition
+        league = competitions.get(match.competition, "Organizasyon adı doğrulanamadı")
+        kickoff = (
+            match.kickoff.astimezone(ISTANBUL).strftime("%d.%m %H:%M")
+            if match.kickoff
+            else "saat doğrulanamadı"
+        )
+        lines.extend(("", f"{home} – {away} · {league} · {kickoff}"))
+        p = match.probabilities
+        if p:
+            win, draw, loss = p["result"]
+            expected = [
+                sum(i * value for i, value in enumerate(p[key]))
+                for key in ("home_goals", "away_goals")
+            ]
+            goals = "–".join(decimal(value) for value in expected)
+            lines.append(
+                f"Ev {percent(win)} · Beraberlik {percent(draw)} · Dep. {percent(loss)}"
+                f" · Beklenen gol {goals}"
+            )
+            lines.append(context_line(match))
+        else:
+            reasons = {
+                "preparation_unverified": "veri hazırlığı doğrulanamadı",
+                "late_run": "maç başlangıcından önce kayıt oluşturulamadı",
+                "insufficient_history": "maç geçmişi yetersiz",
+                "cup_regulation_unreviewed": "organizasyon aşaması için yöntem doğrulanmadı",
+            }
+            reason = reasons.get(match.abstention or "", "başlama bilgisi doğrulanamadı")
+            lines.append(f"Olasılık yayımlanmadı: {reason}.")
+        if results:
+            lines.append("Gerçek skor: " + results.get(match.fixture, "henüz doğrulanmadı"))
+    lines.extend(
+        (
+            "",
+            "Araştırma kalitesi: sınırlı. Poisson temeli, takımların gol sayılarını bağımsız "
+            "varsayar. Skorun oyunu nasıl değiştirdiğini veya maç günü bağlamını "
+            "doğrudan hesaba katmaz."
+            " Denetim, kayıt ve hesap kontrollerinin geçtiğini gösterir.",
+        )
+    )
+    if any(row.probabilities for row in run.rows) and all(
+        max(row.probabilities["result"]) < 0.5 for row in run.rows if row.probabilities
+    ):
+        lines.append("Hiçbir maçta tek bir sonuç %50’ye ulaşmıyor.")
+    return lines
+
+
+def message_pages(lines: list[str], limit: int = 3800) -> list[str]:
+    pages: list[str] = []
+    page = ""
+    for line in lines:
+        if len(page) + len(line) + 1 > limit:
+            if page:
+                pages.append(page.rstrip())
+            page = ""
+        page = f"{page}\n{line}" if page else line
+    if page:
+        pages.append(page.rstrip())
+    return pages
