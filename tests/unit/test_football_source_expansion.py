@@ -215,3 +215,94 @@ async def test_api_football_free_account_and_capability_validation(monkeypatch):
     with pytest.raises(ProviderFault, match="free_account_unverified"):
         await adapter.league_coverage(competition, "2026-27")
     assert budget.count == 3
+
+
+async def test_pitch_catalog_checks_plan_and_current_free_season(monkeypatch):
+    from pydantic import SecretStr
+
+    from agentcore.domains.football.alternative_sources import PitchAPIProvider
+
+    monkeypatch.setattr(
+        "agentcore.domains.football.providers.read_private_key", lambda path: SecretStr("fixture")
+    )
+    budget = Requests()
+    league = {
+        "id": "l_ABC123",
+        "name": "Super Lig",
+        "country_code": "TR",
+        "seasons": ["2026/2027"],
+        "is_free": True,
+    }
+
+    def endpoint(req):
+        assert req.url.path == "/v1/leagues"
+        assert req.headers["X-API-KEY"] == "fixture"
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "leagues": [
+                        league,
+                        {
+                            "id": "l_PRO123",
+                            "name": "LaLiga",
+                            "country_code": "ES",
+                            "seasons": ["2026/2027"],
+                            "is_free": False,
+                        },
+                    ]
+                }
+            },
+            headers={"x-quota-limit": "15000", "x-quota-remaining": "14999"},
+        )
+
+    adapter = PitchAPIProvider(
+        "pitchapi", budget, approved=True, transport=httpx.MockTransport(endpoint)
+    )
+    catalog = await adapter.catalog("2026-27")
+    assert catalog["tur_sl"] == "l_ABC123" and catalog["esp_ll"] is None
+    adapter.transport = httpx.MockTransport(lambda _: httpx.Response(200, json={"data": {}}))
+    with pytest.raises(ProviderFault, match="free_quota_unverified"):
+        await adapter.catalog("2026-27")
+    assert budget.count == 2
+
+
+async def test_pitch_sample_measures_confirmed_lineup_and_xg(monkeypatch):
+    from pydantic import SecretStr
+
+    from agentcore.domains.football.alternative_sources import PitchAPIProvider
+
+    monkeypatch.setattr(
+        "agentcore.domains.football.providers.read_private_key", lambda path: SecretStr("fixture")
+    )
+    budget = Requests()
+    response = {
+        "/v1/leagues/l_ABC123/matches": {
+            "league": {"id": "l_ABC123", "season": "2026/2027"},
+            "matches": [{"id": "m_ABC123", "status": "finished", "time_utc": "2026-09-01T13:00Z"}],
+        },
+        "/v1/matches/m_ABC123/lineups": {
+            "home": {"confirmed": True, "starters": [{}] * 11},
+            "away": {"confirmed": False, "starters": [{}] * 11},
+        },
+        "/v1/matches/m_ABC123/shots": {
+            "periods": [{"shots": [{"expected_goals": 0}, {"expected_goals": None}]}],
+        },
+    }
+
+    def endpoint(req):
+        if req.url.path not in response:
+            return httpx.Response(404)
+        return httpx.Response(
+            200,
+            json={"data": response[req.url.path]},
+            headers={"x-quota-limit": "15000", "x-quota-remaining": "14998"},
+        )
+
+    adapter = PitchAPIProvider(
+        "pitchapi", budget, approved=True, transport=httpx.MockTransport(endpoint)
+    )
+    result = await adapter.sample("l_ABC123", "2026-27")
+    assert result["confirmed_starting_lineups"] == 1
+    assert result["shots_with_xg"] == 1
+    assert budget.count == 6

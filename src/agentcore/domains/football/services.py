@@ -51,7 +51,10 @@ class FootballService:
         self.provider = provider or HTTPFootballProvider(
             configuration["provider"],
             repository,
-            approved=configuration.get("free_account_approved", False) is True,
+            approved=(
+                configuration.get("free_account_approved", False) is True
+                and configuration["provider"] != "api_football"
+            ),
         )
 
     async def sync(self, context: AgentContext, data: FootballInput) -> IngestionReport:

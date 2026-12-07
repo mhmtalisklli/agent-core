@@ -51,6 +51,8 @@ ROOTS = {
     "openfootball": "https://raw.githubusercontent.com/openfootball/football.json",
     "football_data": "https://api.football-data.org",
     "api_football": "https://v3.football.api-sports.io",
+    "pitchapi": "https://api.pitchapi.dev/v1",
+    "thesportsdb": "https://www.thesportsdb.com/api/v1/json/123",
     "openligadb": "https://api.openligadb.de",
     "football_charts": "https://api.football-charts.com",
     "api_ninjas": "https://api.api-ninjas.com",
@@ -112,7 +114,7 @@ class HTTPFootballProvider:
         self, path: str, params: dict[str, str], *, as_text: bool = False
     ) -> tuple[Any, str]:
         headers = {"User-Agent": "AgentCore (+https://github.com/mhmtalisklli/agent-core)"}
-        if self.id not in {"openfootball", "openligadb", "football_charts"}:
+        if self.id not in {"openfootball", "openligadb", "football_charts", "thesportsdb"}:
             if self.id == "api_ninjas":
                 raise ProviderFault("provider_storage_prohibited")
             if not self.approved:
@@ -121,9 +123,8 @@ class HTTPFootballProvider:
                 key = read_private_key(Path(".agentcore/football-keys") / self.id)
             except ValueError:
                 raise ProviderFault("credentials_unavailable") from None
-            headers["X-Auth-Token" if self.id == "football_data" else "x-apisports-key"] = (
-                key.get_secret_value()
-            )
+            auth_header = {"football_data": "X-Auth-Token", "pitchapi": "X-API-KEY"}
+            headers[auth_header.get(self.id, "x-apisports-key")] = key.get_secret_value()
         async with httpx.AsyncClient(
             trust_env=False,
             follow_redirects=False,
@@ -147,6 +148,8 @@ class HTTPFootballProvider:
                         for label in (
                             "x-requests-available-minute",
                             "x-ratelimit-requests-remaining",
+                            "x-quota-limit",
+                            "x-quota-remaining",
                         ):
                             header = result.headers.get(label, "")
                             if header.isdecimal() and len(header) <= 6:

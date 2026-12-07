@@ -6,7 +6,7 @@ from hashlib import sha256
 from agentcore.contracts import Payload
 from agentcore.domains.football.additional import KeylessFootballProvider
 from agentcore.domains.football.contracts import Fixture
-from agentcore.domains.football.providers import HTTPFootballProvider
+from agentcore.domains.football.providers import HTTPFootballProvider, ProviderFault
 from agentcore.domains.football.reconciliation import reconcile
 from agentcore.domains.football.research.store import ResearchStore
 from agentcore.domains.football.services import FootballService
@@ -42,6 +42,8 @@ ALIASES = {
 async def enrich(
     football: FootballService, provider_name: str, competition: str, season: str | None = None
 ) -> dict[str, int | str]:
+    if provider_name == "api_football":
+        raise ProviderFault("provider_disabled")
     provider_type = (
         KeylessFootballProvider
         if provider_name in {"football_charts", "openligadb"}

@@ -28,18 +28,10 @@ does not provide a verified xG series.
 
 ## Local operations
 
-Run the hidden prompt from this repository when an official free API-Football
-key is available. An API-Sports direct key is expected by the configured host.
-
-```sh
-.venv/bin/python -m agentcore.local.cli football key api_football
-.venv/bin/python -m agentcore.local.cli football api-coverage tur_sl --owner-free
-.venv/bin/python -m agentcore.local.cli football api-coverage uefa_el --owner-free
-```
-
-The coverage command checks the provider-side plan before querying league
-capabilities. It reports what the provider advertises for the authenticated
-season. A capability flag is not an observed data value.
+The direct API-Football adapter remains available for future use and is
+disabled in the runtime and local ingestion commands. See
+[the alternative source review](TASK-010.1-alternatives.md) for PitchAPI setup
+and the scope of keyless development probes.
 
 The data research agent compares reviewed, bounded public catalogs each day
 at 09:17 Europe/Istanbul. Its report fingerprint omits timestamps and usage

@@ -5,8 +5,10 @@ import json
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
 
 from agentcore.contracts import AgentContext, Contract
+from agentcore.domains.football.alternative_sources import PITCH_NAMES, pitch_research
 from agentcore.domains.football.contracts import Fixture, FootballInput, IngestionReport
 from agentcore.domains.football.providers import HTTPFootballProvider, ProviderFault
 from agentcore.domains.football.research.store import ResearchStore
@@ -21,7 +23,12 @@ REVIEWED = {
     "football_data": "Mevcut ücretsiz hesap · yerel kayıt, ham veri paylaşılmaz",
     "openligadb": "ODbL 1.0 · OpenLigaDB atfıyla · kullanıcı katkılı",
     "football_charts": "Data by football-charts.com · kişisel araştırma · 25/gün anahtarsız",
-    "api_football": "Ücretsiz anahtar ve sağlayıcı plan doğrulaması gerekli",
+    "api_football": "Doğrudan adaptör korunuyor · veri alımı kapalı",
+    "api_football_rapidapi": "Resmî dağıtım · kesin sıfır ücret doğrulanmadı · kapalı",
+    "pitchapi": "15.000/gün · yerel araştırma · doğrulanmış ücretsiz hesap",
+    "sportapi7": "Ayrı RapidAPI ürünü · upstream saklama izni ve ücret güvencesi yok · kapalı",
+    "sportmonks": "Ücretsiz plan Danimarka ve İskoçya · hedef lig kapsamı yok",
+    "thesportsdb": "V1 paylaşımlı test erişimi · 30/dk · düzenli veri alımı kapalı",
     "api_ninjas": "3.000/ay, 100/saat · ücretsiz planda saklama yasak",
     "statsbomb": "Araştırma lisansı · atıf ve logo · izin kapsamı incelemede",
     "wyscout": "Figshare olay arşivi CC BY 4.0 · beş yerel lig, 2017/18",
@@ -154,11 +161,31 @@ class DataResearch:
         context.require("football:data-research")
         f = self.football
         now = datetime.now(UTC)
-        catalogs = ("openligadb", "football_charts")
-        discovered = await asyncio.gather(
-            self.discover("openligadb", "/getavailableleagues"),
-            self.discover("football_charts", "/api/v1/leagues/"),
+        catalogs = ["openligadb", "football_charts"]
+        discovered = list(
+            await asyncio.gather(
+                self.discover("openligadb", "/getavailableleagues"),
+                self.discover("football_charts", "/api/v1/leagues/"),
+            )
         )
+        pitch = self.store.latest("pitchapi_research")
+        if pitch and pitch[0].get("season") == f.current:
+            league_ids = tuple(PITCH_NAMES)
+            local_day = now.astimezone(ZoneInfo("Europe/Istanbul")).date()
+            competition = league_ids[local_day.toordinal() % len(league_ids)]
+            try:
+                evidence = await pitch_research(f, competition)
+                catalog = evidence["catalog"]
+                assert isinstance(catalog, dict)
+                observed = [
+                    f"{key}:{value}" for key, value in sorted(catalog.items()) if value is not None
+                ]
+                quota = evidence["quota"]
+                assert isinstance(quota, dict)
+                discovered.append(("verified", observed, quota))
+            except ProviderFault as error:
+                discovered.append((str(error), [], {}))
+            catalogs.append("pitchapi")
         previous = self.store.latest("source_monitor")
         old = previous[0].get("catalogs") if previous else None
         stable = {
@@ -275,6 +302,20 @@ class DataResearch:
                     f"{key} erişim/katalog değişikliği · önce kaynak kapsamını inceleyin."
                 )
         stamp = now.isoformat()
+        sportsdb = self.store.latest("sportsdb_probe")
+        alternatives = [
+            "API-Football ve RapidAPI kapalı · Sportmonks ücretsiz kapsamı hedef dışı.",
+            (
+                "PitchAPI: kimlik doğrulamalı katalog kaydedildi."
+                if pitch
+                else "PitchAPI: doğrulanmış ücretsiz hesap sonucu bekleniyor."
+            ),
+            (
+                "TheSportsDB: ücretsiz test ölçümü kaydedildi."
+                if sportsdb
+                else "TheSportsDB: ücretsiz test ölçümü henüz yok."
+            ),
+        ]
         lines = [
             "Futbol veri kaynakları · " + stamp,
             *[
@@ -292,6 +333,7 @@ class DataResearch:
                 f"{key}: {value[0]}" for key, value in zip(catalogs, discovered, strict=True)
             ),
             *recommendations,
+            *alternatives,
             "Avrupa Ligi: OpenLigaDB verisi kullanıcı katkılıdır.",
             "Data by football-charts.com · kişisel araştırma.",
         ]

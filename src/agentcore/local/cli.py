@@ -19,8 +19,8 @@ from psycopg.conninfo import conninfo_to_dict
 from agentcore.communication.contracts import Capability, OperatorBinding, OperatorIdentity
 from agentcore.communication.engine import CommunicationEngine, provision_operator
 from agentcore.communication.repository import CommunicationRepository
+from agentcore.domains.football.alternative_sources import pitch_research, sportsdb_probe
 from agentcore.domains.football.enrichment import enrich as enrich_football
-from agentcore.domains.football.providers import HTTPFootballProvider
 from agentcore.domains.football.supplemental import import_wyscout, squads
 from agentcore.local.control import (
     Control,
@@ -399,11 +399,11 @@ def main() -> None:
     )
     football = commands.add_parser("football").add_subparsers(dest="action", required=True)
     football.add_parser("key").add_argument(
-        "provider", choices=["football_data", "api_football", "api_ninjas"]
+        "provider", choices=["football_data", "api_ninjas", "pitchapi"]
     )
     football_enrich = football.add_parser("enrich")
     football_enrich.add_argument(
-        "provider", choices=["football_data", "api_football", "openligadb", "football_charts"]
+        "provider", choices=["football_data", "openligadb", "football_charts"]
     )
     football_enrich.add_argument("competition")
     football_enrich.add_argument("--season")
@@ -412,22 +412,24 @@ def main() -> None:
     football_squads.add_argument("competition")
     football_squads.add_argument("--owner-free", action="store_true", required=True)
     football.add_parser("wyscout").add_argument("archive")
-    api_coverage = football.add_parser("api-coverage")
-    api_coverage.add_argument("competition")
-    api_coverage.add_argument("--owner-free", action="store_true", required=True)
+    pitch = football.add_parser("pitch-research")
+    pitch.add_argument("competition", nargs="?")
+    pitch.add_argument("--owner-free", action="store_true", required=True)
+    football.add_parser("sportsdb-probe")
     platform = commands.add_parser("schedule")
     platform.add_argument("action", choices=["list", "run", "pause", "resume"])
     platform.add_argument("name", nargs="?")
     arguments = parser.parse_args()
     command = arguments.command
     if command == "football":
-        if arguments.action in {"enrich", "squads", "wyscout", "api-coverage"}:
+        if arguments.action in {"enrich", "squads", "wyscout", "pitch-research", "sportsdb-probe"}:
             settings = local_settings()
             database = database_for(settings)
             try:
                 service = football_for(settings, database)
                 if not service or (
-                    arguments.action != "wyscout" and arguments.competition not in service.enabled
+                    getattr(arguments, "competition", None) is not None
+                    and arguments.competition not in service.enabled
                 ):
                     raise ValueError("Competition not provisioned")
                 report: dict[str, int] | dict[str, int | str] | dict[str, object]
@@ -435,15 +437,10 @@ def main() -> None:
                     report = import_wyscout(service, arguments.archive)
                 elif arguments.action == "squads":
                     report = asyncio.run(squads(service, arguments.competition))
-                elif arguments.action == "api-coverage":
-                    api_provider = HTTPFootballProvider(
-                        "api_football", service.repository, approved=True
-                    )
-                    report = asyncio.run(
-                        api_provider.league_coverage(
-                            service.enabled[arguments.competition], service.current
-                        )
-                    )
+                elif arguments.action == "pitch-research":
+                    report = asyncio.run(pitch_research(service, arguments.competition))
+                elif arguments.action == "sportsdb-probe":
+                    report = asyncio.run(sportsdb_probe(service.repository, service.current))
                 else:
                     report = asyncio.run(
                         enrich_football(
