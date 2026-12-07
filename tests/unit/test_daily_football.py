@@ -168,3 +168,66 @@ def test_cloud_history_requires_separate_openfootball_provenance():
             update={"source": observation.model_copy(update={"provider": "pitchapi"})}
         )
     )
+
+
+def test_public_review_explains_counts_with_club_names():
+    from agentcore.domains.football.daily.public_review import render_saved_review
+
+    data = {
+        "evidence": [
+            {
+                "match": 1,
+                "clubs": ["Ev Takımı", "Misafir Takım"],
+                "home": {"matches": 4, "wins": 1, "goals": 6},
+                "away": {"matches": 5, "wins": 2, "goals": 8},
+            }
+        ],
+        "focus": [{"match": 1, "focus": "form"}],
+    }
+    (line,) = render_saved_review(data)
+    assert "Ev Takımı, incelenen 4 maçta 1 galibiyet aldı." in line
+    assert "Misafir Takım, 5 maçta 2 galibiyet aldı." in line
+    assert "/" not in line
+
+
+def test_scenario_history_excludes_results_retrieved_after_cutoff():
+    from agentcore.domains.football.contracts import Fixture, MatchResult, SourceObservation, Team
+    from agentcore.domains.football.daily.scenarios import previous_matches, team_history
+    from agentcore.domains.football.repositories import identity
+
+    cutoff = datetime(2026, 12, 7, 12, tzinfo=UTC)
+    past = Fixture(
+        competition="eng_pl",
+        season="2026-27",
+        home=Team(id="home", name="Home"),
+        away=Team(id="away", name="Away"),
+        source_date=cutoff.date() - timedelta(days=2),
+        kickoff=cutoff - timedelta(days=2),
+        status="finished",
+        result=MatchResult(home=2, away=0, half_time=(1, 0)),
+        source=SourceObservation(
+            provider="openfootball",
+            source_id="test",
+            url="https://example.test/",
+            retrieved_at=cutoff - timedelta(days=1),
+        ),
+    )
+    late = past.model_copy(
+        update={
+            "source": past.source.model_copy(update={"retrieved_at": cutoff + timedelta(seconds=1)})
+        }
+    )
+    prior = previous_matches([past, late], "home", cutoff)
+    assert prior == [past]
+    evidence = {
+        identity(past): {
+            "lineups": {
+                "status": "observed",
+                "data": {"confirmed": {"home": {"formation": "4-2-3-1"}}},
+            }
+        }
+    }
+    history = team_history("home", "Home", prior, evidence)
+    assert history.shape is None
+    assert history.followed_shapes == ("4-2-3-1",)
+    assert history.half_goals == (1,)

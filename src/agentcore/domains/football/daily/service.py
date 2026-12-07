@@ -31,6 +31,11 @@ from agentcore.domains.football.daily.math import (
 )
 from agentcore.domains.football.daily.presentation import message_pages, render
 from agentcore.domains.football.daily.public_review import review_public_history
+from agentcore.domains.football.daily.scenarios import (
+    ScenarioReview,
+    build_reviews,
+    observed_before,
+)
 from agentcore.domains.football.daily.specialists import (
     Contribution,
     contextual_findings,
@@ -38,7 +43,7 @@ from agentcore.domains.football.daily.specialists import (
     squad_snapshots,
 )
 from agentcore.domains.football.pitch_bulk import coverage as pitch_coverage
-from agentcore.domains.football.pitch_bulk import match_evidence, pitch_bulk
+from agentcore.domains.football.pitch_bulk import match_evidence, match_evidence_many, pitch_bulk
 from agentcore.domains.football.providers import ProviderFault
 from agentcore.domains.football.repositories import identity
 from agentcore.domains.football.research.evaluation import metrics, partition, temperature
@@ -75,6 +80,7 @@ class DailyMatch(Contract):
     abstention: str | None
     model: str = MODEL
     contributions: list[Contribution] = Field(default_factory=list)
+    scenario: ScenarioReview | None = None
 
 
 class DailyRun(Contract):
@@ -459,6 +465,10 @@ class DailyResearch:
                         quarantine[prediction.fixture] = flags
                     else:
                         rows.append(prediction)
+            reviews = build_reviews(self.football, grouped, {item.fixture for item in rows}, start)
+            rows = [
+                item.model_copy(update={"scenario": reviews.get(item.fixture)}) for item in rows
+            ]
             run = DailyRun(
                 day=day,
                 start=start,
@@ -511,6 +521,19 @@ class DailyResearch:
                 ref not in evidence for ref in item.snapshot.references
             ):
                 flags.append("missing_point_in_time_source")
+            if item.scenario:
+                for team in item.scenario.teams:
+                    past = [evidence.get(ref) for ref in team.fixtures]
+                    if any(
+                        match is None
+                        or match.kickoff is None
+                        or match.kickoff >= run.start
+                        or match.status != "finished"
+                        or not observed_before(match, run.start)
+                        for match in past
+                    ):
+                        flags.append("scenario_evidence_after_cutoff")
+                        break
             if flags:
                 failures[item.fixture] = flags
         lines = [
@@ -564,7 +587,7 @@ class DailyResearch:
                         owner_lines.extend(
                             (
                                 "",
-                                "Açık maç geçmişi · bulutun seçtiği karşılaştırmalar",
+                                "Takımların geçmiş maçlarından öne çıkanlar",
                                 *public_notes,
                             )
                         )
@@ -611,7 +634,7 @@ class DailyResearch:
         per_league: Counter[str] = Counter()
         unresolved = abstained = eligible = 0
         outcome_status: Counter[str] = Counter()
-        settlements: list[JsonValue] = []
+        settlements: list[Payload] = []
         seen: set[str] = set()
         for run in sorted(runs, key=lambda row: (row.start, row.created_at)):
             if since and run.end <= since:
@@ -640,6 +663,20 @@ class DailyResearch:
                         "fixture": row.fixture,
                         "run": run.day.isoformat(),
                         "goals": list(actual),
+                        "half_time": list[JsonValue](item.result.half_time)
+                        if item.result and item.result.half_time
+                        else None,
+                        "expected_goals": list[JsonValue](
+                            sum(
+                                index * probability
+                                for index, probability in enumerate(row.probabilities[key])
+                            )
+                            for key in ("home_goals", "away_goals")
+                        ),
+                        "expected_result": max(
+                            range(3), key=row.probabilities["result"].__getitem__
+                        ),
+                        "actual_result": targets(*actual)["result"],
                         "observed_at": observed(item).isoformat(),
                     }
                 )
@@ -647,6 +684,17 @@ class DailyResearch:
                     pair = (row.probabilities[category], target)
                     grouped[category].append(pair)
                     grouped[f"{row.competition}:{category}"].append(pair)
+        settled_events = match_evidence_many(
+            self.football, {str(settlement["fixture"]) for settlement in settlements}, now
+        )
+        for settlement in settlements:
+            event = settled_events.get(str(settlement["fixture"]), {}).get("events", {})
+            if event.get("status") == "observed":
+                settlement["event_record"] = {
+                    "provider": "pitchapi",
+                    "match": event.get("match"),
+                    "observed_at": event.get("available_at"),
+                }
         measured = {key: score(rows) for key, rows in grouped.items()}
         review = [
             key
@@ -660,7 +708,7 @@ class DailyResearch:
             "unresolved": unresolved,
             "outcome_status": {k: v for k, v in outcome_status.items()},
             "abstained": abstained,
-            "settlements": settlements,
+            "settlements": list[JsonValue](settlements),
             "metrics": {key: value.model_dump(mode="json") for key, value in measured.items()},
             "calibration_review": list[JsonValue](review),
             "simulation": simulation.model_dump(mode="json"),

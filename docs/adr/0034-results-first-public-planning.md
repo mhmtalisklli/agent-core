@@ -21,3 +21,18 @@ selects an emphasis for numerical comparisons calculated locally. It receives
 no PitchAPI observations, squad records, forecast payloads or conversation
 history. Without adequate public evidence or an eligible available provider,
 the report remains grounded in local evidence. Existing records are append-only.
+
+Historical scenarios use completed matches and detail observations already
+available at the research cutoff. A recurring formation is a scenario only
+when at least two confirmed historical observations agree and it is the
+unique most common formation. Match totals do not imply an upcoming forecast.
+The descriptive fixture-spacing comparison groups each league season by
+the minimum of the two teams' calendar gaps, at most three days versus at
+least five days, with at least 20 observations per group. It ignores
+cross-competition schedules and confounders, and cannot calibrate forecasts.
+
+Post-match feedback records expected goals, the top predicted outcome,
+actual outcome and halftime score, and links to observed events where
+available. It is confined to settlement records and must not replace the
+original pre-match evidence or probabilities. A cloud scenario may only
+select a conditional interpretation of the original public-source history.

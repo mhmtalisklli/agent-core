@@ -6,6 +6,8 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
+from agentcore.domains.football.daily.scenarios import render_scenarios
+
 if TYPE_CHECKING:
     from agentcore.domains.football.daily.service import DailyMatch, DailyRun
 
@@ -165,6 +167,10 @@ def render(
                 details.append("iki ilk 11 doğrulandı")
             if details:
                 lines.append("Bağlam · " + " · ".join(details) + ".")
+        if match.scenario:
+            scenario = render_scenarios(match.scenario)
+            if scenario:
+                lines.extend(scenario[:2])
         if results:
             lines.append("Gerçek skor: " + results.get(match.fixture, "henüz doğrulanmadı"))
     lines.extend(

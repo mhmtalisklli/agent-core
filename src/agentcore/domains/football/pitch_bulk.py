@@ -741,22 +741,41 @@ def match_evidence(
     canonical: str,
     as_of: datetime,
 ) -> dict[str, Payload]:
-    if not re.fullmatch(r"[a-f0-9]{64}", canonical) or as_of.tzinfo is None:
-        raise ValueError("Expected a canonical match identifier and aware cutoff")
+    return match_evidence_many(football, {canonical}, as_of).get(canonical, {})
+
+
+def match_evidence_many(
+    football: "FootballService", canonicals: set[str], as_of: datetime
+) -> dict[str, dict[str, Payload]]:
+    if as_of.tzinfo is None or any(
+        not re.fullmatch(r"[a-f0-9]{64}", value) for value in canonicals
+    ):
+        raise ValueError("Expected canonical match identifiers and aware cutoff")
+    if not canonicals:
+        return {}
     latest: dict[tuple[str, str], Payload] = {}
     for row in read_rows(football, "pitch_listing"):
         if row.created_at <= as_of:
             latest[str(row.data["competition"]), str(row.data["season"])] = row.data
-    sources: set[str] = set()
+    sources: dict[str, set[str]] = defaultdict(set)
     for payload in latest.values():
         mapping = payload["mapping"]
-        if isinstance(mapping, dict):
-            sources.update(
-                mid
-                for mid, decision in mapping.items()
-                if isinstance(decision, dict) and decision.get("canonical") == canonical
-            )
-    if len(sources) != 1:
+        if not isinstance(mapping, dict):
+            continue
+        for source_id, decision in mapping.items():
+            if not isinstance(decision, dict):
+                continue
+            target = decision.get("canonical")
+            if isinstance(target, str) and target in canonicals:
+                sources[target].add(source_id)
+    linked: dict[str, set[str]] = defaultdict(set)
+    for canonical, providers in sources.items():
+        if len(providers) == 1:
+            linked[next(iter(providers))].add(canonical)
+    reverse = {
+        source_id: next(iter(values)) for source_id, values in linked.items() if len(values) == 1
+    }
+    if not reverse:
         return {}
     with football.repository.sessions() as db:
         query = (
@@ -764,15 +783,16 @@ def match_evidence(
             .where(
                 ResearchRow.kind == "pitch_detail",
                 ResearchRow.created_at <= as_of,
-                ResearchRow.data["match"].astext.in_(sources),
+                ResearchRow.data["match"].astext.in_(reverse),
             )
             .order_by(ResearchRow.created_at, ResearchRow.key)
         )
-        return {
-            str(row.data["field"]): {
+        result: dict[str, dict[str, Payload]] = defaultdict(dict)
+        for row in db.scalars(query):
+            source_id = str(row.data["match"])
+            result[reverse[source_id]][str(row.data["field"])] = {
                 **row.data,
                 "retrieved_at": row.created_at.isoformat(),
                 "available_at": row.created_at.isoformat(),
             }
-            for row in db.scalars(query)
-        }
+        return dict(result)

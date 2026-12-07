@@ -7,10 +7,10 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 
-from pydantic import Field, JsonValue
+from pydantic import Field, JsonValue, TypeAdapter, ValidationError
 from sqlalchemy import select
 
-from agentcore.contracts import Contract
+from agentcore.contracts import Contract, Payload
 from agentcore.domains.football.contracts import Fixture
 from agentcore.domains.football.repositories import ObservationRow, identity
 from agentcore.domains.football.research.service import Research
@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 class Emphasis(Contract):
     match: int = Field(ge=1, le=6)
     focus: Literal["form", "scoring", "sample"]
+    scenario: Literal["recent_form_continues", "variation"] | None = None
 
 
 class Review(Contract):
@@ -35,6 +36,52 @@ class PublicSample(Contract):
     clubs: tuple[str, str]
     home: dict[str, int]
     away: dict[str, int]
+
+
+def render_review(evidence: list[PublicSample], items: list[Emphasis]) -> list[str]:
+    selections = {item.match: item for item in reversed(items)}
+    lines = []
+    for match in evidence:
+        selection = selections.get(match.match)
+        if selection is None:
+            continue
+        home_name, away_name = match.clubs
+        home, away = match.home, match.away
+        if not {"matches", "wins", "goals"}.issubset(home.keys() & away.keys()):
+            continue
+        if selection.focus == "form":
+            home_result = f"{home['wins']} galibiyet aldı" if home["wins"] else "galibiyet alamadı"
+            away_result = f"{away['wins']} galibiyet aldı" if away["wins"] else "galibiyet alamadı"
+            line = (
+                f"{home_name}, incelenen {home['matches']} maçta {home_result}. "
+                f"{away_name}, {away['matches']} maçta {away_result}."
+            )
+        elif selection.focus == "scoring":
+            line = (
+                f"{home_name}, incelenen {home['matches']} maçta {home['goals']} gol attı. "
+                f"{away_name}, {away['matches']} maçta {away['goals']} gol attı."
+            )
+        else:
+            line = (
+                f"{home_name} için {home['matches']}, {away_name} için "
+                f"{away['matches']} maç incelendi. "
+                "Bu örneklem güçlü bir sonuç çıkarmak için küçük."
+            )
+        lines.append(line)
+    if lines and any(item.scenario is not None for item in selections.values()):
+        lines.append(
+            "Geçmiş form bir karşılaştırma noktası. Kadro ve diziliş değişirse ağırlığı azalır."
+        )
+    return lines
+
+
+def render_saved_review(data: Payload) -> list[str]:
+    try:
+        evidence = TypeAdapter(list[PublicSample]).validate_python(data.get("evidence"))
+        items = TypeAdapter(list[Emphasis]).validate_python(data.get("focus"))
+    except ValidationError:
+        return []
+    return render_review(evidence, items)
 
 
 def public_source(item: Fixture) -> bool:
@@ -70,16 +117,13 @@ async def review_public_history(
 ) -> list[str]:
     if not run.record_key:
         return []
-    key = f"public-review:{run.record_key}"
+    key = f"public-review-v2:{run.record_key}"
     with research.repository.sessions() as db:
         from agentcore.domains.football.research.store import ResearchRow
 
         found = db.get(ResearchRow, key)
         if found:
-            saved = found.data.get("lines")
-            return (
-                [line for line in saved if isinstance(line, str)] if isinstance(saved, list) else []
-            )
+            return render_saved_review(found.data)
     groups: dict[str, list[Fixture]] = {}
     with research.repository.sessions() as db:
         query = (
@@ -131,17 +175,40 @@ async def review_public_history(
         model_version="",
         explicit_model=model,
         correlation_id=correlation,
-        prompt_version="public-football-history-review-v1",
+        prompt_version="public-football-history-review-v2",
         data_class=DataClass.PUBLIC,
         public_sharing_approved=True,
         native_read_plan=True,
-        schema_=Review.model_json_schema(),
+        schema_={
+            "type": "object",
+            "required": ["items"],
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "maxItems": len(evidence),
+                    "items": {
+                        "type": "object",
+                        "required": ["match", "focus", "scenario"],
+                        "properties": {
+                            "match": {"type": "integer", "minimum": 1, "maximum": len(evidence)},
+                            "focus": {"type": "string", "enum": ["form", "scoring", "sample"]},
+                            "scenario": {
+                                "type": "string",
+                                "enum": ["recent_form_continues", "variation"],
+                            },
+                        },
+                    },
+                },
+            },
+        },
         messages=(
             ChatMessage(
                 role="system",
                 content="Use submit_read_plan. Pick a focus per match: form for differing win "
                 "counts, scoring for differing goal totals, sample for small or mixed evidence. "
-                "Return indices and focus only. Do not invent data or recommend bets.",
+                "Choose recent_form_continues or variation as a conditional scenario. "
+                "Return match index, focus and scenario. "
+                "Do not invent facts, players, effects or bets.",
             ),
             ChatMessage(
                 role="user",
@@ -157,22 +224,8 @@ async def review_public_history(
         )
     except ProviderError:
         return []
-    result: dict[int, str] = {}
-    for item in decision.items:
-        if item.match > len(evidence) or item.match in result:
-            continue
-        data = evidence[item.match - 1]
-        home, away = data.home, data.away
-        prefix = " – ".join(data.clubs) + ": "
-        sample_size = f"açık kaynakta {home['matches']}/{away['matches']} maç"
-        if item.focus == "form":
-            detail = f"{sample_size}, galibiyet {home['wins']}/{away['wins']}."
-        elif item.focus == "scoring":
-            detail = f"{sample_size}, toplam gol {home['goals']}/{away['goals']}."
-        else:
-            detail = f"{sample_size}. Örneklem dar; maç günü kadrosu bu ölçümün dışında."
-        result[item.match] = prefix + detail
-    if not result:
+    lines = render_review(evidence, decision.items)
+    if not lines:
         return []
     store = research.store
     with research.repository.sessions.begin() as db:
@@ -186,10 +239,12 @@ async def review_public_history(
                 "sources": "openfootball-primary-only",
                 "evidence": list[JsonValue](item.model_dump(mode="json") for item in evidence),
                 "focus": list[JsonValue](
-                    item.model_dump(mode="json") for item in decision.items if item.match in result
+                    item.model_dump(mode="json")
+                    for item in decision.items
+                    if 1 <= item.match <= len(evidence)
                 ),
-                "lines": list[JsonValue](result.values()),
+                "lines": list[JsonValue](lines),
             },
             datetime.now(UTC),
         )
-    return list(result.values())
+    return lines
