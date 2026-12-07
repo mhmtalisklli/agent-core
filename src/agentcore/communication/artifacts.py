@@ -37,7 +37,8 @@ class ArtifactStore:
         run = self.runs.owned_run(run_id, owner_id)
         if run.status != RunStatus.SUCCEEDED or run.output is None:
             raise Conflict("Report requires a completed run")
-        owner_pages = run.output.get("owner_messages")
+        detailed = run.output.get("detail_messages")
+        owner_pages = detailed or run.output.get("owner_messages")
         readable = (
             run.workflow_id
             in {"football_daily_research", "football_prospective_test", "football_performance"}
@@ -58,7 +59,8 @@ class ArtifactStore:
         artifact = ArtifactReference(
             id=uuid5(
                 NAMESPACE_URL,
-                f"agentcore:report:{owner_id}:{run_id}" + (":owner-v1" if readable else ""),
+                f"agentcore:report:{owner_id}:{run_id}"
+                + (":detail-v1" if detailed and readable else ":owner-v1" if readable else ""),
             ),
             media_type="text/plain",
             display_name="futbol-arastirmasi.txt" if readable else f"agentcore-{run_id}.txt",

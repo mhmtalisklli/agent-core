@@ -882,6 +882,23 @@ class MasterAgent:
                     f"Bildirim alt sınırı: {command.priority.name}.", preference=command.priority
                 )
             return Reply(f"Bildirim alt sınırı: {preference.name}.")
+        if name == CommandName.REPORT and command.identifier is None:
+            if self.report is None or self.scheduler is None or self.scheduler.owner() != owner:
+                return Reply("Ali, bu sohbet için erişilebilir ayrıntılı futbol raporu yok.")
+            reports = [
+                latest
+                for workflow in ("football_daily_research", "football_prospective_test")
+                if (latest := self.scheduler.latest_report(workflow, owner)) is not None
+                and (latest.output or {}).get("owner_messages")
+            ]
+            if not reports:
+                return Reply("Ali, henüz erişilebilir bir ayrıntılı maç raporu yok.")
+            recent = max(reports, key=lambda item: item.updated_at)
+            return Reply(
+                "Ali, son denetlenmiş futbol araştırmasının ayrıntıları.",
+                recent.id,
+                artifacts=(self.report(recent.id, owner),),
+            )
         if command.identifier is None:
             raise InvalidCommand("Geçerli bir kayıt kimliği gerekli.")
         if name in {CommandName.APPROVE, CommandName.REJECT}:

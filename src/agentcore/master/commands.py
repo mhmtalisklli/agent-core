@@ -145,6 +145,8 @@ def parse(message: str) -> Command | None:
     arguments = arguments.strip()
     try:
         command = CommandName(name[1:])
+        if command == CommandName.REPORT and not arguments:
+            return Command(name=command)
         if command == CommandName.STYLE:
             return Command(name=command, argument=arguments)
         if command in {

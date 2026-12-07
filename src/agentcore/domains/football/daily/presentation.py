@@ -23,7 +23,14 @@ def percent(value: float) -> str:
 
 
 def context_line(match: DailyMatch) -> str:
-    verified = {fact.factor: fact.value for fact in match.factors if fact.status == "verified"}
+    conflicting = {
+        flag.removeprefix("conflict:") for flag in match.synthesis if flag.startswith("conflict:")
+    }
+    verified = {
+        fact.factor: fact.value
+        for fact in match.factors
+        if fact.status == "verified" and fact.factor not in conflicting
+    }
     indicators = []
     for key, label in (
         ("recent_form", "Form"),
@@ -138,6 +145,7 @@ def render(
         else:
             reasons = {
                 "preparation_unverified": "veri hazırlığı doğrulanamadı",
+                "conflicting_model_evidence": "model girdilerinde çözülmemiş kaynak çelişkisi var",
                 "late_run": "maç başlangıcından önce kayıt oluşturulamadı",
                 "insufficient_history": "maç geçmişi yetersiz",
                 "cup_regulation_unreviewed": "organizasyon aşaması için yöntem doğrulanmadı",
@@ -201,3 +209,45 @@ def message_pages(lines: list[str], limit: int = 3800) -> list[str]:
     if page:
         pages.append(page.rstrip())
     return pages
+
+
+def digest(run: DailyRun, *, max_matches: int = 8) -> str:
+    """One owner-facing message from audited rows, with no raw distributions."""
+    lines = ["Ali, maç öncesi araştırma özeti."]
+    if not run.rows:
+        return lines[0] + " Sonuç çıkarmak için doğrulanmış maç verisi yetersiz."
+    ordered = sorted(run.rows, key=lambda match: (match.kickoff is None, match.kickoff))
+    predicted = [match for match in ordered if match.probabilities]
+    withheld = len(ordered) - len(predicted)
+    for match in ordered[:max_matches]:
+        home, away = match.opposition
+        start = match.kickoff.astimezone(ISTANBUL).strftime("%H:%M") if match.kickoff else ""
+        prefix = f"• {home} – {away}" + (f" ({start})" if start else "")
+        if not match.probabilities:
+            lines.append(f"{prefix} — Sonuç çıkarmak için veri yetersiz.")
+            continue
+        p = match.probabilities["result"]
+        ranks = sorted(range(3), key=p.__getitem__, reverse=True)
+        leader, runner = ranks[:2]
+        if p[leader] - p[runner] < 0.05:
+            lines.append(f"{prefix} — Dengeli. Model belirgin bir taraf göstermiyor.")
+        else:
+            label = (f"{home} galibiyeti", "Beraberlik", f"{away} galibiyeti")[leader]
+            direction = "hafif önde" if p[leader] < 0.5 else "öne çıkıyor"
+            lines.append(f"{prefix} — {label} {direction} ({percent(p[leader])}).")
+    if len(ordered) > max_matches:
+        lines.append(f"Kalan {len(ordered) - max_matches} maç ayrıntılı raporda.")
+    if withheld or run.audit:
+        lines.append(
+            f"Veri yetersizliği veya denetim nedeniyle {withheld + len(run.audit)} maçta "
+            "olasılık yayımlanmadı."
+        )
+    if predicted and any(
+        not any(
+            fact.factor == "starting_lineups" and fact.status == "verified"
+            for fact in match.factors
+        )
+        for match in predicted
+    ):
+        lines.append("Bazı ilk 11’ler henüz doğrulanmadı. Sonuçlar buna göre okunmalı.")
+    return "\n".join(lines)

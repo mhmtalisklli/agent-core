@@ -36,3 +36,10 @@ actual outcome and halftime score, and links to observed events where
 available. It is confined to settlement records and must not replace the
 original pre-match evidence or probabilities. A cloud scenario may only
 select a conditional interpretation of the original public-source history.
+
+Routine owner messages contain at most eight short match conclusions and a
+qualification when evidence is incomplete. Report artifacts contain the
+long-form view, including historical scenarios and public-source comparisons.
+An explicit `/report` retrieves the most recent audited owner-scoped football
+report; the existing run-specific form remains available. The database retains
+the full typed evidence and distributions independently of channel presentation.

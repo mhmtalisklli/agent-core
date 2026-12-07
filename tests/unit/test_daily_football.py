@@ -4,7 +4,7 @@ import pytest
 
 from agentcore.domains.football.daily.evidence import Finding, synthesize
 from agentcore.domains.football.daily.math import categories, score, simulate, targets, valid
-from agentcore.domains.football.daily.presentation import message_pages, render
+from agentcore.domains.football.daily.presentation import digest, message_pages, render
 from agentcore.domains.football.daily.service import DailyMatch, DailyRun, audit, window
 from agentcore.domains.football.research.features import Feature
 from agentcore.domains.football.research.models import grid, rates
@@ -103,6 +103,11 @@ def test_audit_recomputes_and_rejects_late_or_manipulated_outputs():
     assert "Poisson" in message and "Gerçek skorlar henüz doğrulanmadı" in message
     assert "Beraberlik" in message and "Beklenen gol" in message
     assert all(hidden not in message for hidden in ("12 gol", "24 gol", "eng_pl", item.model))
+    concise = digest(run)
+    assert "A – B" in concise
+    assert "ilk 11" in concise
+    assert "Poisson" not in concise and "Beklenen gol" not in concise
+    assert concise.count("\n") < message.count("\n")
     assert audit(item, start, end, start) == []
     assert "late_or_unverified_kickoff" in audit(item, start, end, end)
     altered = item.model_copy(update={"probabilities": {**item.probabilities, "result": [1, 0, 0]}})

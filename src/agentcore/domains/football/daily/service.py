@@ -29,7 +29,7 @@ from agentcore.domains.football.daily.math import (
     targets,
     valid,
 )
-from agentcore.domains.football.daily.presentation import message_pages, render
+from agentcore.domains.football.daily.presentation import digest, message_pages, render
 from agentcore.domains.football.daily.public_review import review_public_history
 from agentcore.domains.football.daily.scenarios import (
     ScenarioReview,
@@ -103,6 +103,7 @@ class DailyReport(Contract):
     lines: list[str]
     coverage: dict[str, int] = Field(default_factory=dict)
     owner_messages: list[str] = Field(default_factory=list)
+    detail_messages: list[str] = Field(default_factory=list)
 
 
 def window(day: date) -> tuple[datetime, datetime]:
@@ -205,9 +206,7 @@ class DailyResearch:
             )
 
     def present_saved(self, run: DailyRun) -> list[str]:
-        return message_pages(
-            render(run, {item.id: item.name for item in self.football.competitions}, audited=True)
-        )
+        return [digest(run)]
 
     def findings(self, fixture: Fixture, feature: Feature, cutoff: datetime) -> list[Finding]:
         facts: dict[str, list[JsonValue]] = {
@@ -435,6 +434,8 @@ class DailyResearch:
                         if not item.kickoff
                         else "preparation_unverified"
                         if require_preparation and league not in fresh
+                        else "conflicting_model_evidence"
+                        if set(conflicts) & {"conflict:scoring", "conflict:home_away"}
                         else "late_run"
                         if now >= item.kickoff
                         else "insufficient_history"
@@ -455,7 +456,14 @@ class DailyResearch:
                         observed_at=observed(item),
                         snapshot=feature,
                         factors=findings,
-                        contributions=contribution_record(findings, reason is None),
+                        contributions=contribution_record(
+                            [
+                                fact
+                                for fact in findings
+                                if f"conflict:{fact.factor}" not in conflicts
+                            ],
+                            reason is None,
+                        ),
                         synthesis=conflicts,
                         abstention=reason,
                         probabilities=categories(grid(*rates(feature))) if reason is None else {},
@@ -595,7 +603,8 @@ class DailyResearch:
             return verified.model_copy(
                 update={
                     "lines": [*lines, *verified.lines],
-                    "owner_messages": messages,
+                    "owner_messages": [digest(publishable)],
+                    "detail_messages": messages,
                     "status": "quarantined" if failures else "verified",
                 }
             )
