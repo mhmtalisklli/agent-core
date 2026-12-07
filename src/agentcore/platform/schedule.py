@@ -21,6 +21,7 @@ class Schedule(Contract):
     once: AwareDatetime | None = None
     enabled: bool = True
     missed: Literal["skip", "latest", "catch_up"] = "latest"
+    catch_up_limit: int = Field(default=10, ge=1, le=30)
     grace_seconds: int = Field(default=60, ge=1, le=3600)
     max_duration_seconds: int = Field(default=120, ge=5, le=3600)
     max_attempts: int = Field(default=1, ge=1, le=3)
@@ -51,8 +52,20 @@ class Schedule(Contract):
     def first(self, now: datetime) -> datetime | None:
         return self.once.astimezone(UTC) if self.once else self.following(now)
 
+    def catch_up_floor(self, now: datetime) -> datetime:
+        if self.cron:
+            cursor = croniter(
+                self.cron, (now + timedelta(microseconds=1)).astimezone(ZoneInfo(self.timezone))
+            )
+            latest = now
+            for _ in range(self.catch_up_limit):
+                latest = cursor.get_prev(datetime).astimezone(UTC)
+            return latest
+        return self.once or now
+
     def fingerprint(self) -> str:
-        return sha256(self.model_dump_json().encode()).hexdigest()
+        omit = {"catch_up_limit"} if self.missed != "catch_up" else set()
+        return sha256(self.model_dump_json(exclude=omit).encode()).hexdigest()
 
 
 def load(path: Path) -> dict[str, Schedule]:

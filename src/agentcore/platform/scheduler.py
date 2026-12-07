@@ -87,7 +87,16 @@ class Scheduler:
             for item in active:
                 if item.state == "retry":
                     previous = db.get(RunRow, item.run_id) if item.run_id else None
-                    if previous and owner == previous.owner_id and item.ready_at <= now:
+                    schedule = db.get(ScheduleRow, item.schedule_id)
+                    enabled = self.plans[item.schedule_id].enabled
+                    if (
+                        previous
+                        and owner == previous.owner_id
+                        and item.ready_at <= now
+                        and schedule
+                        and not schedule.paused
+                        and enabled
+                    ):
                         assert owner is not None
                         self._dispatch(db, item, owner, now)
                 elif item.run_id:
@@ -121,6 +130,12 @@ class Scheduler:
         plan: Schedule, due: datetime, now: datetime
     ) -> tuple[datetime | None, datetime | None]:
         if plan.missed == "catch_up":
+            if plan.interval_seconds:
+                step = timedelta(seconds=plan.interval_seconds)
+                skipped = max(0, (now - due) // step - plan.catch_up_limit + 1)
+                due += skipped * step
+            elif plan.cron:
+                due = max(due, plan.catch_up_floor(now))
             return due, plan.following(due)
         if plan.interval_seconds:
             difference = (now - due) // timedelta(seconds=plan.interval_seconds)

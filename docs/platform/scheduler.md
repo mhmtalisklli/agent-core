@@ -16,12 +16,13 @@ A transaction-level PostgreSQL advisory lock serializes scheduler claims and
 controls. The scheduler writes a UUID derived from the schedule and UTC due
 instant, an occurrence attempt, and the ordinary workflow submission together.
 Restarting retains schedule controls and run leases. Priority orders due
-submissions; the workflow worker continues using its existing claim policy.
+submissions. The workflow worker continues using its existing claim policy.
 Run-once controls use the persisted communication inbox ID for replay safety.
 
 `skip` discards stale occurrences outside the grace period, `latest` coalesces
 missed occurrences, and `catch_up` releases one at a time after the previous
-occurrence settles. The deadline requests existing cooperative cancellation
+occurrence settles. Only the latest ten missed occurrences are retained by
+default. Tune `catch_up_limit` in the local catalog. The deadline requests existing cooperative cancellation
 for the linked workflow. Node timeouts remain the forced per-node bound.
 A failed workflow can retry at most three attempts. Each attempt has a
 deterministic idempotency key and uses the same occurrence correlation.

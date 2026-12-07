@@ -29,3 +29,21 @@ def test_missed_policies_and_one_time():
     assert Scheduler._due(once, NOW, later) == (NOW, None)
     with pytest.raises(ValueError):
         Schedule(id="bad", workflow="document", cron="* * * * *", interval_seconds=5)
+
+
+def test_catch_up_has_a_bounded_backlog():
+    plan = Schedule(
+        id="bounded",
+        workflow="document",
+        interval_seconds=60,
+        missed="catch_up",
+        catch_up_limit=3,
+    )
+    now = NOW + timedelta(minutes=100)
+    due, _ = Scheduler._due(plan, NOW, now)
+    assert due == now - timedelta(minutes=2)
+    cron = Schedule(
+        id="cron", workflow="document", cron="* * * * *", missed="catch_up", catch_up_limit=3
+    )
+    due, _ = Scheduler._due(cron, NOW, now)
+    assert due == now - timedelta(minutes=2)

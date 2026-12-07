@@ -25,7 +25,7 @@ public metadata, authenticated catalog access and inference eligibility.
 Ollama revisions are verified against the installed manifest. DeepSeek, Bedrock
 and Hugging Face remain tracked as eligibility-unverified sources. No candidate
 is activated and no weights are downloaded. The full observation is stored in
-the workflow output; event records retain normalized prices and fingerprints.
+the workflow output. Event records retain normalized prices and fingerprints.
 A digest is configured on the daily research template.
 
 Gemini project billing is administered through AI Studio and Cloud Billing.
