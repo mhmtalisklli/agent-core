@@ -188,7 +188,9 @@ def telegram_loop(
                             router = model_router(settings, database)
                         if router is None:
                             raise ValueError("Missing model router")
-                        interpreter = TurkishInterpreter(router, settings.model_prompt.read_text())
+                        prompt = settings.model_prompt.read_text()
+                        research_prompt = Path("prompts/master/intent/research-v1.txt").read_text()
+                        interpreter = TurkishInterpreter(router, f"{prompt}\n{research_prompt}")
                     except (ValueError, OSError):
                         state["model_configuration"] = "invalid"
                     else:

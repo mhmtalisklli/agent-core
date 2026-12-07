@@ -640,3 +640,34 @@ def test_portable_turkish_questions_use_verified_records_without_a_model(service
     assert "veritabanı erişilebilir" in replies[2]
     assert "futbol araştırması kayıtlarına" in replies[3]
     assert "model yönlendiricisi" in replies[4]
+
+
+def test_model_overview_navigates_existing_permission_boundary(service, harness):
+    from agentcore.master.intents import Intent
+
+    account, _, binding, provider, _ = harness
+    role(
+        service,
+        account,
+        name="Limited",
+        sender="limited",
+        recipient="private",
+        caps={Capability.STATUS},
+    )
+
+    class OverviewInterpreter:
+        async def interpret(self, message, owner, correlation, history):
+            return Intent(kind="overview", topic="today")
+
+    engine = communication(service, harness)
+    engine.master.interpreter = OverviewInterpreter()
+    with engine.start():
+        for sender, recipient, phrase in (
+            ("limited", "private", "Çalışmalar hangi aşamada?"),
+            (binding.sender_id, binding.recipient_id, "Sabahtan bu yana neler halledildi?"),
+        ):
+            provider.inject(sender, recipient, MessageContent(text=phrase))
+            assert engine.poll() == 1 and engine.process_next()
+            assert wait_until(engine.process_next) and engine.deliver_next()
+    assert "yetkin yok" in provider.delivered[0].content.text
+    assert "bugün 0 iş tamamlandı" in provider.delivered[1].content.text

@@ -1,15 +1,20 @@
 import json
 from collections.abc import Sequence
 from hashlib import sha256
-from typing import Literal
+from typing import Literal, get_args
 from uuid import UUID
 
 from pydantic import Field, JsonValue, model_validator
 
 from agentcore.communication.contracts import HistoryMessage
 from agentcore.contracts import Contract, Payload, finite_json
-from agentcore.providers.base import ChatMessage, ProviderRequest
+from agentcore.master.conversation import topic
+from agentcore.providers.base import ChatMessage, DataClass, ProviderRequest
 from agentcore.providers.router import ModelRouter
+
+Overview = Literal[
+    "today", "data", "corners", "models", "football", "match_count", "performance", "eta"
+]
 
 
 class Intent(Contract):
@@ -25,9 +30,11 @@ class Intent(Contract):
         "errors",
         "cost",
         "notifications",
+        "overview",
         "clarify",
         "unsupported",
     ]
+    topic: Overview | None = None
     identifier: str | None = None
     reference: Literal["recent"] | None = None
     workflow: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_]{0,63}$")
@@ -41,6 +48,7 @@ class Intent(Contract):
         extras = set(arguments) - {"kind"}
         allowed = {
             "task": {"identifier", "reference"},
+            "overview": {"topic"},
             "report": {"identifier", "reference"},
             "run": {"workflow", "input"},
             "agents": {"count"},
@@ -50,6 +58,8 @@ class Intent(Contract):
             raise ValueError("Unexpected intent arguments")
         if self.kind in {"task", "report"} and len(extras) != 1:
             raise ValueError("Expected one resource reference")
+        if self.kind == "overview" and extras != {"topic"}:
+            raise ValueError("Overview requires a topic")
         if self.identifier:
             UUID(self.identifier)
         if self.kind == "run" and extras != {"workflow", "input"}:
@@ -73,11 +83,14 @@ def intent_schema() -> Payload:
         "errors",
         "cost",
         "notifications",
+        "overview",
         "clarify",
         "unsupported",
     ):
         options: list[Payload] = [{}]
-        if kind in {"task", "report"}:
+        if kind == "overview":
+            options = [{"topic": {"enum": list(get_args(Overview))}}]
+        elif kind in {"task", "report"}:
             options = [
                 {"reference": {"const": "recent"}},
                 {"identifier": {"type": "string", "format": "uuid"}},
@@ -128,7 +141,13 @@ class TurkishInterpreter:
     ) -> Intent:
         # Context for operations is resolved from durable run links in the Master Agent.
         references = len({item.run_id for item in history if item.run_id})
+        recent_topics = [
+            subject.value
+            for item in history
+            if item.direction == "inbound" and (subject := topic(item.content.text or ""))
+        ][-3:]
         request = ProviderRequest(
+            data_class=DataClass.PRIVATE,
             model="",
             model_version="",
             prompt_version=self.prompt_version,
@@ -139,6 +158,7 @@ class TurkishInterpreter:
                 ChatMessage(
                     role="user",
                     content=f"Recent owned run references: {min(3, references)}\n"
+                    f"recent_topics: {', '.join(recent_topics)}\n"
                     f"Current request:\n{message[:850]}",
                 ),
             ),

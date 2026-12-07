@@ -165,6 +165,8 @@ class MasterAgent:
                     return Reply("Ali, hangi işi veya bilgiyi kastettiğini biraz açar mısın?")
                 if intent is None:
                     return Reply("Ali, hangi işi veya bilgiyi kastettiğini biraz açar mısın?")
+                if intent.kind == "overview" and intent.topic:
+                    return self._converse(context, Topic(intent.topic))
                 if intent.kind == "conversation":
                     return Reply(
                         "Selam Ali! Bugünkü işler, sistem durumu veya "
@@ -228,6 +230,15 @@ class MasterAgent:
         start = now.astimezone(ZoneInfo("Europe/Istanbul")).replace(
             hour=0, minute=0, second=0, microsecond=0
         )
+        labels = {
+            "football_daily_research": "günlük futbol araştırması",
+            "football_prospective_test": "maç öncesi araştırma denemesi",
+            "football_pitch_acquisition": "maç verisi toplama",
+            "football_advanced_counts": "korner ve diğer maç istatistikleri deneyi",
+            "football_performance": "tahmin performansı ölçümü",
+            "model_research": "yapay zekâ model araştırması",
+            "model_evaluation": "yapay zekâ model değerlendirmesi",
+        }
         with self.runs.sessions() as db:
             counts = dict(
                 db.execute(
@@ -236,13 +247,31 @@ class MasterAgent:
                     .group_by(RunRow.status)
                 ).all()
             )
+            completed = set(
+                db.scalars(
+                    select(RunRow.workflow_id)
+                    .distinct()
+                    .where(
+                        RunRow.owner_id == owner,
+                        RunRow.updated_at >= start,
+                        RunRow.status == RunStatus.SUCCEEDED,
+                        RunRow.workflow_id.in_(labels),
+                    )
+                )
+            )
         pending = sum(counts.get(status, 0) for status in (RunStatus.QUEUED, RunStatus.RUNNING))
-        return (
-            f"Ali, bugün {counts.get(RunStatus.SUCCEEDED, 0)} iş tamamlandı. "
-            f"{pending} iş sırada veya yürütülüyor, "
-            f"{counts.get(RunStatus.WAITING, 0)} iş onay bekliyor, "
-            f"{counts.get(RunStatus.FAILED, 0)} iş başarısız oldu."
-        )
+        failed = counts.get(RunStatus.FAILED, 0)
+        approvals = counts.get(RunStatus.WAITING, 0)
+        message = f"Ali, bugün {counts.get(RunStatus.SUCCEEDED, 0)} iş tamamlandı."
+        highlights = [label for key, label in labels.items() if key in completed][:4]
+        if highlights:
+            message += " Bugünkü işler arasında " + ", ".join(highlights) + " var."
+        message += f" {pending} iş sırada veya yürütülüyor."
+        if failed:
+            message += f" Bugün {failed} iş başarısız oldu."
+        if approvals:
+            message += f" {approvals} iş için kararın gerekiyor."
+        return message
 
     def _converse(self, context: CommandContext, subject: Topic) -> Reply:
         owner = context.operator.id
@@ -272,9 +301,21 @@ class MasterAgent:
                 return Reply("Ali, model yönlendiricisi bu oturumda etkin değil.")
             router = self.interpreter.router
             models = ", ".join(model.model for model in router.catalog.for_agent("master"))
+            monitoring = (
+                self.scheduler.latest_report("system_monitor", owner)
+                if self.scheduler and self.scheduler.owner() == owner
+                else None
+            )
+            evidence = (monitoring.output or {}).get("evidence") if monitoring else None
+            readiness = evidence.get("ollama_ready") if isinstance(evidence, dict) else None
+            local = {
+                True: "Son sağlık kontrolünde yerel model erişilebilirdi.",
+                False: "Son sağlık kontrolünde yerel modele erişilemedi.",
+                None: "Yerel model için güncel sağlık kaydı yok.",
+            }[readiness if isinstance(readiness, bool) else None]
             return Reply(
                 f"Ali, sohbet için yapılandırılan modeller: {models or 'yok'}. "
-                f"Son model çağrısının durumu: {router.last_health}.",
+                f"{local} Son sohbet çağrısının durumu: {router.last_health}.",
                 required_capability=capability,
             )
         if subject == Topic.ERROR:
@@ -331,6 +372,25 @@ class MasterAgent:
             return Reply("Ali, hangi işi kastettiğini söyler misin?")
         if self.football is None or self.scheduler is None or owner != self.scheduler.owner():
             return Reply("Ali, futbol araştırması kayıtlarına bu oturumdan erişemiyorum.")
+        if subject == Topic.PERFORMANCE:
+            performance = self.football.daily_research.store.latest("daily_performance")
+            metrics = performance[0].get("metrics") if performance else None
+            result = metrics.get("result") if isinstance(metrics, dict) else None
+            count = result.get("count") if isinstance(result, dict) else None
+            accuracy = result.get("accuracy") if isinstance(result, dict) else None
+            if isinstance(count, int) and isinstance(accuracy, (float, int)):
+                score = f"{accuracy:.1%}".replace(".", ",")
+                return Reply(
+                    f"Ali, son ölçümde gerçek skorla eşleşen {count} maç vardı. "
+                    f"En olası sonuç yönü bu örneklemde {score} isabet etti. "
+                    "Bu ölçüm sentetik denemeleri içermiyor.",
+                    required_capability=capability,
+                )
+            return Reply(
+                "Ali, son performans raporunda doğrulanmış gerçek sonuçlarla "
+                "eşleşen bir isabet ölçümü yok.",
+                required_capability=capability,
+            )
         if subject in {Topic.FOOTBALL, Topic.MATCH_COUNT}:
             daily = self.football.daily_research
             for workflow in ("football_daily_research", "football_prospective_test"):

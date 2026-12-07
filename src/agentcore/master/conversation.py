@@ -13,6 +13,7 @@ class Topic(StrEnum):
     MODELS = "models"
     FOOTBALL = "football"
     MATCH_COUNT = "match_count"
+    PERFORMANCE = "performance"
     ERROR = "error"
     ETA = "eta"
     WATCH = "watch"
@@ -34,6 +35,7 @@ def topic(text: str) -> Topic | None:
         (Topic.MODELS, r"^hangi (yapay zeka )?model(?:imiz|lerimiz|ler) çalışıyor$"),
         (Topic.MATCH_COUNT, r"^(bugün )?kaç maç(a (baktın|baktınız)| inceledin)( bugün)?$"),
         (Topic.FOOTBALL, r"^bugünkü araştırma sonuçlarını anlat$"),
+        (Topic.PERFORMANCE, r"^tahmin(lerin|ler) (ne kadar isabetli|performansı nasıl)$"),
         (Topic.ERROR, r"^bu hatayı araştırabilir misin$"),
     )
     return next((item for item, pattern in patterns if re.search(pattern, value)), None)
