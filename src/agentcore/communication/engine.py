@@ -537,7 +537,12 @@ class CommunicationEngine:
                                 approval_id=approval.id,
                                 run_id=run.id,
                                 approved=approved,
-                                expires_at=now + timedelta(minutes=15),
+                                expires_at=now
+                                + (
+                                    timedelta(days=7)
+                                    if run.workflow_id == "football_count_promotion"
+                                    else timedelta(minutes=15)
+                                ),
                             )
                         )
                         buttons.append(ActionButton(id=action_id, label=label))
@@ -549,7 +554,12 @@ class CommunicationEngine:
                 if not pages:
                     details = f"Ali, başlattığın iş {STATUS[status]}."
                     if waiting:
-                        details = "Ali, başlattığın iş devam etmek için onayını bekliyor."
+                        details = self.master.approval_prompt(run.workflow_id, run.input)
+                    if (
+                        status == RunStatus.SUCCEEDED
+                        and run.workflow_id == "football_count_promotion"
+                    ):
+                        details = "Ali, onayladığın kategori günlük futbol araştırmasına eklendi."
                     if status == RunStatus.SUCCEEDED and run.workflow_id in {
                         "deterministic",
                         "approval",

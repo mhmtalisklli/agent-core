@@ -186,5 +186,5 @@ notify_on_success = true
 [[schedules]]
 id = "football_advanced_counts"
 workflow = "football_advanced_counts"
-cron = "55 11 * * 1"
-notify_on_success = true
+cron = "55 11 * * *"
+notify_on_success = false

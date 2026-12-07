@@ -13,6 +13,7 @@ from sqlalchemy import select, text
 
 from agentcore.contracts import AgentContext, Contract, Payload, WorkflowRun
 from agentcore.domains.football.contracts import Fixture, FootballInput
+from agentcore.domains.football.daily.count_lifecycle import CountForecast, available, forecasts
 from agentcore.domains.football.daily.evidence import (
     FACTOR_GROUPS,
     FACTOR_VERSION,
@@ -83,6 +84,7 @@ class DailyMatch(Contract):
     model: str = MODEL
     contributions: list[Contribution] = Field(default_factory=list)
     scenario: ScenarioReview | None = None
+    count_forecasts: list[CountForecast] = Field(default_factory=list)
 
 
 class DailyRun(Contract):
@@ -106,6 +108,7 @@ class DailyReport(Contract):
     coverage: dict[str, int] = Field(default_factory=dict)
     owner_messages: list[str] = Field(default_factory=list)
     detail_messages: list[str] = Field(default_factory=list)
+    promotion_ready: list[str] = Field(default_factory=list)
 
 
 def window(day: date) -> tuple[datetime, datetime]:
@@ -397,6 +400,7 @@ class DailyResearch:
                 return report(DailyRun.model_validate(saved.data))
             grouped = self.research.rows(Request(), start)
             squads = squad_snapshots(db, self.football.current, start)
+            counts_models = available(db, start)
             rows = []
             counts = dict.fromkeys(grouped, 0)
             quarantine = {}
@@ -468,6 +472,9 @@ class DailyResearch:
                         ),
                         synthesis=conflicts,
                         abstention=reason,
+                        count_forecasts=forecasts(feature, counts_models.get(league, []))
+                        if reason is None
+                        else [],
                         probabilities=categories(grid(*rates(feature))) if reason is None else {},
                     )
                     flags = audit(prediction, start, end, now)

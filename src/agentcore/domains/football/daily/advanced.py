@@ -14,6 +14,11 @@ from pydantic import JsonValue
 from sqlalchemy import select, text
 
 from agentcore.contracts import AgentContext, Payload
+from agentcore.domains.football.daily.count_lifecycle import (
+    evaluate_shadows,
+    register_candidates,
+    vector,
+)
 from agentcore.domains.football.daily.service import DailyInput, DailyReport
 from agentcore.domains.football.pitch_bulk import cached_listings
 from agentcore.domains.football.repositories import identity
@@ -184,16 +189,8 @@ def sample(football: "FootballService") -> dict[str, list[Example]]:
             total = dict(stats.get(f.fixture, {}))
             if item.result and item.result.half_time is not None:
                 total["first_half_goals"] = sum(item.result.half_time)
-            vector = (
-                1.0,
-                min(2, abs(f.home_elo - f.away_elo) / 400),
-                (f.home_attack or 0) / 4,
-                (f.away_attack or 0) / 4,
-                (f.home_defense or 0) / 4,
-                (f.away_defense or 0) / 4,
-            )
             for key, value in total.items():
-                result[key].append(Example(item.source_date, league, vector, value))
+                result[key].append(Example(item.source_date, league, vector(f), value))
     return result
 
 
@@ -224,7 +221,11 @@ async def advanced(
     with football.repository.sessions.begin() as db:
         db.execute(text("SELECT pg_advisory_xact_lock(913790442)"))
         if existing := db.get(ResearchRow, key):
-            return DailyReport.model_validate(existing.data["report"])
+            register_candidates(db, rows, signature, datetime.now(UTC))
+            ready = evaluate_shadows(football, db, datetime.now(UTC))
+            return DailyReport.model_validate(existing.data["report"]).model_copy(
+                update={"promotion_ready": ready}
+            )
         results = {key: evaluate(value) for key, value in rows.items()}
         report = DailyReport(
             title="Bağımsız futbol sayım deneyleri",
@@ -246,4 +247,6 @@ async def advanced(
             },
             datetime.now(UTC),
         )
-        return report
+        now = datetime.now(UTC)
+        register_candidates(db, rows, signature, now)
+        return report.model_copy(update={"promotion_ready": evaluate_shadows(football, db, now)})

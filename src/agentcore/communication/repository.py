@@ -489,8 +489,16 @@ class CommunicationRepository:
         query = (
             select(RunEventRow, RunRow, ConversationRow, ApprovalRow)
             .join(RunRow, RunEventRow.run_id == RunRow.id)
-            .join(source, source.id == RunRow.origin_ref)
-            .join(ConversationRow, ConversationRow.id == source.conversation_id)
+            .outerjoin(source, source.id == RunRow.origin_ref)
+            .join(
+                ConversationRow,
+                (ConversationRow.id == source.conversation_id)
+                | (
+                    (RunRow.workflow_id == "football_count_promotion")
+                    & RunRow.origin_ref.is_(None)
+                    & (ConversationRow.operator_id == RunRow.owner_id)
+                ),
+            )
             .join(OperatorRow, OperatorRow.id == ConversationRow.operator_id)
             .outerjoin(ApprovalRow, ApprovalRow.run_id == RunRow.id)
             .where(

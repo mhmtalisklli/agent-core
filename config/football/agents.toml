@@ -186,3 +186,12 @@ input_schema = "football.daily-input@1"
 output_schema = "football.daily-report@1"
 permissions = ["football:experiment"]
 policy = { timeout_seconds = 60, max_attempts = 1 }
+
+[[agents]]
+id = "football_count_activate"
+version = "1.0.0"
+implementation = "football_count_activate"
+input_schema = "football.count-promotion@1"
+output_schema = "football.count-promotion@1"
+permissions = ["football:promote-count"]
+policy = { timeout_seconds = 15, max_attempts = 1 }

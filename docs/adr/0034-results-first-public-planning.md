@@ -43,3 +43,22 @@ long-form view, including historical scenarios and public-source comparisons.
 An explicit `/report` retrieves the most recent audited owner-scoped football
 report; the existing run-specific form remains available. The database retains
 the full typed evidence and distributions independently of channel presentation.
+
+## Advanced category admission
+
+The daily count experiment fingerprints its chronological data. Unchanged
+historical data reuse prior experiments, while the same job continues to
+settle prospective shadow forecasts. Candidates are frozen per competition
+and category. Historical admission requires at least 80 training and 40
+observations in each later split, at least 2% count log-loss improvement
+against the training mean in both splits, no threshold Brier degradation,
+and a mean error no greater than 10% of the observed mean or 0.15.
+
+Daily research stores eligible shadow forecasts before kickoff alongside
+ordinary forecasts. Shadow estimates stay out of owner forecasts. The
+same comparison must pass over at least 100 distinct verified shadow
+outcomes before an approval workflow can be scheduled. The existing
+scoped approval is required, and activation rechecks the latest gate.
+An approved version first appears in a subsequent research cutoff.
+A promoted version stays pinned; daily historical results do not
+silently replace it.

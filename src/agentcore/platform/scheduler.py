@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from threading import Event
 from time import monotonic
 from uuid import UUID, uuid5
@@ -262,6 +263,28 @@ class Scheduler:
         owner: Payload = {"run": str(run.id), "owner": str(run.owner_id)}
         source = item.schedule_id
         workflow = run.workflow_id
+        if workflow == "football_advanced_counts" and run.owner_id is not None:
+            candidates = output.get("promotion_ready")
+            if isinstance(candidates, list):
+                for candidate in candidates:
+                    if not isinstance(candidate, str) or not candidate.startswith(
+                        "count-candidate:"
+                    ):
+                        continue
+                    key = "count-promotion:" + sha256(candidate.encode()).hexdigest()
+                    if self.runs.repository(db).by_key(key) is None:
+                        self.runs._submit(
+                            self.runs.repository(db),
+                            StartRun(
+                                workflow_id="football_count_promotion",
+                                input={"candidate": candidate},
+                                idempotency_key=key,
+                            ),
+                            "scheduler",
+                            run.correlation_id,
+                            run.owner_id,
+                            None,
+                        )
         if workflow == "system_monitor":
             last = self._previous(db, EventKind.HEALTH, source)
             status = output["status"]

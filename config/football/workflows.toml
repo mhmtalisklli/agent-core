@@ -287,3 +287,20 @@ agent = "football_advanced_counts"
 agent_version = "1.0.0"
 source = "run"
 terminal = true
+
+[[workflows]]
+id = "football_count_promotion"
+version = "1.0.0"
+entrypoint = "approval"
+
+[[workflows.nodes]]
+id = "approval"
+kind = "approval"
+next = "activate"
+
+[[workflows.nodes]]
+id = "activate"
+agent = "football_count_activate"
+agent_version = "1.0.0"
+source = "run"
+terminal = true

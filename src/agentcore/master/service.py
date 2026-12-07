@@ -21,6 +21,7 @@ from agentcore.communication.contracts import (
     ResponseStyle,
 )
 from agentcore.contracts import ApprovalDecision, RunStatus, StartRun
+from agentcore.domains.football.daily.count_lifecycle import TITLES
 from agentcore.domains.football.pitch_bulk import statistics_match_count
 from agentcore.domains.football.research.models import MODEL_VERSION, NAMES
 from agentcore.domains.football.research.service import Request as ResearchRequest
@@ -475,6 +476,21 @@ class MasterAgent:
         if isinstance(pages, list) and pages and all(isinstance(page, str) for page in pages):
             return [page for page in pages if isinstance(page, str)]
         return ["Ali, doğrulanmış maç ayrıntıları bu raporda mevcut değil."]
+
+    @staticmethod
+    def approval_prompt(workflow: str, payload: dict[str, JsonValue]) -> str:
+        if workflow == "football_count_promotion":
+            candidate = payload.get("candidate")
+            parts = candidate.split(":") if isinstance(candidate, str) else []
+            if len(parts) == 4:
+                label = TITLES.get(parts[1], "İleri maç istatistiği")
+                competition = parts[2].replace("_", " ")
+                return (
+                    f"Ali, {label.lower()} modeli ({competition}) geçmiş testleri ve "
+                    "en az 100 ileriye dönük maçlık gölge değerlendirmesini geçti. "
+                    "Bu kategoriyi günlük rapora eklemek için onayını bekliyorum."
+                )
+        return "Ali, başlattığın iş devam etmek için onayını bekliyor."
 
     def platform_notification(
         self, kind: str, run_id: UUID, critical: bool = False

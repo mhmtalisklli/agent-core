@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
+from agentcore.domains.football.daily.count_lifecycle import TITLES
 from agentcore.domains.football.daily.math import expected_goals, goal_threshold
 from agentcore.domains.football.daily.scenarios import render_scenarios
 
@@ -244,6 +245,13 @@ def digest(run: DailyRun, *, max_matches: int = 8) -> str:
             f"  Gol ort. ev {home_goals}, depl. {away_goals} · "
             f"3+ gol {three_goals} · İki takım da gol atar {both}."
         )
+        active = [
+            f"{TITLES[item.category]} {decimal(item.mean, 1)}"
+            for item in match.count_forecasts
+            if item.active
+        ]
+        if active:
+            lines.append("  Beklenen toplamlar · " + " · ".join(active) + ".")
     if len(ordered) > max_matches:
         lines.append(f"Kalan {len(ordered) - max_matches} maç ayrıntılı raporda.")
     if withheld or run.audit:

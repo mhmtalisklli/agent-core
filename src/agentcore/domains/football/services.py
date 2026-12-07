@@ -16,6 +16,7 @@ from agentcore.domains.football.contracts import (
     TeamForm,
 )
 from agentcore.domains.football.daily.advanced import advanced
+from agentcore.domains.football.daily.count_lifecycle import Promotion, activate
 from agentcore.domains.football.daily.service import DailyInput, DailyReport, DailyResearch
 from agentcore.domains.football.daily.specialists import NEWS_SOURCE_BLOCKER
 from agentcore.domains.football.data_research import DataReport, DataResearch
@@ -415,5 +416,9 @@ class FootballService:
                     ("football_advanced_counts", partial(advanced, self)),
                 )
             }
+        )
+        schemas.register("football.count-promotion@1", Promotion)
+        agents[("football_count_activate", "1.0.0")] = typed_agent(
+            Promotion, partial(activate, self)
         )
         return {**agents, **self.research.register(schemas)}
