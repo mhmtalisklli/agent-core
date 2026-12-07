@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
+from agentcore.domains.football.daily.math import expected_goals, goal_threshold
 from agentcore.domains.football.daily.scenarios import render_scenarios
 
 if TYPE_CHECKING:
@@ -235,6 +236,14 @@ def digest(run: DailyRun, *, max_matches: int = 8) -> str:
             label = (f"{home} galibiyeti", "Beraberlik", f"{away} galibiyeti")[leader]
             direction = "hafif önde" if p[leader] < 0.5 else "öne çıkıyor"
             lines.append(f"{prefix} — {label} {direction} ({percent(p[leader])}).")
+        home_goals = decimal(expected_goals(match.probabilities["home_goals"]))
+        away_goals = decimal(expected_goals(match.probabilities["away_goals"]))
+        three_goals = percent(goal_threshold(match.probabilities["total_goals"], 3)[1])
+        both = percent(match.probabilities["both_score"][1])
+        lines.append(
+            f"  Gol ort. ev {home_goals}, depl. {away_goals} · "
+            f"3+ gol {three_goals} · İki takım da gol atar {both}."
+        )
     if len(ordered) > max_matches:
         lines.append(f"Kalan {len(ordered) - max_matches} maç ayrıntılı raporda.")
     if withheld or run.audit:

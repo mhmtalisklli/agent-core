@@ -22,8 +22,10 @@ from agentcore.domains.football.daily.evidence import (
 from agentcore.domains.football.daily.math import (
     BLOCKED,
     CATEGORIES,
+    GOAL_THRESHOLDS,
     MODEL,
     categories,
+    goal_threshold,
     score,
     simulate,
     targets,
@@ -693,6 +695,12 @@ class DailyResearch:
                     pair = (row.probabilities[category], target)
                     grouped[category].append(pair)
                     grouped[f"{row.competition}:{category}"].append(pair)
+                for minimum in GOAL_THRESHOLDS:
+                    key = f"total_goals_at_least_{minimum}"
+                    distribution = list(goal_threshold(row.probabilities["total_goals"], minimum))
+                    pair = (distribution, int(sum(actual) >= minimum))
+                    grouped[key].append(pair)
+                    grouped[f"{row.competition}:{key}"].append(pair)
         settled_events = match_evidence_many(
             self.football, {str(settlement["fixture"]) for settlement in settlements}, now
         )

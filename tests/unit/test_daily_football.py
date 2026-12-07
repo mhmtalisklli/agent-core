@@ -106,7 +106,8 @@ def test_audit_recomputes_and_rejects_late_or_manipulated_outputs():
     concise = digest(run)
     assert "A – B" in concise
     assert "ilk 11" in concise
-    assert "Poisson" not in concise and "Beklenen gol" not in concise
+    assert "Poisson" not in concise
+    assert "3+ gol" in concise and "İki takım da gol atar" in concise
     assert concise.count("\n") < message.count("\n")
     assert audit(item, start, end, start) == []
     assert "late_or_unverified_kickoff" in audit(item, start, end, end)

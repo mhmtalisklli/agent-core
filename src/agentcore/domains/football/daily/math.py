@@ -47,6 +47,18 @@ def categories(matrix: list[list[float]]) -> dict[str, list[float]]:
     )
 
 
+GOAL_THRESHOLDS = (2, 3, 4)
+
+
+def goal_threshold(total: list[float], minimum: int) -> tuple[float, float]:
+    """Probability below and at or above an integer total-goal threshold."""
+    return sum(total[:minimum]), sum(total[minimum:])
+
+
+def expected_goals(distribution: list[float]) -> float:
+    return sum(index * value for index, value in enumerate(distribution))
+
+
 def targets(home: int, away: int) -> dict[str, int]:
     return dict(
         zip(
