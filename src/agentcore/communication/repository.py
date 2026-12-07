@@ -21,6 +21,7 @@ from agentcore.communication.contracts import (
     NotificationPriority,
     OperatorBinding,
     OperatorIdentity,
+    ResponseStyle,
 )
 from agentcore.communication.models import (
     AccountRow,
@@ -213,14 +214,51 @@ class CommunicationRepository:
             if row.content is not None
         ]
 
-    def dialogue_memory(self, conversation_id: UUID, operator_id: UUID) -> str:
+    def dialogue_memory(
+        self, conversation_id: UUID, operator: OperatorIdentity, now: datetime
+    ) -> str:
         recent = self.history(conversation_id, before=None, limit=24)
-        topics = list(
-            dict.fromkeys(name for item in reversed(recent) for name in item.content.read_tools)
-        )[:8]
-        preference = self.preference(operator_id)
-        return f"Bildirim önceliği: {preference.name}. " + (
-            "Daha önce kullanılan araçlar: " + ", ".join(topics) if topics else ""
+        relevant = [
+            item
+            for item in reversed(recent)
+            if item.direction == Direction.OUTBOUND
+            and set(item.content.read_scopes).issubset(operator.capabilities)
+            and (
+                item.required_capability is None
+                or item.required_capability in operator.capabilities
+            )
+        ]
+        topics = list(dict.fromkeys(name for item in relevant for name in item.content.read_tools))[
+            :5
+        ]
+        profile = self.session.get(PreferenceRow, operator.id)
+        style = (
+            ResponseStyle(profile.response_style)
+            if profile and profile.response_style
+            else ResponseStyle.BALANCED
+        )
+        result = {
+            ResponseStyle.CONCISE: "Ali kısa yanıt tercih ediyor.",
+            ResponseStyle.BALANCED: "Ali dengeli uzunlukta yanıt tercih ediyor.",
+            ResponseStyle.DETAILED: "Ali gerekçeli ve ayrıntılı yanıt tercih ediyor.",
+        }[style]
+        if topics:
+            result += " Son konular: " + ", ".join(topics) + "."
+        if Capability.NOTIFICATIONS in operator.capabilities:
+            result += f" Etkin koşul takibi: {len(self.conditions(conversation_id, now))}."
+        return result
+
+    def set_style(self, operator_id: UUID, style: ResponseStyle) -> None:
+        self.session.execute(
+            insert(PreferenceRow)
+            .values(
+                operator_id=operator_id,
+                response_style=style,
+                minimum_priority=NotificationPriority.NORMAL,
+            )
+            .on_conflict_do_update(
+                index_elements=[PreferenceRow.operator_id], set_={"response_style": style}
+            )
         )
 
     def enqueue(

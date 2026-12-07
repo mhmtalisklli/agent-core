@@ -85,3 +85,31 @@ def test_rejects_new_numbers_and_action_claims():
     evidence = {"pending": "4 iş bekliyor."}
     assert not Dialogue._grounded("9 iş bekliyor.", ("pending",), evidence, "")
     assert not Dialogue._grounded("Takibi kaydettim.", ("pending",), evidence, "")
+
+
+def test_audited_match_facts_are_not_rephrased_by_the_model():
+    class SyntheticRouter:
+        async def interpret(self, owner, request, validate, **kwargs):
+            return validate(
+                {
+                    "calls": [{"tool": "match_research"}],
+                    "answer": "Bu akşam için tahmin yapılmadı.",
+                }
+            )
+
+    facts = "5 maçın maç öncesi olasılık hesabı kayıtlı."
+    result = asyncio.run(
+        Dialogue(cast(ModelRouter, SyntheticRouter())).run(
+            "Bu akşama bakmış mıydık?",
+            uuid4(),
+            uuid4(),
+            (),
+            {
+                "match_research": ReadTool(
+                    "Kayıtlar", Capability.RUNS, lambda _: facts, authoritative=True
+                )
+            },
+            lambda _: True,
+        )
+    )
+    assert result is not None and result.text == facts

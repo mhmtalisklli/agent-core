@@ -26,3 +26,7 @@ targets are rejected.
 
 The existing concise audited match report remains the scheduled output of the
 08:00 research workflow. Tools do not write or regenerate football predictions.
+
+Use `/style concise`, `/style balanced` or `/style detailed` to persist an
+explicit response-length preference independently of notification priority.
+Statements in ordinary messages are never elevated to standing instructions.

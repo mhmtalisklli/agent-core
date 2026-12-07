@@ -61,6 +61,7 @@ class PreferenceRow(Base):
         primary_key=True,
     )
     minimum_priority: Mapped[int]
+    response_style: Mapped[str | None] = mapped_column(String(12))
 
 
 class MessageRow(Base):

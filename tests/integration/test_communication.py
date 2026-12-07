@@ -767,3 +767,17 @@ def test_dialogue_followups_wait_while_commands_remain_responsive(service, harne
         assert engine.process_next()
         assert wait_until(engine.process_next) and engine.deliver_next()
     assert [entry.content.text for entry in provider.delivered[1:]] == ["İlk yanıt", "Takip yanıtı"]
+
+
+def test_explicit_response_style_survives_restart_without_changing_priority(service, harness):
+    _, operator, _, _, clock = harness
+    engine = communication(service, harness)
+    say(harness, "/notifications HIGH")
+    say(harness, "/style concise")
+    with engine.start():
+        drain(engine)
+    with communication(service, harness).start(), service.sessions() as db:
+        chat = db.scalar(select(ConversationRow).where(ConversationRow.operator_id == operator.id))
+        repo = CommunicationRepository(db)
+        assert repo.preference(operator.id).name == "HIGH"
+        assert "kısa yanıt" in repo.dialogue_memory(chat.id, operator, clock.now)

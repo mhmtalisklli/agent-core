@@ -110,7 +110,15 @@ def catalog(master: MasterAgent, context: CommandContext) -> dict[str, ReadTool]
                     else "Günlük maç öncesi araştırma"
                 )
                 pairs = ", ".join(" – ".join(row.opposition) for row in saved.rows[: call.limit])
-                return f"{title}: {len(saved.rows)} maç denetlendi. Eşleşmeler: {pairs}."
+                projected = sum(bool(row.probabilities) for row in saved.rows)
+                predictions = (
+                    f"{projected} maçın maç öncesi olasılık hesabı kayıtlı."
+                    if projected
+                    else "Bu kayıtta olasılık hesabı yayımlanan maç yok."
+                )
+                return (
+                    f"{title}: {len(saved.rows)} maç denetlendi. {predictions} Eşleşmeler: {pairs}."
+                )
         return "Bugün için doğrulanmış maç raporu bulunamadı."
 
     tools = {
@@ -172,12 +180,16 @@ def catalog(master: MasterAgent, context: CommandContext) -> dict[str, ReadTool]
                         "Futbol organizasyonları ve maç verisi kapsamı", Capability.RUNS, coverage
                     ),
                     "match_research": ReadTool(
-                        "Bugün incelenen maçlar ve denetim sayısı", Capability.RUNS, match_research
+                        "Bugün incelenen maçlar, denetim ve olasılık sayısı",
+                        Capability.RUNS,
+                        match_research,
+                        authoritative=True,
                     ),
                     "match_report": ReadTool(
                         "Denetlenmiş maç adları ve olasılık raporu",
                         Capability.RUNS,
                         lambda _: master._converse(context, Topic.FOOTBALL).text,
+                        authoritative=True,
                     ),
                     "evaluation": ReadTool(
                         "Gerçek sonuçlarla ölçülmüş tahmin performansı",

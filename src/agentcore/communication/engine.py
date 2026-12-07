@@ -336,7 +336,7 @@ class CommunicationEngine:
                 )
 
         with self._transaction() as repo:
-            memory = repo.dialogue_memory(context.conversation.id, context.operator.id)
+            memory = repo.dialogue_memory(context.conversation.id, context.operator, self.clock())
         return await self.dialogue.run(
             text,
             context.operator.id,
@@ -410,6 +410,11 @@ class CommunicationEngine:
             if dialogue and not dialogue.scopes.issubset(recipient[1].capabilities):
                 row.status, row.content, row.claim_id = InboxStatus.REJECTED, None, None
                 return True
+            if reply.response_style is not None:
+                if Capability.NOTIFICATIONS not in recipient[1].capabilities:
+                    row.status, row.content, row.claim_id = InboxStatus.REJECTED, None, None
+                    return True
+                repo.set_style(context.operator.id, reply.response_style)
             if reply.preference is not None:
                 repo.set_preference(context.operator.id, reply.preference)
             row.status, row.claim_id, row.run_id = InboxStatus.PROCESSED, None, reply.run_id

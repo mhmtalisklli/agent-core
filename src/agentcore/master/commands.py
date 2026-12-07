@@ -57,6 +57,7 @@ class CommandName(StrEnum):
     ERRORS = "errors"
     COST = "cost"
     NOTIFICATIONS = "notifications"
+    STYLE = "style"
     REPORT = "report"
     MODELS = "models"
     MODELSTATUS = "modelstatus"
@@ -115,6 +116,7 @@ CAPABILITIES = {
     CommandName.QUOTA: Capability.USAGE,
     CommandName.MODELPERFORMANCE: Capability.USAGE,
     CommandName.NOTIFICATIONS: Capability.NOTIFICATIONS,
+    CommandName.STYLE: Capability.NOTIFICATIONS,
 }
 
 
@@ -143,6 +145,8 @@ def parse(message: str) -> Command | None:
     arguments = arguments.strip()
     try:
         command = CommandName(name[1:])
+        if command == CommandName.STYLE:
+            return Command(name=command, argument=arguments)
         if command in {
             CommandName.SCHEDULE,
             CommandName.SCHEDULEPAUSE,

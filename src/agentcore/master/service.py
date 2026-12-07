@@ -18,6 +18,7 @@ from agentcore.communication.contracts import (
     MessageContent,
     NotificationPriority,
     OperatorIdentity,
+    ResponseStyle,
 )
 from agentcore.contracts import ApprovalDecision, RunStatus, StartRun
 from agentcore.domains.football.pitch_bulk import statistics_match_count
@@ -48,6 +49,7 @@ class Reply:
     text: str
     run_id: UUID | None = None
     preference: NotificationPriority | None = None
+    response_style: ResponseStyle | None = None
     required_capability: Capability | None = None
     decision_recorded: bool = False
     watch_run: bool = False
@@ -863,6 +865,17 @@ class MasterAgent:
             if not self.interpreter:
                 return Reply("Model yönlendiricisi etkin değil.")
             return Reply(self.interpreter.router.describe(name, owner))
+        if name == CommandName.STYLE:
+            try:
+                style = ResponseStyle(command.argument)
+            except ValueError:
+                return Reply("Yanıt uzunluğu seçenekleri: concise, balanced, detailed.")
+            label = {
+                ResponseStyle.CONCISE: "kısa",
+                ResponseStyle.BALANCED: "dengeli",
+                ResponseStyle.DETAILED: "ayrıntılı",
+            }[style]
+            return Reply(f"Ali, {label} yanıt tercihin kaydedildi.", response_style=style)
         if name == CommandName.NOTIFICATIONS:
             if command.priority is not None:
                 return Reply(

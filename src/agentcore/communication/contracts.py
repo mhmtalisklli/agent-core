@@ -24,6 +24,12 @@ class Capability(StrEnum):
     NOTIFICATIONS = "notifications"
 
 
+class ResponseStyle(StrEnum):
+    CONCISE = "concise"
+    BALANCED = "balanced"
+    DETAILED = "detailed"
+
+
 class NotificationPriority(IntEnum):
     LOW = 10
     NORMAL = 20
