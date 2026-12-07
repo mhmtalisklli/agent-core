@@ -5,11 +5,10 @@ import json
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import TYPE_CHECKING
-from zoneinfo import ZoneInfo
 
 from agentcore.contracts import AgentContext, Contract
-from agentcore.domains.football.alternative_sources import PITCH_NAMES, pitch_research
 from agentcore.domains.football.contracts import Fixture, FootballInput, IngestionReport
+from agentcore.domains.football.pitch_bulk import coverage as pitch_coverage
 from agentcore.domains.football.providers import HTTPFootballProvider, ProviderFault
 from agentcore.domains.football.research.store import ResearchStore
 from agentcore.domains.football.supplemental import SquadSnapshot
@@ -169,23 +168,7 @@ class DataResearch:
             )
         )
         pitch = self.store.latest("pitchapi_research")
-        if pitch and pitch[0].get("season") == f.current:
-            league_ids = tuple(PITCH_NAMES)
-            local_day = now.astimezone(ZoneInfo("Europe/Istanbul")).date()
-            competition = league_ids[local_day.toordinal() % len(league_ids)]
-            try:
-                evidence = await pitch_research(f, competition)
-                catalog = evidence["catalog"]
-                assert isinstance(catalog, dict)
-                observed = [
-                    f"{key}:{value}" for key, value in sorted(catalog.items()) if value is not None
-                ]
-                quota = evidence["quota"]
-                assert isinstance(quota, dict)
-                discovered.append(("verified", observed, quota))
-            except ProviderFault as error:
-                discovered.append((str(error), [], {}))
-            catalogs.append("pitchapi")
+        pitch_matrix = pitch_coverage(f) if pitch else None
         previous = self.store.latest("source_monitor")
         old = previous[0].get("catalogs") if previous else None
         stable = {
@@ -316,6 +299,11 @@ class DataResearch:
                 else "TheSportsDB: ücretsiz test ölçümü henüz yok."
             ),
         ]
+        if pitch_matrix:
+            alternatives.append(
+                f"PitchAPI · {len(pitch_matrix['scopes'])} lig/sezon · "
+                f"{pitch_matrix['detail_records']} ayrıntı gözlemi"
+            )
         lines = [
             "Futbol veri kaynakları · " + stamp,
             *[

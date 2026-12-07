@@ -1,11 +1,12 @@
 import asyncio
 import tomllib
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 
 from agentcore.agents.registry import Agent, SchemaRegistry, typed_agent
 from agentcore.agents.tools import Tool, ToolRegistry
-from agentcore.contracts import AgentContext
+from agentcore.contracts import AgentContext, Payload
 from agentcore.domains.football.contracts import (
     Competition,
     DataQualityIssue,
@@ -15,6 +16,7 @@ from agentcore.domains.football.contracts import (
     TeamForm,
 )
 from agentcore.domains.football.data_research import DataReport, DataResearch
+from agentcore.domains.football.pitch_bulk import match_evidence, scheduled_bulk
 from agentcore.domains.football.providers import (
     FootballProvider,
     HTTPFootballProvider,
@@ -136,6 +138,9 @@ class FootballService:
         return [
             row for key in keys for row in self.repository.fixtures(key, season or self.current)
         ]
+
+    def enriched_match(self, canonical: str, as_of: datetime) -> dict[str, Payload]:
+        return match_evidence(self, canonical, as_of)
 
     def form(self, fixtures: list[Fixture], name: str | None = None) -> list[TeamForm]:
         teams = {item.id: item for row in fixtures for item in (row.home, row.away)}
@@ -388,5 +393,8 @@ class FootballService:
         schemas.register("football.data-report@1", DataReport)
         agents[("football_data_research", "1.0.0")] = typed_agent(
             FootballInput, self.data_research.run
+        )
+        agents[("football_pitch_acquisition", "1.0.0")] = typed_agent(
+            FootballInput, partial(scheduled_bulk, self)
         )
         return {**agents, **self.research.register(schemas)}

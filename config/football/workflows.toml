@@ -177,3 +177,15 @@ agent = "football_data_research"
 agent_version = "1.0.0"
 source = "run"
 terminal = true
+
+[[workflows]]
+id = "football_pitch_acquisition"
+version = "1.0.0"
+entrypoint = "acquire"
+
+[[workflows.nodes]]
+id = "acquire"
+agent = "football_pitch_acquisition"
+agent_version = "1.0.0"
+source = "run"
+terminal = true

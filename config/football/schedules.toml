@@ -116,3 +116,10 @@ workflow = "football_data_research"
 cron = "17 9 * * *"
 max_duration_seconds = 120
 notify_on_change = true
+
+[[schedules]]
+id = "football_pitch_acquisition"
+workflow = "football_pitch_acquisition"
+cron = "7,37 * * * *"
+max_duration_seconds = 120
+notify_on_success = false

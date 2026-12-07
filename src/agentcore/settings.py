@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     football_public_analysis: bool = False
     football_catalog: Path = Path("config/football/catalog.toml")
     football_daily_requests: int = Field(default=12, ge=1, le=80)
+    pitchapi_daily_requests: int = Field(default=12_000, ge=200, le=14_000)
     scheduler_enabled: bool = False
     scheduler_catalog: Path = Path("config/platform/schedules.toml")
     scheduler_poll_seconds: float = Field(default=2, ge=1, le=60)

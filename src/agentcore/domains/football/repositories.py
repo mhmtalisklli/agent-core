@@ -47,15 +47,19 @@ def identity(item: Fixture) -> str:
 
 
 class FootballRepository:
-    def __init__(self, sessions: sessionmaker[Session], daily_limit: int = 12) -> None:
-        self.sessions, self.daily_limit = sessions, daily_limit
+    def __init__(
+        self, sessions: sessionmaker[Session], daily_limit: int = 12, pitch_limit: int = 12_000
+    ) -> None:
+        self.sessions, self.daily_limit, self.pitch_limit = sessions, daily_limit, pitch_limit
 
-    def reserve(self, provider: str) -> None:
+    def reserve(self, provider: str, *, routine_reserve: int = 0) -> None:
         now = datetime.now(UTC)
         limit = min(
             self.daily_limit,
             {"football_charts": 25, "openligadb": 6}.get(provider, self.daily_limit),
         )
+        if provider == "pitchapi":
+            limit = self.pitch_limit - routine_reserve
         with self.sessions.begin() as db:
             db.execute(text("SELECT pg_advisory_xact_lock(913790421)"))
             row = db.get(UsageRow, (provider, now.date()))

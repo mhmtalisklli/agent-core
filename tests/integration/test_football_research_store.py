@@ -152,3 +152,65 @@ async def test_data_research_persists_squad_coverage_and_stable_fingerprint(serv
     assert provider["fields"]["players"] == 1
     assert provider["fields"]["injuries"] is None
     assert provider["quality"] == "observed"
+
+
+@pytest.mark.anyio
+async def test_pitch_checkpoint_and_point_in_time_read(service):
+    from datetime import timedelta
+    from pathlib import Path
+
+    from agentcore.domains.football.pitch_bulk import collect, coverage, match_evidence, record
+    from agentcore.domains.football.repositories import FootballRepository
+    from agentcore.domains.football.services import FootballService
+
+    football = FootballService(
+        FootballRepository(service.sessions), Path("config/football/catalog.toml")
+    )
+    match = "m_" + uuid4().hex[:6]
+    canonical = uuid4().hex * 2
+    now = datetime.now(UTC)
+    listing = {
+        "competition": "test",
+        "season": football.current,
+        "fixtures": [{"id": match, "status": "finished", "time_utc": now.isoformat()}],
+        "mapping": {match: {"status": "matched", "canonical": canonical}},
+    }
+    snapshots = {("test", football.current): listing}
+    with service.sessions.begin() as db:
+        record(db, f"pitch-list:test:{match}", "pitch_listing", listing, now)
+
+    class Adapter:
+        attempts = 0
+        stop_reason = None
+
+        async def read(self, path, params):
+            self.attempts += 1
+            return {"match_id": match, "test_path": path}
+
+    first = Adapter()
+    await collect(football, first, snapshots, 1)
+    second = Adapter()
+    await collect(football, second, snapshots, 1)
+    assert match_evidence(football, canonical, now - timedelta(seconds=1)) == {}
+    data = match_evidence(football, canonical, datetime.now(UTC))
+    assert set(data) == {"stats", "players"}
+    assert data["stats"]["publication_at"] is None
+    assert data["stats"]["available_at"]
+    with service.sessions.begin() as db:
+        record(
+            db,
+            f"pitch-detail:{match}:shots",
+            "pitch_detail",
+            {
+                "competition": "test",
+                "season": football.current,
+                "match": match,
+                "field": "shots",
+                "fixture_state": "finished",
+                "status": "observed",
+                "data": {"periods": [{"shots": [{"expected_goals": 0.0}]}]},
+            },
+            datetime.now(UTC),
+        )
+    scope = coverage(football, snapshots)["scopes"][f"test:{football.current}"]
+    assert scope["details"]["xg"] >= 1

@@ -58,7 +58,9 @@ def football_for(settings: Settings, engine: Engine) -> FootballService | None:
     if not settings.football_enabled:
         return None
     return FootballService(
-        FootballRepository(sessionmaker(engine), settings.football_daily_requests),
+        FootballRepository(
+            sessionmaker(engine), settings.football_daily_requests, settings.pitchapi_daily_requests
+        ),
         settings.football_catalog,
     )
 

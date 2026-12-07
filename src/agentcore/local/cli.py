@@ -21,6 +21,8 @@ from agentcore.communication.engine import CommunicationEngine, provision_operat
 from agentcore.communication.repository import CommunicationRepository
 from agentcore.domains.football.alternative_sources import pitch_research, sportsdb_probe
 from agentcore.domains.football.enrichment import enrich as enrich_football
+from agentcore.domains.football.pitch_bulk import coverage as pitch_coverage
+from agentcore.domains.football.pitch_bulk import pitch_bulk
 from agentcore.domains.football.supplemental import import_wyscout, squads
 from agentcore.local.control import (
     Control,
@@ -415,6 +417,10 @@ def main() -> None:
     pitch = football.add_parser("pitch-research")
     pitch.add_argument("competition", nargs="?")
     pitch.add_argument("--owner-free", action="store_true", required=True)
+    bulk = football.add_parser("pitch-bulk")
+    bulk.add_argument("--requests", type=int, default=0)
+    bulk.add_argument("--refresh", action="store_true")
+    football.add_parser("pitch-coverage")
     football.add_parser("sportsdb-probe")
     platform = commands.add_parser("schedule")
     platform.add_argument("action", choices=["list", "run", "pause", "resume"])
@@ -422,7 +428,15 @@ def main() -> None:
     arguments = parser.parse_args()
     command = arguments.command
     if command == "football":
-        if arguments.action in {"enrich", "squads", "wyscout", "pitch-research", "sportsdb-probe"}:
+        if arguments.action in {
+            "enrich",
+            "squads",
+            "wyscout",
+            "pitch-research",
+            "sportsdb-probe",
+            "pitch-bulk",
+            "pitch-coverage",
+        }:
             settings = local_settings()
             database = database_for(settings)
             try:
@@ -439,6 +453,12 @@ def main() -> None:
                     report = asyncio.run(squads(service, arguments.competition))
                 elif arguments.action == "pitch-research":
                     report = asyncio.run(pitch_research(service, arguments.competition))
+                elif arguments.action == "pitch-bulk":
+                    report = asyncio.run(
+                        pitch_bulk(service, maximum=arguments.requests, refresh=arguments.refresh)
+                    )
+                elif arguments.action == "pitch-coverage":
+                    report = pitch_coverage(service)
                 elif arguments.action == "sportsdb-probe":
                     report = asyncio.run(sportsdb_probe(service.repository, service.current))
                 else:

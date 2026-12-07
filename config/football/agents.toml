@@ -123,3 +123,12 @@ input_schema = "football.input@1"
 output_schema = "football.data-report@1"
 permissions = ["football:data-research"]
 policy = { timeout_seconds = 60, max_attempts = 1 }
+
+[[agents]]
+id = "football_pitch_acquisition"
+version = "1.0.0"
+implementation = "football_pitch_acquisition"
+input_schema = "football.input@1"
+output_schema = "football.report@1"
+permissions = ["football:pitch-acquire"]
+policy = { timeout_seconds = 60, max_attempts = 1 }
