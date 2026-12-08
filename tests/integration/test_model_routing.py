@@ -1,5 +1,5 @@
 import asyncio
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -8,8 +8,10 @@ from sqlalchemy import select
 from agentcore.contracts import ProviderUsage
 from agentcore.master.intents import Intent
 from agentcore.persistence.models import ModelCallRow
+from agentcore.platform.events import EventKind, record
 from agentcore.providers.base import ChatMessage, ProviderError, ProviderRequest, ProviderResponse
 from agentcore.providers.catalog import ModelCatalog, ProviderRegistry
+from agentcore.providers.quota import capacity, observe
 from agentcore.providers.router import ModelRouter
 
 pytestmark = pytest.mark.postgres
@@ -187,3 +189,40 @@ def test_daily_reserve_protects_research_inside_existing_hard_cap(settings, serv
     token = router._reserve(uuid4(), configured, model, False, research_priority=True)
     with service.sessions() as db:
         assert db.get(ModelCallRow, token).reserved_tokens == 576
+
+
+def test_verified_cloud_capacity_above_old_default_and_after_reset(settings, service):
+    router = ModelRouter(settings, service.sessions, catalog(), ProviderRegistry())
+    model = (
+        catalog()
+        .for_agent("master")[0]
+        .model_copy(update={"provider": "groq", "model": "openai/gpt-oss-20b"})
+    )
+    owner = uuid4()
+    for _ in range(13):
+        router._reserve(owner, request(), model, False, background=True)
+    now = datetime.now(UTC)
+    observation = observe(
+        "groq",
+        {
+            "x-ratelimit-limit-requests": "1000",
+            "x-ratelimit-remaining-requests": "0",
+            "x-ratelimit-reset-requests": "2m0.24s",
+            "retry-after": "120",
+        },
+        429,
+        None,
+        now,
+    )
+    with service.sessions.begin() as db:
+        record(
+            db,
+            f"quota-test:{owner}",
+            EventKind.MODEL_HTTP,
+            "groq",
+            now,
+            {"model": model.model, "quota": observation},
+        )
+        assert not capacity(db, "groq", model.model, now, 512, background=False)
+        assert capacity(db, "groq", "other-free-model", now, 512, background=False)
+        assert capacity(db, "groq", model.model, now + timedelta(seconds=121), 512, background=True)

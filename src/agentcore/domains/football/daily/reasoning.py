@@ -216,6 +216,50 @@ def schema() -> Payload:
     }
 
 
+def diagnostic_schema() -> Payload:
+    properties: Payload = {
+        name: {"type": "string"}
+        for name in ("condition", "effect", "alternative_condition", "alternative_effect")
+    }
+    properties["test"] = {"type": "string", "enum": list[JsonValue](TOPICS)}
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list[JsonValue](properties),
+        "additionalProperties": False,
+    }
+
+
+def diagnostic(payload: Payload, case: Case) -> Analysis:
+    texts: list[str] = []
+    for condition, effect in (
+        ("condition", "effect"),
+        ("alternative_condition", "alternative_effect"),
+    ):
+        premise, conclusion = payload.get(condition), payload.get(effect)
+        if not isinstance(premise, str) or not isinstance(conclusion, str):
+            raise ValueError("A diagnostic requires both conditional clauses")
+        texts.append(f"Eğer {premise.strip()}, {conclusion.strip().rstrip('.')}.")
+    categories = case.facts[0].evidence.get("categories")
+    if not isinstance(categories, list) or len(categories) != 1:
+        raise ValueError("A diagnostic requires one local target")
+    return validate(
+        {
+            "findings": [
+                {
+                    "item": case.item,
+                    "evidence": [1],
+                    "interpretation": texts[0],
+                    "alternative": texts[1],
+                    "target": categories[0],
+                    "test": payload.get("test"),
+                }
+            ]
+        },
+        [case],
+    )
+
+
 def validate(payload: Payload, cases: Sequence[Case]) -> Analysis:
     result = Analysis.model_validate(payload)
     available = {case.item: set(range(1, len(case.facts) + 1)) for case in cases}
@@ -225,9 +269,12 @@ def validate(payload: Payload, cases: Sequence[Case]) -> Analysis:
     ):
         raise ValueError("Every supplied case must have exactly one finding")
     for item in result.findings:
+        case = next(candidate for candidate in cases if candidate.item == item.item)
+        targets = case.facts[0].evidence.get("categories") if case.facts else None
         if (
             not set(item.evidence) <= available[item.item]
             or item.target not in TARGETS
+            or (isinstance(targets, list) and item.target not in targets)
             or item.test not in TOPICS
             or item.interpretation == item.alternative
             or UNSUPPORTED_TEXT.search(item.interpretation + " " + item.alternative)
@@ -294,6 +341,7 @@ async def study_batch(
     *,
     public: bool,
     avoid_provider: str | None = None,
+    background: bool = False,
 ) -> Payload:
     router = research.router
     if not router or not cases:
@@ -306,6 +354,22 @@ async def study_batch(
     attempt_log: list[RoutedAttempt] = []
     output = None
     status = "completed"
+    instructions = (
+        PURPOSE[role] + " Cite supplied fact ids, one finding per item. "
+        "Both texts are short Turkish sentences starting with 'Eğer ', "
+        "containing one comma, and ending in '-abilir.' or '-ebilir.'. "
+        "Example: Eğer baskı tempo yaratırsa, savunma dengesi bozulabilir. "
+        "Scores for and against are full-time only. Cite no unknown facts. "
+        "Choose a target and a test. Test codes: " + json.dumps(TOPICS, separators=(",", ":"))
+    )
+    if background:
+        instructions = (
+            PURPOSE[role]
+            + " Use only the supplied application gates. Write short Turkish clauses. "
+            "Conditions should end with -sa or -se. Effects should end with -abilir or -ebilir. "
+            "Do not include 'Eğer', numbers or punctuation in these four fields. "
+            "Choose the closest historical test from the schema."
+        )
     try:
         async with asyncio.timeout(26 if public else 31):
             output = await router.interpret(
@@ -313,25 +377,18 @@ async def study_batch(
                 ProviderRequest(
                     model="",
                     model_version="",
-                    prompt_version=f"football-study-{role}-v2",
+                    prompt_version=f"football-study-{role}-v{'3' if background else '2'}",
                     correlation_id=correlation,
                     context_limit=3800,
-                    output_limit=950 if public else 448,
+                    output_limit=512 if background else 950 if public else 448,
                     data_class=DataClass.PUBLIC if public else DataClass.INTERNAL,
                     public_sharing_approved=public,
-                    budget_class="scheduled_research",
-                    schema_=schema(),
+                    budget_class="background_research" if background else "scheduled_research",
+                    schema_=diagnostic_schema() if background else schema(),
                     messages=(
                         ChatMessage(
                             role="system",
-                            content=PURPOSE[role]
-                            + " Cite supplied fact ids, one finding per item. "
-                            "Both texts are short Turkish sentences starting with 'Eğer ', "
-                            "containing one comma, and ending in '-abilir.' or '-ebilir.'. "
-                            "Example: Eğer baskı tempo yaratırsa, savunma dengesi bozulabilir. "
-                            "Scores for and against are full-time only. Cite no unknown facts. "
-                            "Choose a target and a test. Test codes: "
-                            + json.dumps(TOPICS, separators=(",", ":")),
+                            content=instructions,
                         ),
                         ChatMessage(
                             role="user",
@@ -339,7 +396,7 @@ async def study_batch(
                         ),
                     ),
                 ),
-                lambda value: validate(value, cases),
+                lambda value: diagnostic(value, cases[0]) if background else validate(value, cases),
                 agent="football_analysis",
                 trace=attempt_log.append,
                 avoid_provider=avoid_provider,

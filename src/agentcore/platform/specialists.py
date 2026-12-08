@@ -277,7 +277,7 @@ class Specialists:
                 budget_class="evaluation",
                 model=model.model,
                 model_version=model.revision,
-                prompt_version=hashlib.sha256(prompt.encode()).hexdigest()[:16],
+                prompt_version=f"evaluation-{hashlib.sha256(prompt.encode()).hexdigest()[:16]}",
                 correlation_id=context.correlation_id,
                 explicit_model=model.id,
                 data_class=DataClass.SYNTHETIC,

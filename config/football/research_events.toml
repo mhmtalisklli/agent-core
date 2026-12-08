@@ -1,0 +1,35 @@
+[thresholds]
+total_goals = [1, 2, 3, 4, 5, 6]
+home_goals = [1, 2, 3, 4]
+away_goals = [1, 2, 3, 4]
+first_half_goals = [1, 2, 3]
+second_half_goals = [1, 2, 3]
+corners = [7, 8, 9, 10, 11, 12, 13]
+home_corners = [3, 4, 5, 6, 7]
+away_corners = [3, 4, 5, 6, 7]
+yellow_cards = [2, 3, 4, 5, 6, 7]
+red_cards = [1, 2]
+shots = [16, 20, 24, 28, 32]
+home_shots = [6, 9, 12, 15, 18]
+away_shots = [6, 9, 12, 15, 18]
+shots_on_target = [4, 6, 8, 10, 12]
+home_shots_on_target = [2, 4, 6, 8]
+away_shots_on_target = [2, 4, 6, 8]
+
+[[relationships]]
+first = "first_half_goals"
+first_minimum = 1
+second = "total_goals"
+second_minimum = 3
+
+[[relationships]]
+first = "corners"
+first_minimum = 10
+second = "yellow_cards"
+second_minimum = 4
+
+[[relationships]]
+first = "shots"
+first_minimum = 24
+second = "corners"
+second_minimum = 10

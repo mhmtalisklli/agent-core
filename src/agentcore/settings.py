@@ -29,7 +29,7 @@ class Settings(BaseSettings):
     scheduler_cooldown_seconds: int = Field(default=900, ge=60, le=86400)
     scheduler_public_catalog: bool = False
     scheduler_cloud_catalog: Path | None = None
-    scheduler_cloud_daily_requests: int = Field(default=12, ge=1, le=20)
+    scheduler_cloud_daily_requests: int | None = Field(default=None, ge=1)
     model_enabled: bool = False
     model_project_cloud: str | None = None
     model_catalog: Path = Path("config/models/default.toml")

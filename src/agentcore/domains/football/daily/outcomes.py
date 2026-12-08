@@ -260,6 +260,8 @@ def ingest_recent_outcomes(football: "FootballService", now: datetime) -> dict[s
 
 def record_settlements(football: "FootballService", now: datetime) -> dict[str, int]:
     from agentcore.domains.football.daily.service import audited_matches, observed, settlement_state
+    from agentcore.domains.football.research.events import actual_goal_event
+    from agentcore.domains.football.research.goal_audit import loss
 
     repo = football.repository
     with repo.sessions.begin() as db:
@@ -341,6 +343,22 @@ def record_settlements(football: "FootballService", now: datetime) -> dict[str, 
                     source=item.field_sources.get("result") or item.corroboration or item.source,
                 )
                 data = snapshot.model_dump(mode="json")
+                if group == "research" and match.comparison and match.comparison.challenger:
+                    bundle = match.comparison
+                    candidate = bundle.challenger
+                    assert candidate is not None
+                    data["paired_evaluation"] = {
+                        "identity": candidate.identity.model_dump(mode="json"),
+                        "registry": candidate.registry,
+                        "events": {
+                            name: {
+                                "observed": (truth := actual_goal_event(event, *actual)),
+                                "reference_loss": loss(bundle.reference.probabilities[name], truth),
+                                "multi_factor_loss": loss(candidate.probabilities[name], truth),
+                            }
+                            for name, event in candidate.definitions.items()
+                        },
+                    }
                 if previous is not None:
                     # Preserve the provider outcome and the original settlement receipt.
                     ResearchStore.put(

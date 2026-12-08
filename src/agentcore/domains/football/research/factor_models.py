@@ -33,7 +33,11 @@ TARGET_GROUP = {
     "yellow_cards": "cards",
     "red_cards": "cards",
     "shots": "shots",
+    "home_shots": "shots",
+    "away_shots": "shots",
     "shots_on_target": "shots",
+    "home_shots_on_target": "shots",
+    "away_shots_on_target": "shots",
     "first_half_goals": "halves",
     "second_half_goals": "halves",
 }
@@ -125,6 +129,7 @@ def fit(
     excluded: frozenset[str] = frozenset(),
     excluded_columns: frozenset[str] = frozenset(),
     partial_pool: bool = True,
+    dispersion: float = 0.0,
 ) -> Fitted:
     samples = len(points)
     # Eligibility is measured on training rows. A value may be absent on later fixtures.
@@ -180,14 +185,21 @@ def fit(
         signal = offset + matrix @ parameters
         if np.any(np.abs(signal) > 20):
             return float("inf")
-        return float(
-            np.mean(np.exp(signal) - target * signal) + np.dot(regularization, parameters**2) / 2
+        mu = np.exp(signal)
+        trial = (
+            (1 / dispersion + target) * np.log1p(dispersion * mu) - target * signal
+            if dispersion > 1e-8
+            else mu - target * signal
         )
+        return float(np.mean(trial) + np.dot(regularization, parameters**2) / 2)
 
     for _ in range(22):
         prediction = np.exp(offset + matrix @ weights)
-        gradient = (matrix.T @ (prediction - target)) / samples + regularization * weights
-        hessian = (matrix.T @ (prediction[:, None] * matrix)) / samples + np.diag(regularization)
+        variance_factor = 1 + dispersion * prediction
+        error = (prediction - target) / variance_factor
+        curvature = prediction * (1 + dispersion * target) / variance_factor**2
+        gradient = (matrix.T @ error) / samples + regularization * weights
+        hessian = (matrix.T @ (curvature[:, None] * matrix)) / samples + np.diag(regularization)
         step = np.linalg.solve(hessian, gradient)
         if float(np.max(np.abs(step))) < 1e-7:
             break
@@ -212,4 +224,5 @@ def fit(
             key: float(value) for key, value in zip(leagues, weights[2 * size + 1 :], strict=True)
         },
         penalty=penalty,
+        dispersion=dispersion,
     )

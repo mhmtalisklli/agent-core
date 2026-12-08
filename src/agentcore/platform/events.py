@@ -25,6 +25,7 @@ class EventKind(StrEnum):
     PRICE = "model_price_changed"
     EVALUATED = "evaluation_completed"
     REGRESSION = "model_regression_detected"
+    MODEL_HTTP = "model_http_observed"
 
 
 def record(

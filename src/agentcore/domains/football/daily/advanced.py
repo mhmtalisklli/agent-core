@@ -37,7 +37,7 @@ from agentcore.persistence.models import RunRow
 if TYPE_CHECKING:
     from agentcore.domains.football.services import FootballService
 
-VERSION = "football-advanced-count-v2"
+VERSION = "football-advanced-count-v3"
 KEYS = {
     "corners": "corners",
     "yellow_cards": "yellow_cards",
@@ -49,6 +49,10 @@ CATEGORIES = (
     *KEYS,
     "home_corners",
     "away_corners",
+    "home_shots",
+    "away_shots",
+    "home_shots_on_target",
+    "away_shots_on_target",
     "first_half_goals",
     "second_half_goals",
     "player_performance",
@@ -77,8 +81,9 @@ def labels(data: Any, *, competition: str = "") -> dict[str, int]:
         return {}
     values = integer_stats(data)
     result = {category: sum(values[key]) for category, key in KEYS.items() if key in values}
-    if "corners" in values:
-        result["home_corners"], result["away_corners"] = values["corners"]
+    for family in ("corners", "shots", "shots_on_target"):
+        if KEYS[family] in values:
+            result[f"home_{family}"], result[f"away_{family}"] = values[KEYS[family]]
     return result
 
 
@@ -303,8 +308,17 @@ async def advanced(
     request: DailyInput,
 ) -> DailyReport:
     context.require("football:experiment")
+    from agentcore.domains.football.daily.research_queue import drain, enqueue
     from agentcore.domains.football.research.challenger import study
 
+    if request.research_only:
+        with football.repository.sessions() as db:
+            owner = db.scalar(select(RunRow.owner_id).where(RunRow.id == context.run_id))
+        result = await drain(football.research, owner, context.correlation_id) if owner else {}
+        return DailyReport(
+            title="Futbol araştırma sırası",
+            lines=[f"Tamamlanan inceleme {result.get('completed', 0)}."],
+        )
     cutoff = datetime.now(UTC)
     fixtures = football.research.rows(Request(), cutoff)
     multifactor = await to_thread(study, football, fixtures, cutoff)
@@ -314,6 +328,7 @@ async def advanced(
     with football.repository.sessions.begin() as db:
         db.execute(text("SELECT pg_advisory_xact_lock(913790442)"))
         register_multifactor(db, multifactor, datetime.now(UTC))
+        enqueue(db, multifactor, datetime.now(UTC))
         if existing := db.get(ResearchRow, key):
             report = DailyReport.model_validate(existing.data["report"])
         else:

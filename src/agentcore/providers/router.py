@@ -11,9 +11,19 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from agentcore.contracts import Contract, Payload, ProviderUsage
 from agentcore.persistence.models import ModelCallRow
+from agentcore.platform.events import EventKind, record
 from agentcore.providers.base import ChatMessage, ProviderError, ProviderErrorCode, ProviderRequest
 from agentcore.providers.catalog import ModelCatalog, ModelConfig, ProviderRegistry
 from agentcore.providers.ollama import InvalidModelOutput
+from agentcore.providers.quota import (
+    OPENROUTER_RPD,
+    OPENROUTER_RPM,
+    HttpAttempt,
+    capacity,
+    http_attempt,
+    observations,
+    windows,
+)
 from agentcore.settings import Settings
 
 
@@ -27,6 +37,8 @@ class RoutedAttempt(Contract):
     inference_requests: int = 0
     metadata_requests: int = 0
     quota: dict[str, int] = {}
+    quota_observation: Payload = {}
+    free_eligibility: str | None = None
     api_cost_usd: float | None = None
     fallback_from: str | None = None
 
@@ -46,6 +58,8 @@ class ModelRouter:
             registry,
         )
         self._slot = BoundedSemaphore(1)
+        self._background_slot = BoundedSemaphore(1)
+        self._local_slot = BoundedSemaphore(1)
         self.last_health = "bilinmiyor"
         self.latency_ms: dict[str, int] = {}
 
@@ -63,6 +77,7 @@ class ModelRouter:
         *,
         research_priority: bool = False,
         evaluation: bool = False,
+        background: bool = False,
     ) -> UUID:
         now = datetime.now(UTC)
         day, month = self._boundaries(now)
@@ -75,6 +90,7 @@ class ModelRouter:
         identifier = uuid4()
         with self.sessions.begin() as session:
             session.execute(text("SELECT pg_advisory_xact_lock(610037601)"))
+            local = model.provider in {"ollama", "mock"}
             charge = case(
                 (
                     ModelCallRow.input_tokens.is_not(None)
@@ -83,17 +99,24 @@ class ModelRouter:
                 ),
                 else_=ModelCallRow.reserved_tokens,
             )
-            daily, monthly = session.execute(
-                select(
-                    func.coalesce(func.sum(charge).filter(ModelCallRow.created_at >= day), 0),
-                    func.coalesce(func.sum(charge), 0),
-                ).where(ModelCallRow.created_at >= month)
-            ).one()
-            if daily + ceiling > daily_limit or (
-                monthly + ceiling > self.settings.model_monthly_tokens
-            ):
-                raise ProviderError(ProviderErrorCode.BUDGET)
-            if model.provider not in {"ollama", "mock"}:
+            if local or evaluation:
+                scope = (
+                    ModelCallRow.prompt_version.startswith("evaluation-")
+                    if evaluation and not local
+                    else ModelCallRow.provider.in_(("ollama", "mock"))
+                )
+                daily, monthly = session.execute(
+                    select(
+                        func.coalesce(func.sum(charge).filter(ModelCallRow.created_at >= day), 0),
+                        func.coalesce(func.sum(charge), 0),
+                    ).where(ModelCallRow.created_at >= month, scope)
+                ).one()
+                if daily + ceiling > daily_limit or (
+                    monthly + ceiling > self.settings.model_monthly_tokens
+                ):
+                    raise ProviderError(ProviderErrorCode.BUDGET)
+            call_limit = self.settings.scheduler_cloud_daily_requests
+            if not local and call_limit is not None:
                 calls, research_calls, dialogue_calls = session.execute(
                     select(
                         func.count(),
@@ -104,7 +127,6 @@ class ModelRouter:
                         func.count().filter(ModelCallRow.prompt_version.startswith("master-")),
                     ).where(ModelCallRow.provider == model.provider, ModelCallRow.created_at >= day)
                 ).one()
-                call_limit = self.settings.scheduler_cloud_daily_requests
                 # Keep a request available until each production use has run today.
                 if not research_priority and not research_calls:
                     call_limit -= 1
@@ -112,6 +134,15 @@ class ModelRouter:
                     call_limit -= 1
                 if calls >= max(0 if evaluation else 1, call_limit):
                     raise ProviderError(ProviderErrorCode.BUDGET)
+            if not local and not capacity(
+                session,
+                model.provider,
+                model.model,
+                now,
+                ceiling,
+                background=background or evaluation,
+            ):
+                raise ProviderError(ProviderErrorCode.RATE_LIMITED)
             session.add(
                 ModelCallRow(
                     id=identifier,
@@ -135,6 +166,7 @@ class ModelRouter:
         usage: ProviderUsage | None,
         duration: int,
         outcome: str,
+        http: HttpAttempt,
     ) -> None:
         with self.sessions.begin() as session:
             row = session.get(ModelCallRow, identifier)
@@ -144,6 +176,21 @@ class ModelRouter:
                 row.revision = usage.model_version
                 row.input_tokens, row.output_tokens = usage.input_tokens, usage.output_tokens
                 row.api_cost_usd, row.local_compute_ms = usage.api_cost_usd, usage.local_compute_ms
+            if row.provider not in {"ollama", "mock"}:
+                record(
+                    session,
+                    f"model-http:{identifier}",
+                    EventKind.MODEL_HTTP,
+                    row.provider,
+                    datetime.now(UTC),
+                    {
+                        "model": row.model,
+                        "inference": http.inference,
+                        "metadata": http.metadata,
+                        "eligibility": http.eligibility,
+                        "quota": http.quota,
+                    },
+                )
 
     async def interpret[T](
         self,
@@ -156,11 +203,15 @@ class ModelRouter:
         trace: Callable[[RoutedAttempt], None] | None = None,
         avoid_provider: str | None = None,
     ) -> T:
-        if not self._slot.acquire(blocking=False):
+        background = request.budget_class == "background_research"
+        slot = self._background_slot if background else self._slot
+        if not slot.acquire(blocking=False):
             raise ProviderError(ProviderErrorCode.BUSY)
         try:
             models = self.candidates(agent, request)
             if avoid_provider:
+                if background:
+                    models = tuple(model for model in models if model.provider != avoid_provider)
                 models = tuple(
                     sorted(
                         models,
@@ -170,7 +221,7 @@ class ModelRouter:
                         ),
                     )
                 )
-            priority = request.budget_class == "scheduled_research" and (
+            priority = request.budget_class in {"scheduled_research", "background_research"} and (
                 request.externally_shareable or request.data_class == "internal"
             )
             last = ProviderErrorCode.UNAVAILABLE
@@ -239,6 +290,7 @@ class ModelRouter:
                         bool(index),
                         research_priority=priority,
                         evaluation=request.budget_class == "evaluation",
+                        background=background,
                     )
                 except ProviderError as error:
                     last = error.code
@@ -253,12 +305,15 @@ class ModelRouter:
                         )
                     continue
                 provider = self.registry.cloud.get(model.provider)
-                http_before = provider.inference_requests if provider else 0
-                meta_before = provider.metadata_requests if provider else 0
+                attempt = HttpAttempt()
+                token = http_attempt.set(attempt)
+                local_slot = provider is None and self._local_slot.acquire(blocking=False)
                 start = monotonic()
                 usage = None
                 outcome = "interrupted"
                 try:
+                    if provider is None and not local_slot:
+                        raise ProviderError(ProviderErrorCode.BUSY)
                     async with asyncio.timeout(model.timeout_seconds):
                         response = await self.registry.resolve(model.provider).generate(configured)
                     usage = response.usage
@@ -282,10 +337,13 @@ class ModelRouter:
                     outcome = "validated"
                     return result
                 finally:
+                    if local_slot:
+                        self._local_slot.release()
+                    http_attempt.reset(token)
                     elapsed = int((monotonic() - start) * 1000)
                     if outcome == "validated":
                         self.latency_ms[model.id] = elapsed
-                    self._record(reservation, usage, elapsed, outcome)
+                    self._record(reservation, usage, elapsed, outcome, attempt)
                     if trace:
                         trace(
                             RoutedAttempt(
@@ -296,19 +354,17 @@ class ModelRouter:
                                 input_tokens=usage.input_tokens if usage else None,
                                 output_tokens=usage.output_tokens if usage else None,
                                 api_cost_usd=usage.api_cost_usd if usage else None,
-                                inference_requests=provider.inference_requests - http_before
-                                if provider
-                                else 0,
-                                metadata_requests=provider.metadata_requests - meta_before
-                                if provider
-                                else 0,
+                                inference_requests=attempt.inference,
+                                metadata_requests=attempt.metadata,
                                 quota=dict(provider.quota) if provider else {},
+                                quota_observation=attempt.quota,
+                                free_eligibility=attempt.eligibility,
                                 fallback_from=previous,
                             )
                         )
             raise ProviderError(last)
         finally:
-            self._slot.release()
+            slot.release()
 
     def candidates(self, agent: str, request: ProviderRequest) -> tuple[ModelConfig, ...]:
         local = {"ollama", "mock"}
@@ -398,16 +454,37 @@ class ModelRouter:
         if command == "modelstatus":
             return f"Son inference sağlığı: {self.last_health}. Politika: FREE_ONLY."
         if command == "quota":
-            quotas = [
-                f"{name}: {provider.quota}"
-                for name, provider in self.registry.cloud.items()
-                if provider.quota
+            now = datetime.now(UTC)
+            lines = [
+                "OpenRouter ücretsiz hesap ortak kotası"
+                f" · {OPENROUTER_RPM}/dk, {OPENROUTER_RPD}/gün."
             ]
-            return (
-                f"Token tavanı günlük {self.settings.model_daily_tokens}, "
-                f"aylık {self.settings.model_monthly_tokens}. API bütçesi günlük/aylık 0 USD. "
-                + ("; ".join(quotas) if quotas else "Sağlayıcı kotası bilinmiyor.")
-            )
+            with self.sessions.begin() as db:
+                for name in ("groq", "gemini"):
+                    latest: dict[str, Payload] = {}
+                    for entry in observations(db, name, now):
+                        quota = entry.data.get("quota")
+                        model = entry.data.get("model")
+                        if (
+                            isinstance(quota, dict)
+                            and isinstance(model, str)
+                            and quota.get("limits")
+                        ):
+                            latest.setdefault(model, quota)
+                    for model, quota in latest.items():
+                        for item in windows(quota):
+                            reset = item.reset_at
+                            unit = "istek" if item.unit == "requests" else "token"
+                            period = "gün" if item.window == "day" else "dk"
+                            lines.append(
+                                f"{name}/{model} · {item.limit} {unit}/{period}, "
+                                f"son ölçümde kalan {item.remaining}"
+                                + (f", yenileme {reset}." if reset else ".")
+                            )
+                    if not latest:
+                        lines.append(f"{name} · Sayısal hesap kotası API'den gözlenmedi.")
+            lines.append("Dış API harcama tavanı günlük ve aylık 0 USD.")
+            return "\n".join(lines)
         with self.sessions.begin() as session:
             rows = session.execute(
                 select(

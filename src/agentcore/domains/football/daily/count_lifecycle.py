@@ -13,7 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from agentcore.contracts import AgentContext, Contract, Payload, RunStatus
-from agentcore.domains.football.daily.math import score
+from agentcore.domains.football.daily.math import Scores, score
 from agentcore.domains.football.pitch_bulk import match_evidence_many
 from agentcore.domains.football.repositories import identity
 from agentcore.domains.football.research.factor_engine import FactorVector
@@ -25,10 +25,14 @@ from agentcore.domains.football.research.validation import paired_week_interval
 from agentcore.persistence.models import ApprovalRow, RunRow
 
 if TYPE_CHECKING:
+    from agentcore.domains.football.contracts import Fixture
     from agentcore.domains.football.daily.advanced import Example
+    from agentcore.domains.football.daily.service import DailyMatch
+    from agentcore.domains.football.research.events import FixtureComparison, GoalForecast
     from agentcore.domains.football.services import FootballService
 
 MIN_SHADOW = 100
+MIN_GOAL_LEAGUE = 60
 ACTIVATION = "football_count_promotion"
 TITLES = {
     "corners": "Toplam korner",
@@ -38,9 +42,19 @@ TITLES = {
     "red_cards": "Kırmızı kartlar",
     "shots": "Şutlar",
     "shots_on_target": "İsabetli şutlar",
+    "home_shots": "Ev sahibi şutları",
+    "away_shots": "Deplasman şutları",
+    "home_shots_on_target": "Ev sahibi isabetli şutları",
+    "away_shots_on_target": "Deplasman isabetli şutları",
     "first_half_goals": "İlk yarı golleri",
     "second_half_goals": "İkinci yarı golleri",
 }
+
+
+class ArchivePair(Contract):
+    reference: Scores
+    multi_factor: Scores
+    paired_interval: tuple[float, float] | None
 
 
 class Candidate(Contract):
@@ -293,6 +307,50 @@ def register_multifactor(db: Session, report: Payload, now: datetime) -> None:
     metrics = report["metrics"]
     if not isinstance(metrics, dict) or not isinstance(counts := metrics.get("counts"), dict):
         return
+    provenance = metrics.get("event_provenance")
+    goals = metrics.get("joint_goals")
+    if bundle.registry and isinstance(provenance, dict) and isinstance(goals, dict):
+        pairs = [
+            ArchivePair.model_validate(goals[event])
+            for event in ("result", "scoreline")
+            if event in goals
+        ]
+        population = provenance.get("population")
+        if (
+            len(pairs) == 2
+            and isinstance(population, dict)
+            and (interval := pairs[0].paired_interval) is not None
+            and interval[1] < 0
+            and all(
+                g.multi_factor.log_loss < g.reference.log_loss
+                and g.multi_factor.brier <= g.reference.brier
+                and g.multi_factor.ece <= 0.15
+                for g in pairs
+            )
+        ):
+            sizes = {
+                name: group["n"] for name, group in population.items() if isinstance(group, dict)
+            }
+            candidate = Candidate.model_validate(
+                {
+                    "category": "joint_goals",
+                    "league": "all",
+                    "dataset": bundle.dataset,
+                    "weights": (0, 0, 0, 0, 0, 0),
+                    "baseline": 1,
+                    "threshold": 1,
+                    "train": sizes["train"],
+                    "validation": sizes["validation"],
+                    "test": sizes["held_out"],
+                }
+            )
+            ResearchStore.put(
+                db,
+                f"count-candidate:joint_goals:all:{bundle.dataset}",
+                "count_candidate",
+                candidate.model_dump(mode="json"),
+                now,
+            )
     occupied = {
         (model.league, model.category)
         for group in available(db, now).values()
@@ -345,7 +403,12 @@ def evaluate_shadows(football: FootballService, db: Session, now: datetime) -> l
     active = {key for entries in candidates.values() for key, _, enabled in entries if enabled}
     if not models:
         return []
-    records = [item for _, item in audited_matches(db, now) if item.count_forecasts]
+    goal_models = {key: model for key, model in models.items() if model.category == "joint_goals"}
+    records = [
+        item
+        for _, item in audited_matches(db, now)
+        if item.count_forecasts or (goal_models and item.comparison and item.comparison.challenger)
+    ]
     observed = {
         identity(row): row
         for fixtures in football.research.rows(Request(), now).values()
@@ -381,8 +444,14 @@ def evaluate_shadows(football: FootballService, db: Session, now: datetime) -> l
                     snapshot.fixture,
                     (snapshot.kickoff.date(), saved.mean, saved.baseline, actual[saved.category]),
                 )
-    ready = []
+    ready = [
+        key
+        for key, model in goal_models.items()
+        if evaluate_goal_shadow(db, now, key, model, records, settled, observed, key in active)
+    ]
     for key, model in models.items():
+        if model.category == "joint_goals":
+            continue
         examples = list(values[key].values())
         seen = [(mu, base, actual) for _, mu, base, actual in examples]
         interval = (
@@ -437,6 +506,120 @@ def evaluate_shadows(football: FootballService, db: Session, now: datetime) -> l
                 now,
             )
     return ready
+
+
+def evaluate_goal_shadow(
+    db: Session,
+    now: datetime,
+    key: str,
+    model: Candidate,
+    records: list[DailyMatch],
+    settled: set[str],
+    actual: dict[str, Fixture],
+    active: bool,
+) -> bool:
+    from agentcore.domains.football.research.events import actual_goal_event
+    from agentcore.domains.football.research.goal_audit import loss
+
+    selected: dict[str, tuple[DailyMatch, FixtureComparison, GoalForecast]] = {}
+    for row in records:
+        comparison = row.comparison
+        if row.fixture in settled and comparison and comparison.challenger:
+            candidate = comparison.challenger
+            if candidate.identity.artifact == model.dataset and candidate.status in {
+                "shadow",
+                "approved",
+            }:
+                selected.setdefault(row.fixture, (row, comparison, candidate))
+    events: dict[str, JsonValue] = {}
+    competitions: dict[str, dict[str, JsonValue]] = defaultdict(dict)
+    reference_results: dict[str, Scores] = {}
+    candidate_results: dict[str, Scores] = {}
+    champion = None
+    interval = None
+    if selected:
+        _, _, champion = next(iter(selected.values()))
+        for event, definition in champion.definitions.items():
+            left, right, differences = [], [], []
+            league_samples: dict[str, list[tuple[list[float], list[float], int]]] = defaultdict(
+                list
+            )
+            for row, comparison, candidate in selected.values():
+                observed = label(actual[row.fixture])
+                if not observed or not row.kickoff or candidate.identity != champion.identity:
+                    continue
+                truth = actual_goal_event(definition, *observed)
+                ref = comparison.reference.probabilities[event]
+                alternative = candidate.probabilities[event]
+                left.append((ref, truth))
+                right.append((alternative, truth))
+                differences.append(
+                    (row.kickoff.date(), loss(alternative, truth) - loss(ref, truth))
+                )
+                league_samples[row.competition].append((ref, alternative, truth))
+            if not right:
+                continue
+            if event == "result":
+                interval = paired_week_interval(differences)
+            reference_results[event] = score(left)
+            candidate_results[event] = score(right)
+            events[event] = {
+                "definition": definition.model_dump(mode="json"),
+                "score": candidate_results[event].model_dump(mode="json"),
+            }
+            for league, samples in league_samples.items():
+                if len(samples) < MIN_GOAL_LEAGUE:
+                    continue
+                ref_score = score([(ref, truth) for ref, _, truth in samples])
+                fitted_score = score([(fit, truth) for _, fit, truth in samples])
+                if (
+                    fitted_score.brier <= ref_score.brier
+                    and fitted_score.log_loss < ref_score.log_loss
+                    and max(fitted_score.ece, fitted_score.event_calibration or 0) <= 0.15
+                ):
+                    competitions[league][event] = fitted_score.model_dump(mode="json")
+    result = candidate_results.get("result")
+    passed = (
+        len(selected) >= MIN_SHADOW
+        and interval is not None
+        and interval[1] < 0
+        and result is not None
+        and result.balanced_accuracy is not None
+        and "scoreline" in candidate_results
+        and any("result" in values for values in competitions.values())
+        and all(
+            candidate_results[event].brier <= reference_results[event].brier
+            and candidate_results[event].log_loss < reference_results[event].log_loss
+            and candidate_results[event].ece <= 0.15
+            for event in ("result", "scoreline")
+        )
+    )
+    ResearchStore.put(
+        db,
+        f"count-performance:{key[16:]}:{now.isoformat()}",
+        "count_performance",
+        {
+            "candidate": key,
+            "settled": len(selected),
+            "passed": passed,
+            "metrics": result.model_dump(mode="json") if result else {},
+            "paired_week_interval": list(interval) if interval else None,
+            "goal_evidence": {
+                "identity": champion.identity.model_dump(mode="json"),
+                "registry": champion.registry,
+                "artifact": champion.artifact_record,
+                "training_cutoff": champion.training_cutoff.isoformat(),
+                "calibration": champion.calibration,
+                "events": events,
+                "competitions": dict[str, JsonValue](competitions.items()),
+            }
+            if champion
+            else None,
+            "needs_review": active and len(selected) >= MIN_SHADOW and not passed,
+        },
+        now,
+    )
+    return bool(passed and not active)
 
 
 async def activate(

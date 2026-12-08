@@ -16,10 +16,16 @@ from agentcore.domains.football.contracts import Fixture, FootballInput
 from agentcore.domains.football.daily.conclusions import (
     POLICY,
     Conclusion,
+    SelectionPolicy,
     Validation,
     select_conclusion,
 )
-from agentcore.domains.football.daily.count_lifecycle import CountForecast, available, forecasts
+from agentcore.domains.football.daily.count_lifecycle import (
+    Candidate,
+    CountForecast,
+    available,
+    forecasts,
+)
 from agentcore.domains.football.daily.evidence import (
     FACTOR_GROUPS,
     FACTOR_VERSION,
@@ -59,8 +65,13 @@ from agentcore.domains.football.pitch_bulk import (
 from agentcore.domains.football.pitch_bulk import coverage as pitch_coverage
 from agentcore.domains.football.providers import ProviderFault
 from agentcore.domains.football.repositories import identity
-from agentcore.domains.football.research.accountability import FixtureReview, assess
-from agentcore.domains.football.research.challenger import freshest
+from agentcore.domains.football.research.accountability import (
+    FixtureReview,
+    assess,
+    compare_fixture,
+)
+from agentcore.domains.football.research.challenger import ResearchModels, freshest
+from agentcore.domains.football.research.events import FixtureComparison, Registry
 from agentcore.domains.football.research.factor_engine import live_vectors
 from agentcore.domains.football.research.factor_performance import score_research
 from agentcore.domains.football.research.features import Feature, FeatureState, label
@@ -79,6 +90,7 @@ ISTANBUL = ZoneInfo("Europe/Istanbul")
 class DailyInput(Contract):
     day: date | None = None
     period: Literal["day", "week", "month", "cumulative"] = "day"
+    research_only: bool = False
 
 
 class DailyMatch(Contract):
@@ -99,6 +111,7 @@ class DailyMatch(Contract):
     count_forecasts: list[CountForecast] = Field(default_factory=list)
     factor_review: FixtureReview | None = None
     conclusion: Conclusion | None = None
+    comparison: FixtureComparison | None = Field(default=None, exclude_if=lambda item: item is None)
 
 
 class DailyRun(Contract):
@@ -113,8 +126,9 @@ class DailyRun(Contract):
     record_key: str | None = None
     limitations: list[str] = Field(default_factory=list)
     audit: dict[str, list[str]] = Field(default_factory=dict)
-    evidence_version: Literal[1, 2, 3, 4, 5, 6] = 1
+    evidence_version: Literal[1, 2, 3, 4, 5, 6, 7] = 1
     preparation_required: bool = False
+    event_registry: Registry | None = Field(default=None, exclude_if=lambda item: item is None)
 
 
 class DailyReport(Contract):
@@ -509,6 +523,46 @@ class DailyResearch:
             return request.model_copy(update={"day": scheduled.astimezone(ISTANBUL).date()})
         return request
 
+    @staticmethod
+    def conclude(
+        match: DailyMatch,
+        validation: Validation,
+        registry: Registry,
+        research: ResearchModels | None,
+        candidates: dict[str, list[tuple[str, Candidate, bool]]],
+    ) -> DailyMatch:
+        if match.probabilities and match.factor_review:
+            versions = [
+                active
+                for _, model, active in candidates.get("all", ())
+                if research
+                and model.category == "joint_goals"
+                and model.dataset == research.dataset
+            ]
+            comparison = compare_fixture(
+                match.snapshot,
+                match.factor_review,
+                registry,
+                research,
+                shadow=bool(versions),
+                approved=any(versions),
+            )
+            match = match.model_copy(update={"comparison": comparison})
+        return match.model_copy(update={"conclusion": select_conclusion(match, validation, POLICY)})
+
+    @staticmethod
+    def research_model(
+        db: Session,
+        cutoff: datetime,
+        candidates: dict[str, list[tuple[str, Candidate, bool]]],
+    ) -> ResearchModels | None:
+        goals = [
+            (active, model.dataset)
+            for _, model, active in candidates.get("all", ())
+            if model.category == "joint_goals"
+        ]
+        return freshest(db, cutoff, [dataset for _, dataset in sorted(goals, reverse=True)])
+
     def run(
         self,
         request: DailyInput,
@@ -547,8 +601,9 @@ class DailyResearch:
             grouped = self.research.rows(Request(), start)
             squads = squad_snapshots(db, self.football.current, start)
             counts_models = available(db, start)
-            challenger = freshest(db, start)
-            validation = Validation(db, start)
+            challenger = self.research_model(db, start, counts_models)
+            event_registry = (challenger.registry if challenger else None) or Registry.load()
+            validation = Validation(db, start, event_registry)
             rows = []
             counts = dict.fromkeys(grouped, 0)
             quarantine = {}
@@ -694,7 +749,7 @@ class DailyResearch:
                 for item in rows
             ]
             rows = [
-                match.model_copy(update={"conclusion": select_conclusion(match, validation)})
+                self.conclude(match, validation, event_registry, challenger, counts_models)
                 for match in rows
             ]
             run = DailyRun(
@@ -708,8 +763,9 @@ class DailyResearch:
                 mode="prospective_test" if preview_key else "daily",
                 record_key=key,
                 limitations=limitations,
-                evidence_version=6,
+                evidence_version=7,
                 preparation_required=require_preparation,
+                event_registry=event_registry,
             )
             kind = "daily_prospective_test" if preview_key else "daily_football"
             self.store.put(db, key, kind, run.model_dump(mode="json"), created_at)
@@ -768,8 +824,16 @@ class DailyResearch:
         )
         with self.research.repository.sessions() as db:
             count_models = available(db, run.start)
-            challenger = freshest(db, run.start) if run.evidence_version >= 3 else None
-            validation = Validation(db, run.start) if run.evidence_version >= 5 else None
+            challenger = (
+                self.research_model(db, run.start, count_models)
+                if run.evidence_version >= 7
+                else freshest(db, run.start)
+                if run.evidence_version >= 3
+                else None
+            )
+            validation = (
+                Validation(db, run.start, run.event_registry) if run.evidence_version >= 5 else None
+            )
         targets = [
             source for item in run.rows if (source := evidence.get(item.fixture)) is not None
         ]
@@ -853,8 +917,22 @@ class DailyResearch:
                     ):
                         flags.append("scenario_evidence_after_cutoff")
                         break
-            policy = POLICY if run.evidence_version >= 6 else "calibrated-category-selection-v1"
-            if validation and item.conclusion != select_conclusion(item, validation, policy):
+            expected_conclusion = None
+            if validation and run.evidence_version >= 7 and run.event_registry:
+                reproduced = self.conclude(
+                    item, validation, run.event_registry, challenger, count_models
+                )
+                expected_conclusion = reproduced.conclusion
+                if reproduced.comparison != item.comparison:
+                    flags.append("unreproducible_probability_provenance")
+            elif validation:
+                policy: SelectionPolicy = (
+                    "calibrated-category-selection-v2"
+                    if run.evidence_version >= 6
+                    else "calibrated-category-selection-v1"
+                )
+                expected_conclusion = select_conclusion(item, validation, policy)
+            if validation and item.conclusion != expected_conclusion:
                 flags.append("unreproducible_category_conclusion")
             if flags:
                 failures[item.fixture] = flags

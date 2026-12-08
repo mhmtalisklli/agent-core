@@ -38,6 +38,8 @@ def test_count_labels_ignore_duplicates_agreeing_but_reject_conflict():
         "away_corners": 2,
         "yellow_cards": 0,
         "shots_on_target": 2,
+        "home_shots_on_target": 1,
+        "away_shots_on_target": 1,
     }
     assert labels(data, competition="uefa_el") == {}
 

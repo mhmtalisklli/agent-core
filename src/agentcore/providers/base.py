@@ -54,7 +54,9 @@ class ProviderRequest(Contract):
     explicit_model: str | None = None
     synthetic_tool_probe: bool = False
     native_read_plan: bool = False
-    budget_class: Literal["interactive", "scheduled_research", "evaluation"] = "interactive"
+    budget_class: Literal[
+        "interactive", "scheduled_research", "background_research", "evaluation"
+    ] = "interactive"
     temperature: float = Field(default=0, ge=0, le=1)
     context_limit: int = Field(default=4096, ge=512, le=8192)
     output_limit: int = Field(default=256, ge=32, le=1024)

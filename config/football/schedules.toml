@@ -203,3 +203,12 @@ workflow = "football_advanced_counts"
 cron = "55 8,17 * * *"
 max_duration_seconds = 300
 notify_on_success = false
+
+[[schedules]]
+id = "football_research_backlog"
+workflow = "football_advanced_counts"
+cron = "*/10 0-6,9-23 * * *"
+input = { research_only = true }
+max_duration_seconds = 130
+priority = 10
+notify_on_success = false

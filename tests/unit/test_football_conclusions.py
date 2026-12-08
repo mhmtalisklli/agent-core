@@ -1,14 +1,17 @@
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
 
 from agentcore.domains.football.daily.conclusions import (
     Conclusion,
+    Validation,
     recorded_event,
     select_conclusion,
 )
 from agentcore.domains.football.daily.math import Scores
-from agentcore.domains.football.daily.reasoning import Case, Fact, validate
+from agentcore.domains.football.daily.reasoning import Case, Fact, diagnostic, validate
+from agentcore.domains.football.research.events import REFERENCE, Registry, goal_forecast
 
 
 def test_conclusion_prefers_validated_skill_over_raw_probability():
@@ -40,12 +43,18 @@ def test_conclusion_prefers_validated_skill_over_raw_probability():
         factor_review=SimpleNamespace(categories={"corners": SimpleNamespace(research_mean=11.1)}),
         count_forecasts=[SimpleNamespace(active=False, category="corners")],
     )
-    decision = select_conclusion(match, SimpleNamespace(archive_score=archive_score, shadow={}))
+    decision = select_conclusion(
+        match,
+        SimpleNamespace(archive_score=archive_score, shadow={}),
+        "calibrated-category-selection-v2",
+    )
     assert decision.selected == "both_score"
     assert (decision.event, decision.probability) == ("KG Var", 0.66)
     assert {row.family: row.status for row in decision.assessments}["corners"] == "research_only"
     withdrawn = select_conclusion(
-        match, SimpleNamespace(archive_score=lambda *_: (None, None, False), shadow={})
+        match,
+        SimpleNamespace(archive_score=lambda *_: (None, None, False), shadow={}),
+        "calibrated-category-selection-v2",
     )
     assert withdrawn.selected is None and withdrawn.reason == "no_category_meets_reliability"
 
@@ -70,6 +79,21 @@ def test_research_requires_real_citations_and_rejects_unfounded_numeric_effects(
     ):
         with pytest.raises(ValueError):
             validate({"findings": [finding | changed]}, cases)
+
+
+def test_diagnostic_binds_the_requested_category_and_deterministic_evidence():
+    case = Case(8, "corners", (Fact({"categories": ["corners"]}),))
+    claim = {
+        "condition": "kanat kullanımı artarsa",
+        "effect": "korner sayısı yükselebilir",
+        "alternative_condition": "rakip alanı daraltırsa",
+        "alternative_effect": "ceza alanına girişler azalabilir",
+        "test": "opponent_strength",
+    }
+    result = diagnostic(claim, case).findings[0]
+    assert (result.item, result.target, result.evidence) == (8, "corners", [1])
+    with pytest.raises(ValueError):
+        diagnostic(claim | {"effect": "4 korner olur"}, case)
 
 
 def test_match_event_codes_use_the_correct_saved_probability_and_goal_boundary():
@@ -106,8 +130,73 @@ def test_match_event_codes_use_the_correct_saved_probability_and_goal_boundary()
             shadow={},
         )
 
-    decision = select_conclusion(match, only("at_least_4_goals"))
+    decision = select_conclusion(
+        match, only("at_least_4_goals"), "calibrated-category-selection-v2"
+    )
     assert (decision.event, decision.probability) == ("MS 3,5 Alt", 0.75)
     match.probabilities["total_goals"] = [0.05, 0.10, 0.30, 0.30, 0.25]
-    over = select_conclusion(match, only("at_least_2_goals"))
+    over = select_conclusion(match, only("at_least_2_goals"), "calibrated-category-selection-v2")
     assert over.event == "MS 1,5 Üst" and over.probability == pytest.approx(0.85)
+
+
+def test_calibration_rejects_a_different_model_or_event_definition():
+    registry = Registry.load()
+    now = datetime.now(UTC)
+    forecast = goal_forecast(REFERENCE, now, (1.7, 0.9), registry)
+    event = "at_least_3_goals"
+    measured = Scores(
+        count=200,
+        accuracy=0.65,
+        brier=0.42,
+        log_loss=0.6,
+        ece=0.04,
+        accuracy_interval=(0.55, 0.74),
+        balanced_accuracy=0.62,
+    )
+    proof = {
+        "reference": REFERENCE.model_dump(mode="json"),
+        "registry": registry.fingerprint(),
+        "definitions": {event: forecast.definitions[event].model_dump(mode="json")},
+        "calibration": {"reference": forecast.calibration},
+    }
+    validation = Validation(
+        SimpleNamespace(
+            scalar=lambda _: SimpleNamespace(
+                key="held-out",
+                data={
+                    "metrics": {
+                        "event_provenance": proof,
+                        "joint_goals": {event: {"reference": measured.model_dump(mode="json")}},
+                    }
+                },
+            ),
+            scalars=lambda _: [],
+        ),
+        now,
+    )
+    assert validation.exact_score("eng_pl", event, forecast) == (measured, "held-out", True)
+    other = forecast.model_copy(update={"identity": REFERENCE.model_copy(update={"version": "2"})})
+    wrong_event = forecast.model_copy(
+        update={
+            "definitions": {event: forecast.definitions[event].model_copy(update={"minimum": 4})}
+        }
+    )
+    assert validation.exact_score("eng_pl", event, other) == (None, None, False)
+    assert validation.exact_score("eng_pl", event, wrong_event) == (None, None, False)
+
+    approved = goal_forecast(
+        other.identity, now, (1.7, 0.9), registry, status="approved", artifact_record="fit"
+    )
+    identifier = f"count-candidate:joint_goals:all:{approved.identity.artifact}"
+    validation.shadow[identifier] = (None, measured, "shadow-pass")
+    validation.goal_shadow[identifier] = {
+        "identity": approved.identity.model_dump(mode="json"),
+        "registry": registry.fingerprint(),
+        "training_cutoff": now.isoformat(),
+        "calibration": approved.calibration,
+        "artifact": "fit",
+        "events": {event: {"definition": approved.definitions[event].model_dump(mode="json")}},
+        "competitions": {"eng_pl": {event: measured.model_dump(mode="json")}},
+    }
+    assert validation.exact_score("eng_pl", event, approved) == (measured, "shadow-pass", False)
+    assert validation.exact_score("uefa_cl", event, approved) == (None, None, False)

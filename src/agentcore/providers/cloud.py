@@ -1,4 +1,5 @@
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
 from typing import Any, Literal
@@ -17,6 +18,7 @@ from agentcore.providers.base import (
 from agentcore.providers.discovery import price
 from agentcore.providers.eligibility import FREE_MODELS, Eligibility, status
 from agentcore.providers.ollama import InvalidModelOutput, payload_schema
+from agentcore.providers.quota import http_attempt, observe
 from agentcore.security.secret_files import read_private_key
 
 type CloudName = Literal["gemini", "groq", "openrouter", "deepseek", "bedrock", "huggingface"]
@@ -76,21 +78,36 @@ class CloudProvider:
                 timeout=timeout,
                 transport=self.transport,
             ) as client:
+                attempt = http_attempt.get()
                 if method == "POST":
                     self.inference_requests += 1
+                    if attempt is not None:
+                        attempt.inference += 1
                 else:
                     self.metadata_requests += 1
+                    if attempt is not None:
+                        attempt.metadata += 1
                 response = await client.request(method, path, json=data)
                 for name in ("x-ratelimit-remaining-requests", "x-ratelimit-remaining-tokens"):
                     raw = response.headers.get(name, "")
                     if raw.isascii() and raw.isdecimal() and len(raw) <= 12:
                         self.quota[name] = int(raw)
-                request_limit = response.headers.get("x-ratelimit-remaining-requests")
-                if response.status_code == 429 or (method == "POST" and request_limit == "0"):
-                    retry = response.headers.get("retry-after", "")
-                    self.blocked_until = monotonic() + (
-                        min(int(retry), 86400) if retry.isdecimal() and len(retry) < 8 else 60
+                if attempt is not None and (method == "POST" or response.status_code == 429):
+                    detail = None
+                    if self.provider == "gemini" and response.status_code == 429:
+                        try:
+                            detail = response.json()
+                        except ValueError:
+                            pass
+                    attempt.quota = observe(
+                        self.provider,
+                        response.headers,
+                        response.status_code,
+                        detail,
+                        datetime.now(UTC),
                     )
+                if response.status_code == 429 and attempt is None:
+                    self.blocked_until = monotonic() + 60
                 response.raise_for_status()
                 value = response.json()
         except httpx.TimeoutException:
@@ -293,16 +310,15 @@ class CloudProvider:
             raise ProviderError(ProviderErrorCode.RATE_LIMITED)
         try:
             credential = self._key() if self.provider in FREE_MODELS else None
-            if credential is not None:
-                await self.verify_free(request, credential=credential)
-            else:
-                await self.verify_free(request)
+            eligibility = await self.verify_free(request, credential=credential)
+            if (attempt := http_attempt.get()) is not None:
+                attempt.eligibility = eligibility.value
             path, body = self.wire_request(request)
             reply = await self._request(
                 "POST", path, timeout=request.timeout_seconds, data=body, credential=credential
             )
         except ProviderError as error:
-            if error.retryable or error.code == ProviderErrorCode.TIMEOUT:
+            if error.retryable and error.code != ProviderErrorCode.RATE_LIMITED:
                 self.failures += 1
                 if self.failures >= 3:
                     self.blocked_until = max(self.blocked_until, monotonic() + 60)
@@ -314,6 +330,13 @@ class CloudProvider:
         gemini = self.provider == "gemini"
         raw = reply.get("usageMetadata" if gemini else "usage")
         metrics = raw if isinstance(raw, dict) else {}
+        reported = price(metrics.get("cost"))
+        if reported is not None:
+            if (attempt := http_attempt.get()) is not None:
+                attempt.quota["provider_confirmed_zero_cost"] = reported == 0
+            if reported != 0:
+                self.blocked_until = float("inf")
+                raise ProviderError(ProviderErrorCode.UNAUTHORIZED)
 
         def metric(key: str) -> int | None:
             value = metrics.get(key)

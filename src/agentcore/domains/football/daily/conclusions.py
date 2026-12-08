@@ -10,18 +10,26 @@ from pydantic import Field, ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from agentcore.contracts import Contract
+from agentcore.contracts import Contract, Payload
 from agentcore.domains.football.daily.count_lifecycle import MIN_SHADOW, TITLES, Candidate
 from agentcore.domains.football.daily.math import GOAL_THRESHOLDS, Scores, goal_threshold, valid
+from agentcore.domains.football.research.events import (
+    Definition,
+    GoalForecast,
+    ModelIdentity,
+    Registry,
+)
 from agentcore.domains.football.research.store import ResearchRow
 
 if TYPE_CHECKING:
     from agentcore.domains.football.daily.service import DailyMatch
 
 type SelectionPolicy = Literal[
-    "calibrated-category-selection-v1", "calibrated-category-selection-v2"
+    "calibrated-category-selection-v1",
+    "calibrated-category-selection-v2",
+    "calibrated-category-selection-v3",
 ]
-POLICY: SelectionPolicy = "calibrated-category-selection-v2"
+POLICY: SelectionPolicy = "calibrated-category-selection-v3"
 MIN_HELD_OUT = 60
 MAX_CALIBRATION_ERROR = 0.15
 MIN_ADJUSTED_MARGIN = 0.08
@@ -74,6 +82,8 @@ class Assessment(Contract):
     text: str | None = None
     event: str | None = None
     probability: float | None = Field(default=None, ge=0, le=1)
+    identity: ModelIdentity | None = Field(default=None, exclude_if=lambda item: item is None)
+    definition: Definition | None = Field(default=None, exclude_if=lambda item: item is None)
 
 
 class Conclusion(Contract):
@@ -114,22 +124,25 @@ def recorded_event(match: DailyMatch) -> tuple[str, float] | None:
 
 
 class Validation:
-    def __init__(self, db: Session, cutoff: datetime) -> None:
-        entry = db.scalar(
-            select(ResearchRow)
-            .where(
-                ResearchRow.kind == "factor_challenger",
-                ResearchRow.created_at <= cutoff,
-                ResearchRow.data["metrics"]["joint_goals"]["result"]["reference"].is_not(None),
-            )
-            .order_by(ResearchRow.created_at.desc(), ResearchRow.key)
-            .limit(1)
+    def __init__(self, db: Session, cutoff: datetime, registry: Registry | None = None) -> None:
+        query = select(ResearchRow).where(
+            ResearchRow.kind == "factor_challenger",
+            ResearchRow.created_at <= cutoff,
+            ResearchRow.data["metrics"]["joint_goals"]["result"]["reference"].is_not(None),
         )
+        if registry:
+            query = query.where(
+                ResearchRow.data["metrics"]["event_provenance"]["registry"].astext
+                == registry.fingerprint()
+            )
+        entry = db.scalar(query.order_by(ResearchRow.created_at.desc(), ResearchRow.key).limit(1))
         bundle = entry.data.get("metrics") if entry else None
         metrics = bundle.get("joint_goals") if isinstance(bundle, dict) else None
         self.archive = metrics if isinstance(metrics, dict) else {}
+        self.provenance = bundle.get("event_provenance") if isinstance(bundle, dict) else None
         self.archive_key = entry.key if entry else None
         self.shadow: dict[str, tuple[Candidate, Scores, str]] = {}
+        self.goal_shadow: dict[str, Payload] = {}
         reports = db.scalars(
             select(ResearchRow)
             .where(
@@ -159,6 +172,8 @@ class Validation:
                         measured,
                         report.key,
                     )
+                    if isinstance(evidence := report.data.get("goal_evidence"), dict):
+                        self.goal_shadow[candidate] = evidence
 
     def archive_score(self, competition: str, event: str) -> tuple[Scores | None, str | None, bool]:
         for key, pooled in ((f"{competition}:{event}", False), (event, True)):
@@ -169,6 +184,59 @@ class Validation:
                 if measured.count >= MIN_HELD_OUT:
                     return measured, self.archive_key, pooled
         return None, None, False
+
+    def exact_score(
+        self,
+        competition: str,
+        event: str,
+        forecast: GoalForecast,
+    ) -> tuple[Scores | None, str | None, bool]:
+        proof = self.provenance
+        if forecast.status == "approved":
+            marker = f"count-candidate:joint_goals:all:{forecast.identity.artifact}"
+            passage = self.shadow.get(marker)
+            bound = self.goal_shadow.get(marker)
+            if (
+                passage
+                and bound
+                and bound.get("identity") == forecast.identity.model_dump(mode="json")
+            ):
+                if (
+                    bound.get("registry") == forecast.registry
+                    and bound.get("artifact") == forecast.artifact_record
+                    and bound.get("training_cutoff") == forecast.training_cutoff.isoformat()
+                    and bound.get("calibration") == forecast.calibration
+                ):
+                    scores = bound.get("events")
+                    entry = scores.get(event) if isinstance(scores, dict) else None
+                    leagues = bound.get("competitions")
+                    local = leagues.get(competition) if isinstance(leagues, dict) else None
+                    if (
+                        isinstance(entry, dict)
+                        and isinstance(local, dict)
+                        and event in local
+                        and entry.get("definition")
+                        == forecast.definitions[event].model_dump(mode="json")
+                    ):
+                        measured = Scores.model_validate(local[event])
+                        if measured.count >= MIN_HELD_OUT:
+                            return measured, passage[2], False
+            return None, None, False
+        if not isinstance(proof, dict) or forecast.status != "reference":
+            return None, None, False
+        definitions = proof.get("definitions")
+        calibration = proof.get("calibration")
+        if (
+            proof.get("reference") != forecast.identity.model_dump(mode="json")
+            or proof.get("registry") != forecast.registry
+            or not isinstance(definitions, dict)
+            or event not in forecast.definitions
+            or definitions.get(event) != forecast.definitions[event].model_dump(mode="json")
+            or not isinstance(calibration, dict)
+            or calibration.get("reference") != forecast.calibration
+        ):
+            return None, None, False
+        return self.archive_score(competition, event)
 
 
 def compare(
@@ -232,7 +300,19 @@ def select_conclusion(
 ) -> Conclusion:
     from agentcore.domains.football.daily.advanced import tail_probability
 
-    families = ("result", *GOAL_EVENTS, "both_score", *TITLES, "player_performance")
+    counts = tuple(
+        key
+        for key in TITLES
+        if policy == POLICY
+        or key
+        not in {
+            "home_shots",
+            "away_shots",
+            "home_shots_on_target",
+            "away_shots_on_target",
+        }
+    )
+    families = ("result", *GOAL_EVENTS, "both_score", *counts, "player_performance")
     if not match.probabilities:
         return Conclusion(
             policy=policy,
@@ -240,6 +320,11 @@ def select_conclusion(
             assessments=tuple(Assessment(family=family, status="withheld") for family in families),
         )
     reliability = min(1.0, min(match.snapshot.home_games, match.snapshot.away_games) / 8)
+    reference = challenger = None
+    if policy == POLICY and match.comparison:
+        reference = match.comparison.reference
+        candidate = match.comparison.challenger
+        challenger = candidate if candidate and candidate.status == "approved" else None
     groups = [
         ("result", "result", match.probabilities["result"], RESULT_TEXT, RESULT_CODES),
         (
@@ -250,31 +335,54 @@ def select_conclusion(
             BOTH_SCORE_CODES,
         ),
     ]
-    for family, (event, minimum, descriptions) in GOAL_EVENTS.items():
+    for family, (event, minimum, narratives) in GOAL_EVENTS.items():
         prefix = {"total_goals": "MS", "home_goals": "Ev sahibi", "away_goals": "Deplasman"}[family]
-        thresholds = GOAL_THRESHOLDS if family == "total_goals" and policy == POLICY else (minimum,)
+        thresholds = (
+            GOAL_THRESHOLDS
+            if family == "total_goals" and policy != "calibrated-category-selection-v1"
+            else (minimum,)
+        )
         for threshold in thresholds:
             groups.append(
                 (
                     family,
                     event if threshold == minimum else f"at_least_{threshold}_goals",
                     list(goal_threshold(match.probabilities[family], threshold)),
-                    descriptions,
+                    narratives,
                     threshold_codes(prefix, threshold),
                 )
             )
-    decisions = [
-        compare(
+    decisions = []
+    for family, event, probabilities, descriptions, codes in groups:
+        definition = None
+        measurements: tuple[Scores | None, str | None, bool]
+        forecast = None
+        if policy == POLICY:
+            measurements = (None, None, False)
+            for forecast in (challenger, reference):
+                if not forecast or event not in forecast.definitions:
+                    continue
+                definition = forecast.definitions[event]
+                probabilities = forecast.probabilities[event]
+                measurements = validation.exact_score(match.competition, event, forecast)
+                if measurements[0]:
+                    break
+        else:
+            measurements = validation.archive_score(match.competition, event)
+        decision = compare(
             family,
             probabilities,
             descriptions,
-            *validation.archive_score(match.competition, event),
+            *measurements,
             reliability,
-            codes if policy == POLICY else None,
+            codes if policy != "calibrated-category-selection-v1" else None,
         )
-        for family, event, probabilities, descriptions, codes in groups
-    ]
-    for category in (*TITLES, "player_performance"):
+        if forecast and definition:
+            decision = decision.model_copy(
+                update={"identity": forecast.identity, "definition": definition}
+            )
+        decisions.append(decision)
+    for category in (*counts, "player_performance"):
         active = [
             saved for saved in match.count_forecasts if saved.active and saved.category == category
         ]
@@ -291,7 +399,12 @@ def select_conclusion(
             continue
         for saved in active:
             record = validation.shadow.get(saved.candidate)
-            if not record or record[1].count < MIN_SHADOW:
+            if (
+                not record
+                or record[1].count < MIN_SHADOW
+                or record[0].category != category
+                or record[0].dispersion != saved.dispersion
+            ):
                 decisions.append(Assessment(family=category, status="uncalibrated"))
                 continue
             model, measured, basis = record
@@ -306,7 +419,9 @@ def select_conclusion(
                     basis,
                     False,
                     reliability,
-                    threshold_codes(name, model.threshold) if policy == POLICY else None,
+                    threshold_codes(name, model.threshold)
+                    if policy != "calibrated-category-selection-v1"
+                    else None,
                 )
             )
     best = max(

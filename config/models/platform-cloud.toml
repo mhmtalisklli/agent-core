@@ -2,7 +2,7 @@
 external_policy = "synthetic_only"
 
 [routes]
-cloud_evaluation = ["platform_nemotron"]
+cloud_evaluation = ["platform_nemotron", "platform_gemma", "platform_gemini_flash"]
 
 [[models]]
 id = "platform_nemotron"
@@ -15,3 +15,27 @@ capabilities = ["structured"]
 context_limit = 4096
 output_limit = 896
 timeout_seconds = 12
+
+[[models]]
+id = "platform_gemma"
+manufacturer = "Google"
+provider = "openrouter"
+model = "google/gemma-4-31b-it:free"
+revision = "unversioned"
+agents = ["cloud_evaluation"]
+capabilities = ["structured"]
+context_limit = 4096
+output_limit = 950
+timeout_seconds = 9
+
+[[models]]
+id = "platform_gemini_flash"
+manufacturer = "Google"
+provider = "gemini"
+model = "gemini-3.8-flash"
+revision = "unversioned"
+agents = ["cloud_evaluation"]
+capabilities = ["structured"]
+context_limit = 4096
+output_limit = 950
+timeout_seconds = 10

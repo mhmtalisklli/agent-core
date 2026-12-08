@@ -11,6 +11,12 @@ from agentcore.domains.football.daily.evidence import Finding
 from agentcore.domains.football.daily.math import GOAL_THRESHOLDS, expected_goals, goal_threshold
 from agentcore.domains.football.daily.math import categories as goal_categories
 from agentcore.domains.football.research.challenger import ResearchModels
+from agentcore.domains.football.research.events import (
+    REFERENCE,
+    FixtureComparison,
+    Registry,
+    goal_forecast,
+)
 from agentcore.domains.football.research.factor_engine import FactorVector
 from agentcore.domains.football.research.factor_models import MODEL_VERSION, TARGET_GROUP
 from agentcore.domains.football.research.features import Feature
@@ -258,7 +264,17 @@ def assess(
         category_types[name] = categories
     categories_out = {}
     home, away = rates(feature)
-    for category in dict.fromkeys((*GOAL_CATEGORIES, *TARGET_GROUP, "player_performance")):
+    count_targets = (
+        TARGET_GROUP
+        if research and research.registry is not None
+        else {
+            name: group
+            for name, group in TARGET_GROUP.items()
+            if name
+            not in {"home_shots", "away_shots", "home_shots_on_target", "away_shots_on_target"}
+        }
+    )
+    for category in dict.fromkeys((*GOAL_CATEGORIES, *count_targets, "player_performance")):
         fit = (
             research.models.get(category)
             if research and probabilities and kickoff and kickoff > vector.cutoff
@@ -285,7 +301,11 @@ def assess(
         categories_out[category] = CategoryReview(
             states=states,
             production_factor_inputs=PRODUCTION_INPUTS if production else (),
-            experiment_features=tuple(name for name in fit.names if name in measured)
+            experiment_features=tuple(
+                name
+                for name, weight in zip(fit.names, fit.weights, strict=True)
+                if name in measured and (research is None or research.registry is None or weight)
+            )
             if fit
             else (),
             experiment_missing_indicators=tuple(
@@ -298,7 +318,11 @@ def assess(
             research_mean=model,
             reference_mean=ref,
             dispersion=fit.dispersion if fit else 0.0,
-            model=MODEL_VERSION if fit else "daily-goal-grid-v1" if production else None,
+            model=research.version
+            if fit and research
+            else "daily-goal-grid-v1"
+            if production
+            else None,
             validation="research_preview"
             if fit
             else "production_baseline"
@@ -309,7 +333,9 @@ def assess(
     home_mean = categories_out["home_goals"].research_mean
     away_mean = categories_out["away_goals"].research_mean
     if home_mean is not None and away_mean is not None:
-        joint = goal_categories(grid(min(4.5, home_mean), min(4.5, away_mean)))
+        joint = goal_categories(
+            grid(min(4.5, home_mean), min(4.5, away_mean), research.rho if research else 0.0)
+        )
         for minimum in GOAL_THRESHOLDS:
             joint[f"at_least_{minimum}_goals"] = list(goal_threshold(joint["total_goals"], minimum))
         linked = [categories_out[name] for name in ("home_goals", "away_goals")]
@@ -322,7 +348,7 @@ def assess(
                 update={
                     "experiment_features": input_names,
                     "experiment_missing_indicators": missing_names,
-                    "model": MODEL_VERSION,
+                    "model": research.version if research else MODEL_VERSION,
                     "validation": "research_preview",
                 }
             )
@@ -358,4 +384,50 @@ def assess(
         dataset=research.dataset if research else None,
         joint_goals=joint,
         reconciled_means=coherent,
+    )
+
+
+def compare_fixture(
+    feature: Feature,
+    review: FixtureReview,
+    registry: Registry,
+    research: ResearchModels | None,
+    *,
+    shadow: bool,
+    approved: bool,
+) -> FixtureComparison:
+    reference = goal_forecast(REFERENCE, review.vector.cutoff, rates(feature), registry)
+    candidate = None
+    if (
+        research
+        and research.registry == registry
+        and research.data_cutoff
+        and research.data_cutoff <= research.trained_at <= review.vector.cutoff
+        and (
+            estimated := research.goal_rates(
+                review.vector.inputs(), feature.competition, reference.rates
+            )
+        )
+        is not None
+    ):
+        categories = {
+            key: item
+            for key, item in review.categories.items()
+            if key in {"home_goals", "away_goals"}
+        }
+        candidate = goal_forecast(
+            research.identity(),
+            research.data_cutoff,
+            estimated,
+            registry,
+            status="approved" if approved else "shadow" if shadow else "research",
+            artifact_record=f"factor-challenger:{research.dataset}",
+            rho=research.rho,
+            inputs={name: item.experiment_features for name, item in categories.items()},
+            missing={name: item.experiment_missing_indicators for name, item in categories.items()},
+        )
+    return FixtureComparison(
+        reference=reference,
+        challenger=candidate,
+        missing_challenger=None if candidate else "no_versioned_pre_match_goal_artifact",
     )

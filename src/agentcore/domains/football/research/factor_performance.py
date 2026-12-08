@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from agentcore.domains.football.contracts import Fixture
 from agentcore.domains.football.pitch_bulk import match_evidence_many
+from agentcore.domains.football.research.events import actual_goal_event
 from agentcore.domains.football.research.factor_engine import half_totals
 from agentcore.domains.football.research.features import label
 
@@ -45,6 +46,7 @@ def score_research(
     details = match_evidence_many(football, settled, now, fields=("stats",))
     counts: dict[str, list[tuple[int, float, float, float]]] = defaultdict(list)
     goals: dict[str, list[tuple[list[float], int]]] = defaultdict(list)
+    paired: dict[str, list[tuple[list[float], list[float], int]]] = defaultdict(list)
     waiting: Counter[str] = Counter()
     for (dataset, key), row in first.items():
         if key not in settled:
@@ -59,6 +61,18 @@ def score_research(
             truth[f"at_least_{minimum}_goals"] = int(sum(observed) >= minimum)
         for category, distribution in review.joint_goals.items():
             goals[f"{dataset}:{row.competition}:{category}"].append((distribution, truth[category]))
+        if row.comparison and row.comparison.challenger:
+            pair = row.comparison
+            candidate = pair.challenger
+            assert candidate is not None
+            for event, definition in candidate.definitions.items():
+                entry = (
+                    pair.reference.probabilities[event],
+                    candidate.probabilities[event],
+                    actual_goal_event(definition, *observed),
+                )
+                paired[f"{dataset}:all:{event}"].append(entry)
+                paired[f"{dataset}:{row.competition}:{event}"].append(entry)
         detail = details.get(key, {}).get("stats", {})
         if detail.get("phase") == "post_match" and detail.get("status") == "observed":
             truth.update(labels(detail.get("data"), competition=row.competition))
@@ -83,6 +97,17 @@ def score_research(
         "eligible_fixture_models": len(first),
         "unsettled_by_dataset": dict(waiting),
         "goal_scores": {key: score(rows).model_dump(mode="json") for key, rows in goals.items()},
+        "paired_goals": {
+            key: {
+                "reference": score([(ref, outcome) for ref, _, outcome in rows]).model_dump(
+                    mode="json"
+                ),
+                "multi_factor": score([(fit, outcome) for _, fit, outcome in rows]).model_dump(
+                    mode="json"
+                ),
+            }
+            for key, rows in paired.items()
+        },
         "count_scores": {
             key: {
                 "count": len(rows),
