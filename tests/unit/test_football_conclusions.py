@@ -82,18 +82,26 @@ def test_research_requires_real_citations_and_rejects_unfounded_numeric_effects(
 
 
 def test_diagnostic_binds_the_requested_category_and_deterministic_evidence():
-    case = Case(8, "corners", (Fact({"categories": ["corners"]}),))
-    claim = {
-        "condition": "kanat kullanımı artarsa",
-        "effect": "korner sayısı yükselebilir",
-        "alternative_condition": "rakip alanı daraltırsa",
-        "alternative_effect": "ceza alanına girişler azalabilir",
-        "test": "opponent_strength",
-    }
+    case = Case(
+        8,
+        "corners",
+        (
+            Fact(
+                {
+                    "categories": ["corners"],
+                    "tests": {"opponent_strength": {}, "prior_effort": {}},
+                }
+            ),
+        ),
+    )
+    claim = {"test": "opponent_strength", "alternative_test": "prior_effort"}
     result = diagnostic(claim, case).findings[0]
     assert (result.item, result.target, result.evidence) == (8, "corners", [1])
+    assert (result.test, result.alternative_test) == ("opponent_strength", "prior_effort")
     with pytest.raises(ValueError):
-        diagnostic(claim | {"effect": "4 korner olur"}, case)
+        diagnostic(claim | {"effect": "Transfers increase corners"}, case)
+    with pytest.raises(ValueError):
+        diagnostic(claim | {"test": "minutes"}, case)
 
 
 def test_match_event_codes_use_the_correct_saved_probability_and_goal_boundary():

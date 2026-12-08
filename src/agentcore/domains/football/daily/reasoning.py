@@ -82,6 +82,7 @@ class Hypothesis(Contract):
     alternative: str = Field(min_length=16, max_length=180)
     target: str
     test: str
+    alternative_test: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class Analysis(Contract):
@@ -216,12 +217,12 @@ def schema() -> Payload:
     }
 
 
-def diagnostic_schema() -> Payload:
+def diagnostic_schema(case: Case) -> Payload:
+    catalog = case.facts[0].evidence.get("tests")
+    choices = list[JsonValue](catalog) if isinstance(catalog, dict) else list[JsonValue](TOPICS)
     properties: Payload = {
-        name: {"type": "string"}
-        for name in ("condition", "effect", "alternative_condition", "alternative_effect")
+        name: {"type": "string", "enum": choices} for name in ("test", "alternative_test")
     }
-    properties["test"] = {"type": "string", "enum": list[JsonValue](TOPICS)}
     return {
         "type": "object",
         "properties": properties,
@@ -231,32 +232,40 @@ def diagnostic_schema() -> Payload:
 
 
 def diagnostic(payload: Payload, case: Case) -> Analysis:
-    texts: list[str] = []
-    for condition, effect in (
-        ("condition", "effect"),
-        ("alternative_condition", "alternative_effect"),
-    ):
-        premise, conclusion = payload.get(condition), payload.get(effect)
-        if not isinstance(premise, str) or not isinstance(conclusion, str):
-            raise ValueError("A diagnostic requires both conditional clauses")
-        texts.append(f"Eğer {premise.strip()}, {conclusion.strip().rstrip('.')}.")
-    categories = case.facts[0].evidence.get("categories")
+    fact = case.facts[0].evidence
+    categories = fact.get("categories")
+    catalog = fact.get("tests")
+    available = catalog.keys() if isinstance(catalog, dict) else TOPICS.keys()
     if not isinstance(categories, list) or len(categories) != 1:
         raise ValueError("A diagnostic requires one local target")
-    return validate(
-        {
-            "findings": [
-                {
-                    "item": case.item,
-                    "evidence": [1],
-                    "interpretation": texts[0],
-                    "alternative": texts[1],
-                    "target": categories[0],
-                    "test": payload.get("test"),
-                }
-            ]
-        },
-        [case],
+    first, second, target = payload.get("test"), payload.get("alternative_test"), categories[0]
+    if (
+        set(payload) != {"test", "alternative_test"}
+        or not isinstance(first, str)
+        or not isinstance(second, str)
+        or first == second
+        or first not in available
+        or second not in available
+        or first not in TOPICS
+        or second not in TOPICS
+        or not isinstance(target, str)
+        or target not in TARGETS
+    ):
+        raise ValueError(
+            "A diagnostic must select two distinct experiments from the supplied catalog"
+        )
+    return Analysis(
+        findings=[
+            Hypothesis(
+                item=case.item,
+                evidence=[1],
+                target=target,
+                test=first,
+                alternative_test=second,
+                interpretation=f"Önerilen deney · {TOPICS[first]}",
+                alternative=f"İkinci deney · {TOPICS[second]}",
+            )
+        ]
     )
 
 
@@ -276,6 +285,7 @@ def validate(payload: Payload, cases: Sequence[Case]) -> Analysis:
             or item.target not in TARGETS
             or (isinstance(targets, list) and item.target not in targets)
             or item.test not in TOPICS
+            or item.alternative_test is not None
             or item.interpretation == item.alternative
             or UNSUPPORTED_TEXT.search(item.interpretation + " " + item.alternative)
             or any(
@@ -321,12 +331,20 @@ def experiment_support(
         category = counts.get(item.target, {}) if isinstance(counts, dict) else {}
         effects = category.get("relationships", {}) if isinstance(category, dict) else {}
         test = effects.get(TOPICS[item.test]) if isinstance(effects, dict) else None
-        result[str(item.item)] = {
+        proof: Payload = {
             "test": TOPICS[item.test],
             "target": item.target,
             "comparison_record": record.key if record else None,
             "held_out": test if isinstance(test, dict) else {"status": "unsupported"},
         }
+        if item.alternative_test:
+            second = TOPICS[item.alternative_test]
+            alternative = effects.get(second) if isinstance(effects, dict) else None
+            proof["alternative_test"] = second
+            proof["alternative_held_out"] = (
+                alternative if isinstance(alternative, dict) else {"status": "unsupported"}
+            )
+        result[str(item.item)] = proof
     return result
 
 
@@ -365,10 +383,10 @@ async def study_batch(
     if background:
         instructions = (
             PURPOSE[role]
-            + " Use only the supplied application gates. Write short Turkish clauses. "
-            "Conditions should end with -sa or -se. Effects should end with -abilir or -ebilir. "
-            "Do not include 'Eğer', numbers or punctuation in these four fields. "
-            "Choose the closest historical test from the schema."
+            + " Rank two distinct experiments using the supplied category, research question, "
+            "application gates and test catalog. Prioritize a measured test that addresses the "
+            "question. Select an alternative that could challenge the interpretation. "
+            "Return only the selected test keys; the local evaluator checks the findings."
         )
     try:
         async with asyncio.timeout(26 if public else 31):
@@ -377,14 +395,14 @@ async def study_batch(
                 ProviderRequest(
                     model="",
                     model_version="",
-                    prompt_version=f"football-study-{role}-v{'3' if background else '2'}",
+                    prompt_version=f"football-study-{role}-v{'4' if background else '2'}",
                     correlation_id=correlation,
                     context_limit=3800,
-                    output_limit=512 if background else 950 if public else 448,
+                    output_limit=384 if background else 950 if public else 448,
                     data_class=DataClass.PUBLIC if public else DataClass.INTERNAL,
                     public_sharing_approved=public,
                     budget_class="background_research" if background else "scheduled_research",
-                    schema_=diagnostic_schema() if background else schema(),
+                    schema_=diagnostic_schema(cases[0]) if background else schema(),
                     messages=(
                         ChatMessage(
                             role="system",
@@ -407,7 +425,9 @@ async def study_batch(
         status = "timeout"
     result: Payload = {
         "role": role,
-        "validation": "conditional_hypotheses_v2",
+        "validation": "registered_experiment_pair_v1"
+        if background
+        else "conditional_hypotheses_v2",
         "status": status,
         "cutoff": cutoff.isoformat(),
         "public": public,

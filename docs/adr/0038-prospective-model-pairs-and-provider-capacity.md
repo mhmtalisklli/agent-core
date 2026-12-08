@@ -33,5 +33,7 @@ records. Research yields near the morning workflow and leaves a proportion of
 known shared quota for owner requests and scheduled research. Independent
 review uses a different provider. Quota checks and provider responses drive
 automatic fallback and retry. Only approved public evidence and validation
-methodology can go to the external providers. Their responses propose testable
-hypotheses without changing numerical forecasts or model activation.
+methodology can go to the external providers. Background research ranks
+registered experiments and stores their exact local measurements and data
+gaps, without attaching generated claims to unrelated tests. Provider output
+cannot change numerical forecasts or model activation.

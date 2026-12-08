@@ -9,7 +9,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from agentcore.contracts import Payload
-from agentcore.domains.football.daily.reasoning import Case, Fact, Role, study_batch
+from agentcore.domains.football.daily.reasoning import TOPICS, Case, Fact, Role, study_batch
 from agentcore.domains.football.research.service import Research
 from agentcore.domains.football.research.store import ResearchRow, ResearchStore
 from agentcore.providers.quota import moment
@@ -55,9 +55,18 @@ def enqueue(db: Session, archive: Payload, now: datetime) -> None:
                 if isinstance(reason, str)
             }
         )
+        relationships = target.get("relationships")
+        tests: Payload = {}
+        for test, relation in TOPICS.items():
+            observed = relationships.get(relation) if isinstance(relationships, dict) else None
+            tests[test] = {
+                "relationship": relation,
+                "measured": isinstance(observed, dict)
+                and observed.get("status") == "evaluated_exploratory",
+            }
         ResearchStore.put(
             db,
-            f"football-research-job:{signature}:{name}",
+            f"football-research-job:v2:{signature}:{name}",
             KIND,
             {
                 "state": "pending",
@@ -71,6 +80,7 @@ def enqueue(db: Session, archive: Payload, now: datetime) -> None:
                     "categories": [category],
                     "question": question,
                     "application_gates": list[JsonValue](reasons),
+                    "tests": tests,
                     "verification": "chronological holdout, league transfer and count baseline",
                 },
             },
