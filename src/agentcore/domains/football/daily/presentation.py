@@ -6,11 +6,9 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
-from agentcore.domains.football.daily.conclusions import (
-    RESULT_CODES,
-    recorded_event,
-    threshold_codes,
-)
+from agentcore.domains.football.daily.count_lifecycle import TITLES
+from agentcore.domains.football.daily.math import expected_goals, valid
+from agentcore.domains.football.daily.research_output import expected_counts, goal_output
 from agentcore.domains.football.daily.scenarios import render_scenarios
 
 if TYPE_CHECKING:
@@ -25,6 +23,40 @@ def decimal(value: float, places: int = 2) -> str:
 
 def percent(value: float) -> str:
     return f"%{decimal(value * 100, 1)}"
+
+
+def football_result(match: DailyMatch) -> str:
+    output = goal_output(match)
+    if output is None:
+        reasons = {
+            "preparation_unverified": "maç verisinin hazırlığı doğrulanamadı",
+            "conflicting_model_evidence": "model girdilerindeki kaynaklar çelişiyor",
+            "late_run": "maç başlangıcından önce kayıt oluşturulamadı",
+            "insufficient_history": "maç geçmişi yetersiz",
+            "cup_regulation_unreviewed": "bu organizasyon aşamasının kuralları doğrulanmadı",
+            "kickoff_unverified": "başlama saati doğrulanamadı",
+        }
+        reason = reasons.get(
+            match.abstention or "", "kullanılabilir maç sonucu dağılımı kaydedilmedi"
+        )
+        return f"Maç sonucu dağılımı yok. Nedeni {reason}."
+    label = {
+        "reference": "Referans",
+        "research": "Deneysel",
+        "shadow": "Deneysel izleme",
+        "approved": "Doğrulanmış model",
+    }[output.status]
+    win, draw, away = output.probabilities["result"]
+    finding = f"{label} · Ev {percent(win)} · Beraberlik {percent(draw)} · Dep. {percent(away)}"
+    home_goals, away_goals = (
+        output.probabilities.get(key, []) for key in ("home_goals", "away_goals")
+    )
+    if valid(home_goals) and valid(away_goals):
+        home_mean, away_mean = map(expected_goals, (home_goals, away_goals))
+        finding += f" · Beklenen gol {decimal(home_mean)}–{decimal(away_mean)}"
+    if max(win, draw, away) < 0.5:
+        finding += " · Sonuç olasılıkları bölünmüş"
+    return finding
 
 
 def context_line(match: DailyMatch) -> str:
@@ -134,42 +166,15 @@ def render(
             else "saat doğrulanamadı"
         )
         lines.extend(("", f"{home} – {away} · {league} · {kickoff}"))
-        candidate = match.comparison.challenger if match.comparison else None
-        p = (
-            (candidate.probabilities if candidate else {})
-            if run.evidence_version >= 8
-            else match.probabilities
-        )
-        if p:
-            win, draw, loss = p["result"]
-            expected = [
-                sum(i * value for i, value in enumerate(p[key]))
-                for key in ("home_goals", "away_goals")
-            ]
-            goals = "–".join(decimal(value) for value in expected)
-            heading = "Deneysel · " if run.evidence_version >= 8 else ""
-            lines.append(
-                f"{heading}Ev {percent(win)} · Beraberlik {percent(draw)} · Dep. {percent(loss)}"
-                f" · Beklenen gol {goals}"
-            )
-            if run.evidence_version >= 8 and match.probabilities:
-                a, b, c = match.probabilities["result"]
-                lines.append(
-                    f"Referans · Ev {percent(a)} · Beraberlik {percent(b)} · Dep. {percent(c)}"
-                )
+        lines.append(football_result(match))
+        if goal_output(match):
             lines.append(context_line(match))
-        else:
-            reasons = {
-                "preparation_unverified": "veri hazırlığı doğrulanamadı",
-                "conflicting_model_evidence": "model girdilerinde çözülmemiş kaynak çelişkisi var",
-                "late_run": "maç başlangıcından önce kayıt oluşturulamadı",
-                "insufficient_history": "maç geçmişi yetersiz",
-                "cup_regulation_unreviewed": "organizasyon aşaması için yöntem doğrulanmadı",
-            }
-            reason = reasons.get(match.abstention or "", "başlama bilgisi doğrulanamadı")
-            if run.evidence_version >= 8 and match.abstention is None:
-                reason = "maç öncesi çok faktörlü model kaydı yok"
-            lines.append(f"Olasılık yayımlanmadı: {reason}.")
+        counts = expected_counts(match)
+        estimates = [
+            f"{title} {decimal(counts[key])}" for key, title in TITLES.items() if key in counts
+        ]
+        if estimates:
+            lines.append("Araştırma ortalamaları · " + " · ".join(estimates))
         if match.contributions:
             by_field = {
                 fact.factor: fact.value for fact in match.factors if fact.status == "verified"
@@ -219,8 +224,7 @@ def render(
         lines.extend(
             (
                 "",
-                "İlk satırdaki olasılıklar deneysel araştırmaya aittir. "
-                "Maç sonrası bağımsız performans takibi sürüyor.",
+                "Model durumu her maçta gösterilir. Maç sonrası performans ayrıca izlenir.",
             )
         )
         return lines
@@ -233,10 +237,6 @@ def render(
             " Denetim, kayıt ve hesap kontrollerinin geçtiğini gösterir.",
         )
     )
-    if any(row.probabilities for row in run.rows) and all(
-        max(row.probabilities["result"]) < 0.5 for row in run.rows if row.probabilities
-    ):
-        lines.append("Hiçbir maçta tek bir sonuç %50’ye ulaşmıyor.")
     return lines
 
 
@@ -265,25 +265,21 @@ def digest(run: DailyRun) -> str:
         local = match.kickoff.astimezone(ISTANBUL) if match.kickoff else None
         day = local.date() if local else run.day
         clock = local.strftime("%H:%M") if local else "saat belirsiz"
-        finding = "Veri güvenilir bir sonuç için yeterli değil."
-        if match.fixture not in run.audit and run.evidence_version >= 8:
-            candidate = match.comparison.challenger if match.comparison else None
-            if candidate:
-                chances = candidate.probabilities["result"]
-                index = max(range(len(chances)), key=chances.__getitem__)
-                finding = f"Deneysel · {RESULT_CODES[index]} {percent(chances[index])}"
-                goal_line = candidate.probabilities.get("at_least_3_goals")
-                if goal_line and len(goal_line) == 2:
-                    side = int(goal_line[1] >= goal_line[0])
-                    goal_event = threshold_codes("MS", 3)[side]
-                    finding += f" · {goal_event} {percent(goal_line[side])}"
-                if chances[index] < 0.50:
-                    finding += " · maç sonucu belirsiz"
-            elif match.kickoff is not None:
-                finding = "Deneysel tahmin için kanıt yetersiz."
-        elif match.fixture not in run.audit and (event := recorded_event(match)):
-            finding = f"{event[0]} · Model olasılığı {percent(event[1])}"
-        elif match.kickoff is None:
-            finding = "Başlama saati doğrulanamadı."
+        if match.fixture in run.audit:
+            finding = "Maç önü kaydı denetimden geçmedi."
+        else:
+            finding = football_result(match)
+            counts = expected_counts(match)
+            additions = [
+                f"{title} {decimal(counts[key])}"
+                for key, title in (
+                    ("corners", "Korner"),
+                    ("yellow_cards", "Sarı kart"),
+                    ("red_cards", "Kırmızı kart"),
+                )
+                if key in counts
+            ]
+            if additions:
+                finding += " · Araştırma ortalamaları " + " · ".join(additions)
         lines.append(f"{day:%d.%m.%Y} | {clock} | {home} – {away} | {finding}")
     return "\n".join(lines)

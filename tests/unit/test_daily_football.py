@@ -105,11 +105,11 @@ def test_audit_recomputes_and_rejects_late_or_manipulated_outputs():
     assert all(hidden not in message for hidden in ("12 gol", "24 gol", "eng_pl", item.model))
     concise = digest(run)
     assert "A – B" in concise
-    assert "Veri güvenilir bir sonuç için yeterli değil." in concise
+    assert "Referans · Ev" in concise and "Beraberlik" in concise
     assert "İlk 11" not in concise and "Gol beklentisi" not in concise
     assert "Poisson" not in concise
     assert "07.12.2026 | 11:00 | A – B |" in concise
-    assert "%" not in concise and "En az 3 gol" not in concise
+    assert "%" in concise and "En az 3 gol" not in concise
     assert concise.count("\n") < message.count("\n")
     assert audit(item, start, end, start) == []
     assert "late_or_unverified_kickoff" in audit(item, start, end, end)

@@ -101,6 +101,7 @@ test('football shows saved probabilities, category evidence and the original res
   const result = todayMatch.getByLabel('Kayıtlı maç sonucu olasılıkları')
   for (const probability of recent!.probabilities!) await expect(result).toContainText(`%${percent.format(probability * 100)}`)
   if (recent!.both_score !== null && recent!.both_score !== undefined) await expect(todayMatch).toContainText('Karşılıklı gol')
+  await expect(todayMatch).not.toContainText('Güvenilir bir sonuç seçmek için kanıt yetersiz')
   await todayMatch.getByRole('link', { name: match(recent!) }).click()
   const detail = page.getByRole('dialog')
   await expect(detail).toContainText('Tahminde kullanılan son veri zamanı')
@@ -115,6 +116,19 @@ test('football shows saved probabilities, category evidence and the original res
   const corners = detail.locator('.forecast-section').filter({ has: page.locator('summary', { hasText: 'Kornerler' }) })
   await corners.locator('summary').first().click()
   await expect(corners.locator('.forecast-section-body')).toBeVisible()
+  const cornerResult = corners.locator('[data-target="corners"]')
+  if (await cornerResult.count()) {
+    await expect(cornerResult).toContainText('Beklenen değer')
+    await expect(cornerResult).toContainText('dağılım aralığı')
+    await expect(cornerResult).toContainText('Kayıtlı ortalama ve dağılım parametrelerinden')
+    await expect(cornerResult.getByRole('columnheader', { name: 'Model olasılığı' }).first()).toBeVisible()
+  }
+  const cards = detail.locator('.forecast-section').filter({ has: page.locator('summary', { hasText: 'Kartlar' }) })
+  await cards.locator('summary').first().click()
+  for (const type of ['yellow_cards', 'red_cards']) {
+    const cardResult = cards.locator(`[data-target="${type}"]`)
+    if (await cardResult.count()) await expect(cardResult.getByRole('table').first()).toBeVisible()
+  }
   await expect(detail.getByRole('heading', { name: 'Kaynak ve gözlenen istatistikler' })).toHaveCount(0)
   await detail.getByText('Teknik kanıtlar ve kaynaklar', { exact: true }).click()
   await expect(detail.getByRole('heading', { name: 'Kaynak ve gözlenen istatistikler' })).toBeVisible()

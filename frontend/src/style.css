@@ -239,6 +239,16 @@ th.numeric, td.numeric { text-align: right; font-variant-numeric: tabular-nums; 
 .forecast-section-body { border-top: 1px solid var(--line); }
 .distribution-block + .distribution-block { border-top: 1px solid var(--line); }
 .distribution-block h3 { font-size: 12px; margin: 10px 14px 7px; font-weight: 650; }
+.research-target h3 { font-size: 14px; }
+.target-summary { display: flex; flex-wrap: wrap; gap: 5px 14px; align-items: baseline; margin: 8px 14px; }
+.target-summary strong { color: var(--text); font-size: 15px; }
+.target-summary span, .distribution-caption { font-size: 11px; color: var(--quiet); }
+.model-profile { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px 11px; margin: 9px 13px; padding: 8px 10px; background: var(--soft); border-radius: 6px; font-size: 11px; color: var(--quiet); overflow-wrap: anywhere; }
+.model-profile > div:first-child { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.model-validation { grid-column: 1 / -1; border-top: 1px solid var(--line); padding-top: 5px; }
+.model-validation small { display: block; margin-top: 2px; }
+.distribution-caption { display: block; margin: 7px 14px; }
+.target-comparator { padding-top: 2px; }
 .football-probability { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; }
 .football-probability meter { width: clamp(24px, 7vw, 75px); height: 7px; }
 .football-probability meter::-webkit-meter-bar { border: 0; background: var(--soft); }

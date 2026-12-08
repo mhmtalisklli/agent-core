@@ -191,9 +191,11 @@ def test_digest_pages_include_every_fixture_without_probabilities():
             fixture=str(i),
             kickoff=AT + timedelta(minutes=i),
             opposition=(f"Home {i}", f"Away {i}"),
-            conclusion=SimpleNamespace(
-                selected="corners", event="Toplam korner 9,5 Üst", probability=0.72
-            ),
+            comparison=None,
+            factor_review=None,
+            probabilities={},
+            abstention=None,
+            count_forecasts=[SimpleNamespace(category="corners", mean=9.5)],
         )
         for i in range(72)
     ]
@@ -206,6 +208,6 @@ def test_digest_pages_include_every_fixture_without_probabilities():
     assert sum(len(page.splitlines()) for page in pages) == 72
     assert len(set(output.splitlines())) == 72
     assert "Home 71" in pages[-1]
-    assert output.count("Toplam korner 9,5 Üst · Model olasılığı %72,0") == 71
-    assert "Home 4 – Away 4 | Veri güvenilir bir sonuç için yeterli değil." in output
+    assert output.count("Araştırma ortalamaları Korner 9,50") == 71
+    assert "Home 4 – Away 4 | Maç önü kaydı denetimden geçmedi." in output
     assert "Gol beklentisi" not in output

@@ -111,13 +111,25 @@ def test_primary_digest_uses_the_recorded_experiment_with_its_label():
         kickoff=now,
         opposition=("Home", "Away"),
         fixture="synthetic",
-        comparison=SimpleNamespace(challenger=selected),
+        comparison=SimpleNamespace(challenger=selected, reference=None),
+        factor_review=SimpleNamespace(
+            joint_goals={},
+            categories={
+                "corners": SimpleNamespace(research_mean=9.4),
+                "yellow_cards": SimpleNamespace(research_mean=3.5),
+                "red_cards": SimpleNamespace(research_mean=0.0),
+            },
+        ),
+        count_forecasts=[],
+        probabilities={"result": [0.99, 0.005, 0.005]},
         conclusion=SimpleNamespace(selected="result", event="MS1", probability=0.99),
     )
     run = SimpleNamespace(day=now.date(), rows=[match], audit={}, evidence_version=8)
     probability = f"{100 * selected.probabilities['result'][2]:.1f}".replace(".", ",")
-    assert f"Deneysel · MS2 %{probability}" in digest(run)
-    assert "MS 2,5" in digest(run)
+    message = digest(run)
+    assert f"Dep. %{probability}" in message and "Deneysel" in message
+    assert "Korner 9,40 · Sarı kart 3,50 · Kırmızı kart 0,00" in message
+    assert "MS1" not in message and "%99" not in message
 
 
 def test_discovered_interaction_preserves_source_scope_and_earliest_safe_cutoff():

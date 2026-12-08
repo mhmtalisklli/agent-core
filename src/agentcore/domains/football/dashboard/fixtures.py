@@ -16,6 +16,7 @@ from agentcore.domains.football.dashboard.forecasts import (
     evaluate_result,
     goal_mean,
 )
+from agentcore.domains.football.dashboard.research_results import Measurements, ResultReader
 from agentcore.domains.football.repositories import ObservationRow
 from agentcore.domains.football.research.features import label
 from agentcore.domains.football.research.store import ResearchRow
@@ -84,8 +85,10 @@ GRID = f"""
           AND (CAST(:model AS text) IS NULL OR :model='reference' OR
             :model=COALESCE(match->'comparison'->'challenger'->'identity'->>'version',match->>'model')
                OR :model=match->'comparison'->'reference'->'identity'->>'version'
+               OR :model=match->'factor_review'->'categories'->'result'->>'model'
                OR :model = 'factor-challenger:' ||
-                   (match->'comparison'->'challenger'->'identity'->>'artifact'))
+                   COALESCE(match->'comparison'->'challenger'->'identity'->>'artifact',
+                            match->'factor_review'->>'dataset'))
           AND (CAST(:category AS text) IS NULL OR
               jsonb_typeof(match->'factor_review'->'categories'->CAST(:category AS text)
                            ->'research_mean')='number'
@@ -114,16 +117,31 @@ GRID = f"""
           s.mode AS mode, s.audited AS audited, COALESCE(o.fact->>'forecast', originals.key) AS
               original_record,
           o.fact->'score' AS settled_score, o.fact->'half_time' AS settled_half,
-          COALESCE(s.match->'comparison'->'challenger'->'identity'->>'version', s.match->>'model')
-              AS model,
+          COALESCE(s.match->'comparison'->'challenger'->'identity'->>'version',
+               CASE WHEN o.fact IS NULL AND
+                   jsonb_typeof(s.match->'factor_review'->'joint_goals'->'result')='array'
+                   THEN s.match->'factor_review'->'categories'->'result'->>'model' END,
+               s.match->>'model') AS model,
           CASE WHEN s.match->'comparison'->'challenger'->'identity'->>'artifact' IS NOT NULL
                THEN 'factor-challenger:' ||
                    (s.match->'comparison'->'challenger'->'identity'->>'artifact') END AS artifact,
           COALESCE(s.match->'comparison'->'challenger'->'probabilities',
+                   CASE WHEN o.fact IS NULL AND
+                       jsonb_typeof(s.match->'factor_review'->'joint_goals'->'result')='array'
+                       THEN s.match->'factor_review'->'joint_goals' END,
                    s.match->'comparison'->'reference'->'probabilities',
                    s.match->'probabilities') AS stored_probabilities,
           COALESCE(s.match->'comparison'->'challenger'->>'status',
+                   CASE WHEN o.fact IS NULL AND
+                       jsonb_typeof(s.match->'factor_review'->'joint_goals'->'result')='array'
+                       THEN 'research' END,
                    s.match->'comparison'->'reference'->>'status', 'reference') AS model_status,
+          jsonb_strip_nulls(jsonb_build_object(
+              'corners', s.match->'factor_review'->'categories'->'corners'->'research_mean',
+              'yellow_cards', s.match->'factor_review'->'categories'->'yellow_cards'
+                   ->'research_mean',
+              'red_cards', s.match->'factor_review'->'categories'->'red_cards'->'research_mean'
+          )) AS count_preview,
           s.match->>'abstention' AS abstention,
           s.match->'conclusion'->>'text' AS conclusion_text,
           s.match->'conclusion'->'probability' AS conclusion_probability,
@@ -280,7 +298,7 @@ class Fixtures:
                     stored_probabilities->'home_goals' AS home_goals,
                     stored_probabilities->'away_goals' AS away_goals,
                     stored_probabilities->'both_score'->1 AS both_score,
-                    evaluation, completeness, model_status, abstention,
+                    evaluation, completeness, model_status, abstention, count_preview,
                     conclusion_text, conclusion_probability, conclusion_reason,
                     count(*) OVER () AS total
                 FROM cards {MATCH_FILTER}
@@ -317,6 +335,26 @@ class Fixtures:
             "size": opts.size,
             "competitions": self.competitions,
         }
+
+    def research(self, fixture: str, record: str) -> Measurements:
+        with self.store.snapshot() as db:
+            saved = db.get(ResearchRow, record)
+            if saved is None or saved.kind not in {"daily_football", "daily_prospective_test"}:
+                raise NotFound("Research record not found")
+            run = DailyRun.model_validate(saved.data)
+            match = next(
+                (
+                    item
+                    for item in run.rows
+                    if item.fixture == fixture and item.competition in self.scope
+                ),
+                None,
+            )
+            if match is None or (
+                not match.abstention and (not match.kickoff or run.created_at >= match.kickoff)
+            ):
+                raise NotFound("Pre-match research record not found")
+            return ResultReader(db, match, run.start).read()
 
     def detail(self, key: str) -> dict[str, Any]:
         now = datetime.now(UTC)

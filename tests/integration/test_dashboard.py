@@ -307,6 +307,15 @@ def test_dashboard_preserves_the_settled_forecast_and_exposes_its_distributions(
             assert detail["original"]["record"] == detail["display_record"] == original
             assert detail["settled"]["forecast"] == original
             assert [entry["record"] for entry in detail["snapshots"]] == [original, later]
+            measurements = (
+                client.get(f"{endpoint}/{key}/research/{original}").raise_for_status().json()
+            )
+            result = next(item for item in measurements["outputs"] if item["event"] == "result")
+            assert result["probabilities"] == row["probabilities"]
+            assert result["lane"] == ("adaptive" if paired else "reference")
+            assert result["history"]["reason"] == "no_bound_artifact"
+            assert measurements["missing"]["corners"] == "not_in_original_snapshot"
+            assert client.get(f"{endpoint}/wrong-fixture/research/{original}").status_code == 404
             entries = {entry["event"]: entry for entry in detail["evaluations"]}
             assert entries["result"]["actual"] == 2
             assert entries["result"]["reference"]["loss"] == pytest.approx(

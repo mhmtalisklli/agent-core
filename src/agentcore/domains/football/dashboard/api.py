@@ -1,6 +1,6 @@
 from typing import Annotated, Any
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Path, Query
 from sqlalchemy import Select, String, literal, select
 
 from agentcore.dashboard.api import ROOT
@@ -10,6 +10,7 @@ from agentcore.domains.football.dashboard.coverage import Coverage
 from agentcore.domains.football.dashboard.fixtures import FixtureQuery, Fixtures
 from agentcore.domains.football.dashboard.performance import Performance, PerformanceQuery
 from agentcore.domains.football.dashboard.research import DiscoveryQuery, FactorQuery, ResearchView
+from agentcore.domains.football.dashboard.research_results import Measurements
 from agentcore.domains.football.repositories import FootballRepository
 from agentcore.domains.football.research.store import ResearchRow
 from agentcore.domains.football.services import FootballService
@@ -96,6 +97,12 @@ class FootballDashboard:
         @app.get(f"{root}/fixtures/{{key}}")
         def fixture(key: str) -> dict[str, Any]:
             return self.fixtures.detail(key)
+
+        @app.get(f"{root}/fixtures/{{key}}/research/{{record}}")
+        def fixture_research(
+            key: str, record: Annotated[str, Path(min_length=1, max_length=160)]
+        ) -> Measurements:
+            return self.fixtures.research(key, record)
 
         @app.get(f"{root}/performance")
         def performance(opts: Annotated[PerformanceQuery, Query()]) -> dict[str, Any]:

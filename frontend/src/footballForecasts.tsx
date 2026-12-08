@@ -69,6 +69,9 @@ export function FixtureForecast({ row }: { row: RecordData }) {
   if (!row.record) return <span className="muted-text">Tahmin kaydı yok</span>
   const values = Array.isArray(row.probabilities) ? row.probabilities : []
   const expected = numeric(row.expected_home_goals) !== undefined && numeric(row.expected_away_goals) !== undefined
+  const counts = object(row.count_preview)
+  const highlights = [ ['corners', 'Korner'], ['yellow_cards', 'Sarı kart'], ['red_cards', 'Kırmızı kart'] ]
+    .filter(([key]) => numeric(counts[key]) !== undefined)
   return <div className="fixture-forecast">
     {values.length === 3 && <div className="fixture-chances" aria-label="Kayıtlı maç sonucu olasılıkları">
       {outcomes.map((name, index) => <span key={name}>{name} <b>{recordedChance(values[index])}</b></span>)}
@@ -77,10 +80,13 @@ export function FixtureForecast({ row }: { row: RecordData }) {
       {expected && <span>Beklenen gol <b>{num(row.expected_home_goals, 2)} – {num(row.expected_away_goals, 2)}</b></span>}
       {numeric(row.both_score) !== undefined && <span>Karşılıklı gol <b>{recordedChance(row.both_score)}</b></span>}
     </div>}
-    {row.conclusion_text ? <span className="fixture-finding">{string(row.conclusion_text)} {numeric(row.conclusion_probability) !== undefined && recordedChance(row.conclusion_probability)}</span>
-      : row.abstention ? <span className="fixture-finding">Model tahmin vermedi</span>
-      : row.conclusion_reason === 'no_category_meets_reliability' && <span className="fixture-finding">Güvenilir bir sonuç seçmek için kanıt yetersiz</span>}
-    <div className="fixture-model"><ModelStatus value={row.model_status} /><span title={dateTime(row.researched_at, 'precise')}>{string(row.model)}</span></div>
+    {highlights.length > 0 && <div className="fixture-forecast-summary" aria-label="Deneysel korner ve kart ortalamaları">
+      {highlights.map(([key, title]) => <span key={key}>{title} <b>{num(counts[key], 2)}</b></span>)}
+    </div>}
+    {!values.length && !highlights.length && <span className="fixture-finding">{missingReason(row.abstention)}</span>}
+    <div className="fixture-model"><ModelStatus value={values.length ? row.model_status : highlights.length ? 'research' : 'unavailable'} />
+      <span title={dateTime(row.researched_at, 'precise')}>{values.length ? string(row.model) : ''}</span>
+      {values.length === 3 && Math.max(...values) < 0.5 && <span title="Üç sonuçtan hiçbiri yüzde elliye ulaşmıyor.">Maç sonucu belirsiz</span>}</div>
   </div>
 }
 
@@ -89,6 +95,42 @@ const groups = [
   ['first_half', 'İlk yarı'], ['second_half', 'İkinci yarı'], ['corners', 'Kornerler'],
   ['cards', 'Kartlar'], ['shots', 'Şutlar'], ['shots_on_target', 'İsabetli şutlar'], ['other', 'Diğer kayıtlı kategoriler'],
 ] as const
+
+type History = {
+  samples: number | null; scope: 'competition' | 'pooled' | null; population: string | null; reason: string | null;
+  log_loss: number | null; mae: number | null; brier: number | null; calibration_error: number | null; accuracy: number | null;
+  selection_samples: number | null; calibration_samples: number | null;
+}
+
+type ResearchResult = {
+  event: string; definition: { family: string; operation: 'count' | 'class' | 'scoreline' | 'threshold'; minimum: number | null };
+  lane: 'adaptive' | 'reference' | 'joint' | 'count' | 'candidate'; version: string; status: string;
+  probabilities: number[]; origin: string; expected: number | null; interval: [number, number] | null;
+  tail_from: number | null; dispersion: number | null; factor_count: number | null; observed_factors: number | null; history: History;
+}
+
+export type ResearchMeasurements = { outputs: ResearchResult[]; missing: Record<string, string> }
+
+const sourceNames = { adaptive: 'Çok faktörlü', reference: 'Referans', joint: 'Ortak dağılım', count: 'Sayım modeli', candidate: 'Kategori modeli' }
+const historyReasons: Record<string, string> = {
+  no_bound_artifact: 'Bu kayıtla eşleşen değerlendirme bulunamadı.',
+  no_event_measurement: 'Bu olay için aynı sürüme bağlı ölçüm yok.',
+  empty_holdout: 'Bağımsız tarihsel test örneklemi 0.',
+}
+const missingReasons: Record<string, string> = {
+  no_fitted_target: 'Bu hedef için kayıtlı model eğitilmemiş.',
+  not_in_original_snapshot: 'Özgün tahmin bu kategoriyi içermiyor.',
+  threshold_not_recorded: 'Bu eşiğe ait olasılık özgün kayıtta yok.',
+  category_not_recorded: 'Bu kategori için maç önü sayısal çıktı kaydedilmemiş.',
+  invalid_saved_distribution: 'Saklanan dağılım doğrulanamadı.',
+  kickoff_unverified: 'Başlama saati doğrulanamadı.',
+  preparation_unverified: 'Maç verisinin hazırlığı doğrulanamadı.',
+  conflicting_model_evidence: 'Model girdilerindeki kaynaklar çelişiyor.',
+  late_run: 'Maç başlangıcından önce tahmin kaydı oluşmadı.',
+  insufficient_history: 'Takımların doğrulanmış maç geçmişi yetersiz.',
+  cup_regulation_unreviewed: 'Bu organizasyon aşaması için model kapsamı doğrulanmadı.',
+}
+export const missingReason = (reason: unknown) => missingReasons[string(reason)] ?? 'Bu maç için kullanılabilir bir tahmin kaydı yok.'
 
 function groupFor(family: string) {
   if (family === 'result') return 'result'
@@ -102,7 +144,6 @@ function groupFor(family: string) {
   return 'other'
 }
 
-// The labels refer to the saved distribution's outcome indices.
 function outcomeName(event: string, index: number, size: number) {
   if (event === 'result') return outcomes[index] ?? '—'
   if (event === 'both_score') return index === 1 ? 'İki takım da gol atar' : 'En az bir takım gol atmaz'
@@ -115,151 +156,143 @@ function outcomeName(event: string, index: number, size: number) {
   return num(index)
 }
 
-const seriesNames = { adaptive: 'Çok faktörlü', baseline: 'Referans', experimental: 'Faktör deneyi' }
-const distributionOrder = ['result', 'total_goals', 'home_goals', 'away_goals', 'both_score', 'scoreline']
-type Source = keyof typeof seriesNames
-type Series = { source: Source; values: RecordData; definitions: RecordData }
-type Threshold = { id: string; title: string; values: Partial<Record<Source, number>> }
-
-function storedValues(value: unknown): number[] {
-  return Array.isArray(value) && value.length && value.every(item => typeof item === 'number' && item >= 0 && item <= 1) ? value : []
+function binName(result: ResearchResult, index: number) {
+  const { definition, tail_from: tail, probabilities } = result
+  if (index === tail) return `${num(tail)} ve üzeri`
+  if (definition.operation === 'class' && !['result', 'both_score'].includes(definition.family)) return `Seçenek ${index + 1}`
+  if (definition.minimum !== null) return index === 1 ? `En az ${definition.minimum}` : `En çok ${definition.minimum - 1}`
+  return outcomeName(definition.family, index, probabilities.length)
 }
 
-function seriesFor(event: string, sources: Series[]) {
-  const available = sources.flatMap(({ source, values }) => {
-    const distribution = storedValues(values[event])
-    return distribution.length ? [{ source, distribution }] : []
-  })
-  const adaptive = available.find(item => item.source === 'adaptive')?.distribution
-  return available.filter(({ source, distribution }) => source !== 'experimental' || !adaptive ||
-    distribution.length !== adaptive.length || distribution.some((value, index) => value !== adaptive[index]))
+function uncertainty(result: ResearchResult): string {
+  if (result.interval) {
+    const [lower, upper] = result.interval.map(value => value === result.tail_from ? `${value}+` : num(value))
+    return `%90 dağılım aralığı ${lower}–${upper}`
+  }
+  const [first, second] = [...result.probabilities].sort((left, right) => right - left)
+  return second === undefined ? '—' : `İlk iki olasılık arasındaki fark ${num((first - second) * 100, 1)} puan`
 }
 
-function Distribution({ event, sources, title }: { event: string; sources: Series[]; title: string }) {
-  const available = seriesFor(event, sources)
-  const longest = Math.max(...available.map(item => item.distribution.length), 0)
-  if (!longest) return null
-  const indices = Array.from({ length: longest }, (_, index) => index)
-  const primary = available[0].distribution
-  const order = event === 'scoreline' ? indices.sort((left, right) => (primary[right] ?? 0) - (primary[left] ?? 0)) : indices
-  const render = (items: number[]) => <Table rows={items} rowKey={String} columns={[
-    { key: 'event', title: 'Sonuç', cell: index => outcomeName(event, index, longest) },
-    ...available.map(({ source, distribution }) => ({ key: source, title: seriesNames[source], numeric: true,
-      cell: (index: number) => <span className="football-probability">{distribution[index] !== undefined && <meter min={0} max={1} value={distribution[index]} aria-hidden="true" />}
-        <b>{recordedChance(distribution[index])}</b></span> })),
+function ValidationSummary({ history }: { history: History }) {
+  if (!history.samples) return <>
+    <span>{historyReasons[history.reason ?? ''] ?? 'Geçmiş ölçüm bulunamadı.'}</span>
+    {history.selection_samples !== null && <small>Model seçimi {num(history.selection_samples)} · Kalibrasyon {num(history.calibration_samples)} örnek</small>}
+  </>
+  const values = [
+    history.log_loss !== null && `Log kaybı ${num(history.log_loss, 3)}`,
+    history.mae !== null && `Ort. mutlak hata ${num(history.mae, 3)}`,
+    history.brier !== null && `Brier ${num(history.brier, 3)}`,
+    history.calibration_error !== null && `Kalibrasyon hatası ${percent(history.calibration_error, true)}`,
+    history.accuracy !== null && `Doğruluk ${percent(history.accuracy, true)}`,
+  ].filter(Boolean)
+  const method = history.population === 'independent' ? 'Yeni bağımsız maçlar' : history.population === 'shadow' ? 'Gölge izleme' : 'Ayrılmış tarihsel test'
+  return <><span>{method} · {num(history.samples)} maç · {history.scope === 'competition' ? 'Bu organizasyon' : 'Birleşik örneklem'}</span>
+    {values.length > 0 && <small>{values.join(' · ')}</small>}</>
+}
+
+function ModelProfile({ result }: { result: ResearchResult }) {
+  return <div className="model-profile">
+    <div><ModelStatus value={result.status} /> <span>{result.version === 'version_unlinked' ? 'Sürüm bağlantısı yok' : result.version}</span></div>
+    <div>{result.factor_count === null ? 'Faktör sayısı kaydedilmemiş' : <>{num(result.factor_count)} model faktörü
+      {result.observed_factors !== null && ` · Bu maçta gözlenen ${num(result.observed_factors)}`}</>}</div>
+    <div className="model-validation"><ValidationSummary history={result.history} /></div>
+  </div>
+}
+
+function DistributionTable({ result }: { result: ResearchResult }) {
+  const indices = result.probabilities.map((_, index) => index)
+  const ranked = [...indices].sort((left, right) => result.probabilities[right] - result.probabilities[left])
+  const chosen = result.definition.operation === 'scoreline' ? ranked.slice(0, 6)
+    : result.tail_from !== null ? ranked.slice(0, 6).sort((left, right) => left - right) : indices.slice(0, 6)
+  const rest = indices.filter(index => !chosen.includes(index))
+  const table = (items: number[]) => <Table rows={items} rowKey={String} columns={[
+    { key: 'event', title: 'Sonuç', cell: index => binName(result, index) },
+    { key: 'p', title: 'Model olasılığı', numeric: true, cell: index => <span className="football-probability">
+      <meter min={0} max={1} value={result.probabilities[index]} aria-hidden="true" /><b>{recordedChance(result.probabilities[index])}</b></span> },
   ]} />
-  return <section className="distribution-block"><h3>{title}</h3>{render(order.slice(0, 6))}
-    {order.length > 6 && <FootballDisclosure title={`Kalan ${order.length - 6} olasılık`}>{render(order.slice(6))}</FootballDisclosure>}</section>
+  return <>{table(chosen)}{rest.length > 0 && <FootballDisclosure title={`Kalan ${rest.length} olasılık`}>{table(rest)}</FootballDisclosure>}</>
 }
 
-function Thresholds({ entries }: { entries: Threshold[] }) {
-  if (!entries.length) return null
-  const sources = (Object.keys(seriesNames) as Source[]).filter(source => entries.some(entry => entry.values[source] !== undefined))
-  return <FootballDisclosure title={`Kayıtlı eşik olasılıkları (${entries.length})`}><Table rows={entries} rowKey={row => row.id} columns={[
-    { key: 'event', title: 'Eşik', cell: row => row.title },
-    ...sources.map(source => ({ key: source, title: seriesNames[source], numeric: true, cell: (row: Threshold) => recordedChance(row.values[source]) })),
-  ]} /></FootballDisclosure>
+function TargetResult({ event, results, actual }: { event: string; results: ResearchResult[]; actual: unknown }) {
+  const result = results[0]
+  const others = results.slice(1).filter(row => row.lane !== 'joint' || row.version !== result.version ||
+    row.probabilities.length !== result.probabilities.length || row.probabilities.some((value, index) => value !== result.probabilities[index]))
+  const title = event.includes(':') ? researchName(event.split(':')[1]) : researchName(event)
+  const { probabilities, expected } = result
+  const best = probabilities.indexOf(Math.max(...probabilities))
+  const { minimum } = result.definition
+  const calculation = result.origin === 'stored_count_parameters' ?
+    `Kayıtlı ortalama ve dağılım parametrelerinden · ${(result.dispersion ?? 0) <= 1e-8 ? 'Poisson' : 'Negatif binom'}` : 'Kayıtlı olasılıklar'
+  return <section className="distribution-block research-target" data-target={event}>
+    <h3>{title}</h3>
+    <div className="target-summary">
+      <strong>{expected !== null ? `Beklenen değer ${num(expected, 2)}` : minimum !== null
+        ? `En az ${minimum} ${recordedChance(probabilities[1])}` : `${binName(result, best)} ${recordedChance(probabilities[best])}`}</strong>
+      <span title="Modelin kendi dağılımındaki belirsizlik.">{uncertainty(result)}</span>
+      {numeric(actual) !== undefined && <span>Gerçekleşen {num(actual)}</span>}
+    </div>
+    <ModelProfile result={result} />
+    <small className="distribution-caption">{calculation}</small>
+    <DistributionTable result={result} />
+    {others.length > 0 && <FootballDisclosure title="Diğer model sonuçları ve karşılaştırma">{others.map((other, index) =>
+      <div className="distribution-block target-comparator" key={`${other.lane}:${other.version}:${index}`}>
+        <h3>{sourceNames[other.lane]}</h3>
+        {other.expected !== null && <p className="target-summary">Beklenen değer {num(other.expected, 2)} · {uncertainty(other)}</p>}
+        <ModelProfile result={other} /><DistributionTable result={other} />
+      </div>)}</FootballDisclosure>}
+  </section>
 }
 
-function countRows(families: string[], review: RecordData, counts: RecordData[], observed: RecordData) {
-  return families.flatMap(family => {
-    const details = object(review[family])
-    const original = counts.filter(row => row.category === family).map(row => ({
-      key: `${family}:${row.candidate}`, family, estimate: row.mean, reference: row.baseline,
-      status: row.active === true ? 'approved' : 'shadow', model: row.candidate, actual: observed[family],
-    }))
-    if (numeric(details.research_mean) !== undefined) original.unshift({
-      key: family, family, estimate: details.research_mean, reference: details.reference_mean,
-      status: 'research', model: details.model, actual: observed[family],
-    })
-    return original
-  })
+const leadTargets: Record<string, string[]> = {
+  first_half: ['first_half_goals'], second_half: ['second_half_goals'], corners: ['corners'],
+  cards: ['yellow_cards', 'red_cards'], shots: ['shots'], shots_on_target: ['shots_on_target'],
+}
+const targetOrder = ['result', 'total_goals', 'home_goals', 'away_goals', 'both_score', 'scoreline']
+
+function targetRank(event: string) {
+  const position = targetOrder.indexOf(event)
+  return position >= 0 ? position : targetOrder.length
 }
 
-function storedThresholds(events: string[], sources: Series[], families: string[], review: RecordData): Threshold[] {
-  const entries = new Map<string, Threshold>()
-  const add = (family: string, level: number, source: Source, value: number) => {
-    const id = `${family}:${level}`
-    const row = entries.get(id) ?? { id, title: `${researchName(family)} · en az ${level}`, values: {} }
-    row.values[source] = value
-    entries.set(id, row)
+function ForecastGroup({ title, defaultOpen, caption, status, children }: {
+  title: string; defaultOpen: boolean; caption: string; status: string; children: ReactNode;
+}) {
+  const [open, setOpen] = useState(defaultOpen)
+  return <details className="forecast-section" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary><span>{title}{caption && <small>{caption}</small>}</span>
+      <span className="forecast-states"><ModelStatus value={status} /></span></summary>
+    {open && <div className="forecast-section-body">{children}</div>}
+  </details>
+}
+
+export function ForecastSections({ data, observed }: { data: ResearchMeasurements; observed: RecordData }) {
+  const indexed = new Map<string, ResearchResult[]>()
+  for (const result of data.outputs) {
+    const event = indexed.get(result.event)
+    if (event) event.push(result)
+    else indexed.set(result.event, [result])
   }
-  for (const event of events) {
-    for (const { source, definitions, values } of sources) {
-      const definition = object(definitions[event])
-      const minimum = numeric(definition.minimum) ?? thresholdLevel(event)
-      const distribution = storedValues(values[event])
-      if (minimum !== undefined && distribution.length === 2) add(string(definition.family, eventFamily(event)), minimum, source, distribution[1])
-    }
-  }
-  for (const family of families) {
-    for (const [level, probability] of Object.entries(object(object(review[family]).thresholds_at_least))) {
-      const minimum = numeric(level), value = numeric(probability)
-      if (minimum !== undefined && value !== undefined) add(family, minimum, 'experimental', value)
-    }
-  }
-  return [...entries.values()]
-}
-
-export function ForecastSections({ record, categories, observed }: { record: RecordData; categories: RecordData[]; observed: RecordData }) {
-  const baseline = object(record.baseline), adaptive = object(record.adaptive), review = object(record.category_reviews)
-  const periods = object(record.period_probabilities), counts = rows(record.count_forecasts)
-  const registry = new Map(categories.map(row => [string(row.id), string(row.family, eventFamily(string(row.id)))]))
-  const sources: Series[] = [
-    { source: 'adaptive', values: object(adaptive.probabilities), definitions: object(adaptive.definitions) },
-    { source: 'baseline', values: object(baseline.probabilities), definitions: object(baseline.definitions) },
-    { source: 'experimental', values: object(record.joint_goals), definitions: {} },
-  ]
-  const fullEvents = [...new Set(sources.flatMap(source => Object.keys(source.values)))]
-  const familyOf = (event: string) => string(object(sources.find(source => source.definitions[event])?.definitions[event]).family,
-    registry.get(event) ?? eventFamily(event))
-  const families = [...new Set([...registry.values(), ...Object.keys(review).map(familyOf), ...counts.map(row => string(row.category)), ...Object.keys(observed)])]
-  const sideOrder = (family: string) => family.split('_').includes('away') ? 2 : family.split('_').includes('home') ? 1 : 0
-  const eventOrder = (event: string) => distributionOrder.indexOf(event) < 0 ? distributionOrder.length : distributionOrder.indexOf(event)
-
   return <div className="forecast-sections">{groups.map(([group, title]) => {
-    const groupFamilies = families.filter(family => groupFor(family) === group)
-      .sort((left, right) => sideOrder(left) - sideOrder(right))
-    const events = fullEvents.filter(event => groupFor(familyOf(event)) === group)
-    const estimates = countRows(groupFamilies, review, counts, observed)
-    const thresholds = storedThresholds(events, sources, groupFamilies, review)
-    const periodSources: Series[] = [{ source: 'experimental', values: object(periods[group]), definitions: {} }]
-    const periodEvents = Object.keys(periodSources[0].values)
-    const distributions = events.filter(event => thresholdLevel(event) === undefined &&
-      !sources.some(source => object(source.definitions[event]).operation === 'threshold') && seriesFor(event, sources).length > 0)
-      .sort((left, right) => eventOrder(left) - eventOrder(right))
-    const hasOutput = Boolean(distributions.length || periodEvents.length || estimates.length || thresholds.length)
-    const insufficient = groupFamilies.some(family => object(review[family]).validation === 'abstention')
-    const observedOnly = groupFamilies.filter(family => numeric(observed[family]) !== undefined && !estimates.some(row => row.family === family))
-    const headline = group === 'goals' ? undefined : estimates.find(row => row.family === group) ?? estimates[0]
-    const states = new Set([
-      ...estimates.map(row => row.status),
-      ...sources.filter(source => events.some(event => storedValues(source.values[event]).length)).map(source =>
-        source.source === 'adaptive' ? string(adaptive.status, 'research') : source.source === 'baseline' ? 'reference' : 'research'),
-      ...(periodEvents.length ? ['research'] : []),
-    ])
-    return <details key={group} className="forecast-section" open={group === 'result' ? true : undefined}>
-      <summary><span>{title}{headline && <small>{researchName(headline.family)} ortalaması {num(headline.estimate, 2)}</small>}</span>
-        <span className="forecast-states">{hasOutput ? [...states].map(state => <ModelStatus key={state} value={state} />)
-          : insufficient ? <Badge value="pending">Veri yetersiz</Badge> : <Badge value="unknown">Tahmin yok</Badge>}</span></summary>
-      <div className="forecast-section-body">
-        {distributions.map(event => <Distribution key={event} event={event} sources={sources} title={event === 'result' ? 'Ev sahibi, beraberlik ve deplasman' : researchName(event)} />)}
-        {periodEvents.map(event => <Distribution key={`${group}:${event}`} event={event} sources={periodSources} title={researchName(event)} />)}
-        {estimates.length > 0 && <Table rows={estimates} rowKey={row => row.key} columns={[
-          { key: 'category', title: 'Ölçüm', cell: row => <span title={string(row.model)}>{researchName(row.family)}</span> },
-          { key: 'mean', title: 'Model ortalaması', numeric: true, cell: row => num(row.estimate, 2) },
-          { key: 'reference', title: 'Referans ortalaması', numeric: true, cell: row => num(row.reference, 2) },
-          { key: 'actual', title: 'Gerçekleşen', numeric: true, cell: row => num(row.actual) },
-          { key: 'status', title: 'Durum', cell: row => <ModelStatus value={row.status} /> },
-        ]} />}
-        <Thresholds entries={thresholds} />
-        {observedOnly.length > 0 && <Table rows={observedOnly} rowKey={String} columns={[
-          { key: 'event', title: 'Gözlenen istatistik', cell: researchName },
-          { key: 'actual', title: 'Gerçekleşen', numeric: true, cell: family => num(observed[family]) },
-        ]} />}
-        {!hasOutput && <Empty text="Bu maçın seçili kaydında bu kategoriye ait model tahmini bulunmuyor." />}
-      </div>
-    </details>
+    const targets = [...indexed.entries()].filter(([event, results]) => groupFor(event.includes(':') ? event.split(':')[0] : results[0].definition.family) === group)
+      .sort(([left], [right]) => targetRank(left) - targetRank(right))
+    const missing = Object.entries(data.missing).filter(([event]) => groupFor(eventFamily(event)) === group)
+    const [estimates, thresholds] = [false, true].map(isThreshold => targets.filter(([, results]) => (results[0].definition.operation === 'threshold') === isThreshold))
+    const main = (leadTargets[group] ?? []).map(event => indexed.get(event)?.[0]).filter(result => result !== undefined)
+    const caption = main.filter(result => result.expected !== null).map(result => `${researchName(result.event)} ${num(result.expected, 2)}`).join(' · ')
+    const missingList = <Table rows={missing} rowKey={([event]) => event} columns={[
+      { key: 'category', title: 'Kategori', cell: ([event]) => researchName(event) },
+      { key: 'reason', title: 'Kayıt durumu', cell: ([, reason]) => missingReason(reason) },
+    ]} />
+    return <ForecastGroup key={group} title={title} defaultOpen={group === 'result'} caption={caption}
+      status={main[0]?.status ?? targets[0]?.[1][0].status ?? 'unavailable'}>
+      {estimates.map(([event, results]) => <TargetResult key={event} event={event} results={results} actual={observed[event]} />)}
+      {thresholds.length > 0 && <FootballDisclosure title={`Kayıtlı eşik olasılıkları (${thresholds.length})`}>
+        {thresholds.map(([event, results]) => <TargetResult key={event} event={event} results={results} actual={undefined} />)}
+      </FootballDisclosure>}
+      {missing.length > 0 && (targets.length > 0
+        ? <FootballDisclosure title={`Kayıt bulunmayan kategoriler (${missing.length})`}>{missingList}</FootballDisclosure> : missingList)}
+      {targets.length === 0 && missing.length === 0 && <Empty text="Bu maçın seçili kaydında bu kategoriye ait tahmin yok." />}
+    </ForecastGroup>
   })}</div>
 }
 

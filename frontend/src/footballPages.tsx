@@ -3,11 +3,11 @@ import { useState } from 'react'
 import { endpoint, numeric, object, rows, string, type Page, type RecordData, useRemote } from './api'
 import { DateFields, Drawer, Empty, Facts, LinkRow, Live, PageTitle, Pagination, Panel, RemoteContent,
   Search, Select, Stat, Structured, Table, Tabs, useFilters, type Column } from './components'
-import { dateTime, num, percent, scoreline, short } from './format'
+import { dateTime, num, scoreline, short } from './format'
 import { Badge } from './components'
 import { label } from './labels'
 import type { PageProps } from './corePages'
-import { FixtureForecast, FootballDisclosure, ForecastSections, HistoricalEvaluation, modelName, researchName, VerdictBadge } from './footballForecasts'
+import { FixtureForecast, FootballDisclosure, ForecastSections, HistoricalEvaluation, missingReason, modelName, researchName, VerdictBadge, type ResearchMeasurements } from './footballForecasts'
 
 const football = '/football'
 const href = (page: string, detail: unknown) => `#${page}?detail=${encodeURIComponent(string(detail, ''))}`
@@ -61,14 +61,15 @@ function SnapshotEvidence({ record }: { record: RecordData }) {
   </div>
 }
 
-function MatchView({ data, categories }: { data: RecordData; categories: RecordData[] }) {
+function MatchView({ data }: { data: RecordData }) {
   const fixture = object(data.fixture), home = object(fixture.home), away = object(fixture.away)
   const snapshots = rows(data.snapshots)
   const [current, setCurrent] = useState('')
   const original = object(data.original)
   const actual = object(data.settled)
   const selected = snapshots.find(row => row.record === (current || data.display_record))
-  const conclusion = object(selected?.conclusion)
+  const measurements = useRemote<ResearchMeasurements>(selected ? endpoint(`${football}/fixtures/${encodeURIComponent(string(data.id))}/research/${encodeURIComponent(string(selected.record))}`) : undefined, 0)
+  const measured = measurements.data?.outputs.find(output => output.event === 'result')
   const final = actual.score ?? object(fixture.result).regulation ?? fixture.result
   const half = actual.half_time ?? object(fixture.result).half_time
   const observed = { ...object(data.observed_statistics) }
@@ -95,15 +96,13 @@ function MatchView({ data, categories }: { data: RecordData; categories: RecordD
     {selected ? <>
       <Panel title="Kayıtlı model tahmini">
         <Facts items={[
-          ['Model', modelName(object(selected.adaptive ?? selected.baseline))], ['Kaydedildi', dateTime(selected.created_at, 'precise')],
+          ['Model', measured?.version ?? modelName(object(selected.adaptive ?? selected.baseline))], ['Kaydedildi', dateTime(selected.created_at, 'precise')],
           ['Tahminde kullanılan son veri zamanı', dateTime(selected.cutoff, 'precise')],
           ['Kayıt denetimi', selected.audited ? 'Geçti' : 'Doğrulanmadı'],
         ]} />
-        {conclusion.text ? <p className="football-note">{string(conclusion.text)} {numeric(conclusion.probability) !== undefined && percent(conclusion.probability, true)}</p>
-          : selected.abstention ? <p className="football-note">Model bu maç için tahmin vermedi.</p>
-          : conclusion.reason === 'no_category_meets_reliability' && <p className="football-note">Güvenilir bir sonuç seçmek için kanıt yetersiz. Kayıtlı olasılıklar aşağıda.</p>}
+        {Boolean(selected.abstention) && measurements.data?.outputs.length === 0 && <p className="football-note">{missingReason(selected.abstention)}</p>}
       </Panel>
-      <ForecastSections key={string(selected.record)} record={selected} categories={categories} observed={observed} />
+      <RemoteContent key={string(selected.record)} remote={measurements}>{values => <ForecastSections data={values} observed={observed} />}</RemoteContent>
     </> : <Empty text="Bu maç için gösterilebilecek özgün maç önü tahmini bulunamadı." />}
     <FootballDisclosure title="Teknik kanıtlar ve kaynaklar">
       <div className="detail-stack"><Panel title="Kaynak ve gözlenen istatistikler"><Structured value={{ kaynak: fixture.source, ikinci_kaynak: fixture.corroboration,
@@ -152,7 +151,7 @@ export function FootballPage({ detail, close }: PageProps) {
       <button className="btn" onClick={filters.reset}>Filtreleri temizle</button>
     </div></details><RemoteContent remote={remote}>{data => <div className="fixtures-grid"><Table rows={data.items} rowKey={rowId} columns={columns} onSort={filters.sort}
       sort={String(filters.values.sort)} direction={String(filters.values.direction)} /><Pagination page={data} change={value => filters.set('page', value)} /></div>}</RemoteContent></Panel>
-    {detail && <Drawer title="Maç ayrıntısı" overline="Futbol araştırması" close={close}><RemoteContent remote={detailRemote}>{data => <MatchView key={detail} data={data} categories={categories.data ?? []} />}</RemoteContent></Drawer>}
+    {detail && <Drawer title="Maç ayrıntısı" overline="Futbol araştırması" close={close}><RemoteContent remote={detailRemote}>{data => <MatchView key={detail} data={data} />}</RemoteContent></Drawer>}
   </>
 }
 
