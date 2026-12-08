@@ -10,6 +10,7 @@ from agentcore.platform.models import PlatformEventRow
 
 class EventKind(StrEnum):
     TRIGGERED = "scheduled_triggered"
+    MISSED = "schedule_missed"
     COMPLETED = "workflow_completed"
     REPORT = "report_completed"
     FAILED = "workflow_failed"

@@ -219,7 +219,9 @@ def legacy_audit(db: Session, key: str, run: DailyRun, audits: list[ResearchRow]
     return {row.fixture for row in run.rows} - flags.keys() - run.audit.keys()
 
 
-def audited_matches(db: Session, as_of: datetime) -> Iterator[tuple[DailyRun, DailyMatch]]:
+def audited_matches(
+    db: Session, as_of: datetime, fixture_id: str | None = None
+) -> Iterator[tuple[DailyRun, DailyMatch]]:
     """Read only positively audited, immutable pre-match snapshots in creation order."""
     passed: dict[str, set[str]] = defaultdict(set)
     rejected: dict[str, set[str]] = defaultdict(set)
@@ -238,14 +240,13 @@ def audited_matches(db: Session, as_of: datetime) -> Iterator[tuple[DailyRun, Da
             passed[marker].update(fixture for fixture in matches if isinstance(fixture, str))
         if isinstance(flags, dict):
             rejected[marker].update(flags)
-    for record in db.scalars(
-        select(ResearchRow)
-        .where(
-            ResearchRow.kind.in_(("daily_football", "daily_prospective_test")),
-            ResearchRow.created_at <= as_of,
-        )
-        .order_by(ResearchRow.created_at, ResearchRow.key)
-    ):
+    records = select(ResearchRow).where(
+        ResearchRow.kind.in_(("daily_football", "daily_prospective_test")),
+        ResearchRow.created_at <= as_of,
+    )
+    if fixture_id is not None:
+        records = records.where(ResearchRow.data["rows"].contains([{"fixture": fixture_id}]))
+    for record in db.scalars(records.order_by(ResearchRow.created_at, ResearchRow.key)):
         run = DailyRun.model_validate(record.data)
         if run.record_key is None:
             run = run.model_copy(update={"record_key": record.key})
@@ -253,6 +254,8 @@ def audited_matches(db: Session, as_of: datetime) -> Iterator[tuple[DailyRun, Da
         if record.key not in passed and record.key not in rejected:
             eligible = legacy_audit(db, record.key, run, audits)
         for match in run.rows:
+            if fixture_id is not None and match.fixture != fixture_id:
+                continue
             if match.fixture in eligible and (
                 not match.probabilities
                 or (

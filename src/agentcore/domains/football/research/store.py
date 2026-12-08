@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, String, select
+from sqlalchemy import DateTime, Index, String, select
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.orm import Mapped, Session, mapped_column, sessionmaker
 
@@ -12,7 +12,10 @@ from agentcore.persistence.models import Base
 
 class ResearchRow(Base):
     __tablename__ = "research"
-    __table_args__ = {"schema": "football"}
+    __table_args__ = (
+        Index("ix_research_kind_created_at", "kind", "created_at"),
+        {"schema": "football"},
+    )
 
     key: Mapped[str] = mapped_column(String(160), primary_key=True)
     kind: Mapped[str] = mapped_column(String(32), index=True)

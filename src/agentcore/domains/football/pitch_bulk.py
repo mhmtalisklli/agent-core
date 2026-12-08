@@ -404,13 +404,15 @@ def statistics_match_count(football: "FootballService") -> int:
 
 
 def detail_metadata(
-    football: "FootballService", *, measure_fields: bool = True
+    football: "FootballService", *, measure_fields: bool = True, include_time: bool = False
 ) -> list[dict[str, Any]]:
     keys = ("match", "field", "fixture_state", "competition", "season", "status")
     with football.repository.sessions() as db:
         query = select(*(ResearchRow.data[key].astext.label(key) for key in keys)).where(
             ResearchRow.kind == "pitch_detail"
         )
+        if include_time:
+            query = query.add_columns(ResearchRow.created_at)
         if measure_fields:
             query = query.add_columns(
                 literal_column("""CASE WHEN data->>'field'='shots'

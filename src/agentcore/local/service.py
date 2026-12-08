@@ -18,6 +18,7 @@ from agentcore.domains.football.repositories import FootballRepository
 from agentcore.domains.football.services import FootballService
 from agentcore.examples.catalog import load_agents
 from agentcore.local.control import Control
+from agentcore.local.dashboard import serve_dashboard
 from agentcore.master.dialogue import Dialogue
 from agentcore.master.intents import TurkishInterpreter
 from agentcore.master.service import MasterAgent
@@ -324,12 +325,16 @@ def serve(settings: Settings, control: Control) -> None:
             **state,
             **ready(),
             "scheduler_tick_ms": scheduler.last_tick_ms if scheduler else None,
+            "worker_heartbeat": worker.heartbeat_at.isoformat() if worker.heartbeat_at else None,
+            "scheduler_heartbeat": scheduler.heartbeat_at.isoformat()
+            if scheduler and scheduler.heartbeat_at
+            else None,
         }
 
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: stop.set())
     try:
-        with control.serve(stop, snapshot):
+        with control.serve(stop, snapshot), serve_dashboard(settings, runs, scheduler, snapshot):
             thread.start()
             if schedule_thread:
                 schedule_thread.start()

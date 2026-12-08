@@ -55,6 +55,8 @@ class Settings(BaseSettings):
         max_length=2,
     )
     daily_activity_summary_hour: int | None = Field(default=20, ge=0, le=23)
+    dashboard_enabled: bool = True
+    dashboard_port: int = Field(default=8000, ge=1024, le=65535)
     telegram_language: Literal["tr"] = "tr"
     artifact_directory: Path = Path(".agentcore/artifacts")
     presentation_timezone: str = "UTC"

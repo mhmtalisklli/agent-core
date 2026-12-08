@@ -39,6 +39,6 @@ class PlatformEventRow(Base):
     key: Mapped[str] = mapped_column(String(160), primary_key=True)
     kind: Mapped[str] = mapped_column(String(48), index=True)
     source: Mapped[str] = mapped_column(String(64))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     data: Mapped[Payload] = mapped_column(JSONB)
     notify: Mapped[bool]

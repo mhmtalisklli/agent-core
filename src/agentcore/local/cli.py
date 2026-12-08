@@ -161,15 +161,16 @@ def start() -> None:
     raise RuntimeError("AgentCore service did not start; inspect local logs")
 
 
-def stop() -> None:
+def stop(*, database: bool = True, wait_seconds: int = 65) -> None:
     response = CONTROL.request("stop")
     if response is not None:
-        deadline = monotonic() + 65
+        deadline = monotonic() + wait_seconds
         while CONTROL.socket_path.exists():
             if monotonic() >= deadline:
                 raise RuntimeError("AgentCore shutdown is still in progress")
             sleep(0.15)
-    run_postgres("stop")
+    if database:
+        run_postgres("stop")
 
 
 def status(*, doctor: bool = False) -> None:
@@ -379,7 +380,11 @@ def main() -> None:
         "foreground",
         "launchd-template",
     ):
-        commands.add_parser(command)
+        operation = commands.add_parser(command)
+        if command == "restart":
+            operation.add_argument(
+                "--app-only", action="store_true", help="Keep PostgreSQL running"
+            )
     telegram = commands.add_parser("telegram").add_subparsers(dest="action", required=True)
     telegram.add_parser("setup")
     telegram.add_parser("verify")
@@ -515,7 +520,7 @@ def main() -> None:
     elif command == "stop":
         stop()
     elif command == "restart":
-        stop()
+        stop(database=not arguments.app_only, wait_seconds=300 if arguments.app_only else 65)
         start()
     elif command == "status" or command == "doctor":
         status(doctor=command == "doctor")

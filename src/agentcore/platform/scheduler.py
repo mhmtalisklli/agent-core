@@ -36,6 +36,7 @@ class Scheduler:
         self.poll_seconds, self.cooldown = poll_seconds, timedelta(seconds=cooldown_seconds)
         self.ready = Event()
         self.last_tick_ms: float | None = None
+        self.heartbeat_at: datetime | None = None
         for plan in plans.values():
             runs.workflows.resolve(plan.workflow, None)
 
@@ -58,6 +59,7 @@ class Scheduler:
             started = monotonic()
             try:
                 self.tick(datetime.now(UTC))
+                self.heartbeat_at = datetime.now(UTC)
                 self.ready.set()
             except (SQLAlchemyError, ValueError, Conflict, InvalidInput, NotFound):
                 self.ready.clear()
@@ -120,6 +122,20 @@ class Scheduler:
                     key = uuid5(NAMESPACE, f"{plan.id}:{selected.astimezone(UTC).isoformat()}")
                     self._start(db, plan, key, selected, owner, now)
                     row.last_at = now
+                elif plan.missed == "skip":
+                    missed = uuid5(NAMESPACE, f"missed:{plan.id}:{due.isoformat()}")
+                    record(
+                        db,
+                        f"schedule-missed:{missed}",
+                        EventKind.MISSED,
+                        plan.id,
+                        now,
+                        {
+                            "scheduled_at": due.isoformat(),
+                            "workflow": plan.workflow,
+                            "status": "skipped",
+                        },
+                    )
         for run_id in overdue:
             try:
                 self.runs.cancel(run_id, "scheduler")

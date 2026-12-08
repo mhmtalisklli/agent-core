@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from threading import Event
 from time import monotonic
 
@@ -24,6 +25,7 @@ class Worker:
     ready: Event = field(default_factory=Event)
     stop: Event = field(default_factory=Event)
     failed: Event = field(default_factory=Event)
+    heartbeat_at: datetime | None = field(default=None, init=False)
 
     def run(self) -> None:
         failures = 0
@@ -72,6 +74,7 @@ class Worker:
                 self.ready.set()
                 while not self.stop.is_set():
                     lock_connection.execute("SELECT 1")
+                    self.heartbeat_at = datetime.now(UTC)
                     run = self.service.claim()
                     if run is None:
                         self.stop.wait(self.settings.poll_seconds)
@@ -91,6 +94,7 @@ class Worker:
                             error.code if isinstance(error, ExecutionFailed) else "workflow_error"
                         )
                     lock_connection.execute("SELECT 1")
+                    self.heartbeat_at = datetime.now(UTC)
                     self.service.settle(run, status, output=output, error_code=error_code)
                     finished = self.service.get(run.id)
                     execution_event(

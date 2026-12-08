@@ -170,6 +170,9 @@ and pair an operator. The [local management CLI](docs/operations/local-service.m
 and manages only AgentCore's dedicated services. On macOS, the
 [LaunchAgent template](docs/operations/launchd.md) supports optional login-time startup.
 
+The [local control center](docs/operations/control-center.md) shows the running platform,
+football research and provider usage at `http://127.0.0.1:8000/` after the frontend is built.
+
 ## Natural-language Master Agent
 
 Configure the [local Ollama runtime](docs/models/local.md) and see the

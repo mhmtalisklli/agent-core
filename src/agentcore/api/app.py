@@ -45,14 +45,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     service = RunService(sessionmaker(engine), registry, workflows)
     worker = Worker(settings, service)
-    timezone = ZoneInfo(settings.presentation_timezone)
-
-    def present[T: Contract](value: T) -> T:
-        return value.model_copy(
-            update={
-                key: item.astimezone(timezone) for key, item in value if isinstance(item, datetime)
-            }
-        )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -65,7 +57,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             thread.join()
             engine.dispose()
 
-    app = FastAPI(title="AgentCore", version="0.1.0", lifespan=lifespan)
+    return api(
+        settings,
+        service,
+        worker.ready.is_set,
+        FastAPI(title="AgentCore", version="0.1.0", lifespan=lifespan),
+    )
+
+
+def api(
+    settings: Settings, service: RunService, worker_ready: Callable[[], bool], app: FastAPI
+) -> FastAPI:
+    timezone = ZoneInfo(settings.presentation_timezone)
+
+    def present[T: Contract](value: T) -> T:
+        return value.model_copy(
+            update={
+                key: item.astimezone(timezone) for key, item in value if isinstance(item, datetime)
+            }
+        )
+
     bearer = HTTPBearer(auto_error=False)
 
     def operator(
@@ -98,7 +109,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/ready", responses={503: {"description": "Worker or database unavailable"}})
     def ready() -> JSONResponse:
-        if worker.ready.is_set():
+        if worker_ready():
             service.ready()
             return JSONResponse({"status": "ready"})
         return JSONResponse({"status": "unavailable"}, status_code=503)

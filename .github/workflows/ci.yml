@@ -31,6 +31,17 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           version: "0.13.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+        working-directory: frontend
+      - run: npm test
+        working-directory: frontend
+      - run: npm run build
+        working-directory: frontend
       - run: uv sync --locked --python 3.13.18
       - run: uv run --locked ruff check .
       - run: uv run --locked ruff format --check .
