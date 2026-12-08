@@ -9,11 +9,15 @@ from agentcore.dashboard.privacy import clean_url, safe_json
 from agentcore.dashboard.read import ReadStore, like, object_of, today, utc_range
 from agentcore.domains.football.contracts import Fixture
 from agentcore.domains.football.daily.advanced import labels
+from agentcore.domains.football.daily.outcomes import SettledForecast
 from agentcore.domains.football.daily.service import DailyMatch, DailyRun, audited_matches
+from agentcore.domains.football.dashboard.forecasts import (
+    evaluate_events,
+    evaluate_result,
+    goal_mean,
+)
 from agentcore.domains.football.repositories import ObservationRow
-from agentcore.domains.football.research.events import actual_goal_event
 from agentcore.domains.football.research.features import label
-from agentcore.domains.football.research.goal_audit import loss
 from agentcore.domains.football.research.store import ResearchRow
 from agentcore.domains.football.services import FootballService
 from agentcore.services.runs import NotFound
@@ -43,6 +47,7 @@ OUTCOMES = """
     SELECT key, kind, created_at,
            CASE WHEN kind='daily_outcome_correction' THEN data->'settlement' ELSE data END AS fact
     FROM football.research WHERE kind IN ('daily_outcome', 'daily_outcome_correction')
+        AND created_at <= CURRENT_TIMESTAMP
 """
 
 GRID = f"""
@@ -62,25 +67,40 @@ GRID = f"""
         FROM football.research r
         CROSS JOIN LATERAL jsonb_array_elements(r.data->'rows') item
         WHERE r.kind IN ('daily_football','daily_prospective_test')
+          AND (item.value->>'abstention' IS NOT NULL OR
+               r.created_at < CAST(item.value->>'kickoff' AS timestamptz))
+    ), originals AS (
+        SELECT DISTINCT ON (fixture) fixture, key FROM snapshots
+        WHERE audited AND jsonb_typeof(match->'probabilities'->'result')='array'
+        ORDER BY fixture, created_at, key
     ), selected AS (
-        SELECT DISTINCT ON (s.fixture) s.* FROM snapshots s LEFT JOIN settled o ON
-            o.fixture=s.fixture
-        WHERE (CAST(:model AS text) IS NULL OR :model='reference' OR
+        SELECT DISTINCT ON (s.fixture) s.* FROM snapshots s
+        JOIN fixtures f ON f.identity=s.fixture
+        LEFT JOIN settled o ON o.fixture=s.fixture
+        LEFT JOIN originals first ON first.fixture=s.fixture
+        WHERE (o.fixture IS NULL OR s.key=o.fact->>'forecast')
+          AND (o.fixture IS NOT NULL OR f.payload->>'status'<>'finished'
+               OR first.key IS NULL OR s.key=first.key)
+          AND (CAST(:model AS text) IS NULL OR :model='reference' OR
             :model=COALESCE(match->'comparison'->'challenger'->'identity'->>'version',match->>'model')
+               OR :model=match->'comparison'->'reference'->'identity'->>'version'
                OR :model = 'factor-challenger:' ||
                    (match->'comparison'->'challenger'->'identity'->>'artifact'))
           AND (CAST(:category AS text) IS NULL OR
               jsonb_typeof(match->'factor_review'->'categories'->CAST(:category AS text)
                            ->'research_mean')='number'
+               OR jsonb_typeof(match->'factor_review'->'categories'->CAST(:family AS text)
+                        ->'thresholds_at_least'->CAST(:minimum AS text))='number'
+               OR jsonb_exists(match->'factor_review'->'period_probabilities', :category)
+               OR jsonb_exists(match->'factor_review'->'joint_goals', :category)
                OR jsonb_exists(match->'comparison'->'challenger'->'probabilities', :category)
+               OR jsonb_exists(match->'comparison'->'reference'->'probabilities', :category)
+               OR match->'count_forecasts' @>
+                   jsonb_build_array(jsonb_build_object('category', CAST(:category AS text)))
                OR jsonb_exists(match->'probabilities', :category))
-        ORDER BY s.fixture, (s.key=COALESCE(o.fact->>'forecast','')) DESC, s.audited DESC,
+        ORDER BY s.fixture, s.audited DESC,
                  (jsonb_typeof(s.match->'comparison'->'challenger')='object') DESC NULLS LAST,
                  s.created_at DESC, s.key DESC
-    ), originals AS (
-        SELECT DISTINCT ON (fixture) fixture, key FROM snapshots
-        WHERE audited AND jsonb_typeof(match->'probabilities'->'result')='array'
-        ORDER BY fixture, created_at, key
     ), conflicts AS (SELECT DISTINCT data->>'fixture' AS fixture FROM football.research
                      WHERE kind='outcome_conflict'),
     cards AS (
@@ -99,9 +119,15 @@ GRID = f"""
           CASE WHEN s.match->'comparison'->'challenger'->'identity'->>'artifact' IS NOT NULL
                THEN 'factor-challenger:' ||
                    (s.match->'comparison'->'challenger'->'identity'->>'artifact') END AS artifact,
-          s.match->'factor_review'->'categories' AS categories,
-          COALESCE(s.match->'comparison'->'challenger'->'probabilities'->'result',
-                   s.match->'probabilities'->'result') AS probabilities,
+          COALESCE(s.match->'comparison'->'challenger'->'probabilities',
+                   s.match->'comparison'->'reference'->'probabilities',
+                   s.match->'probabilities') AS stored_probabilities,
+          COALESCE(s.match->'comparison'->'challenger'->>'status',
+                   s.match->'comparison'->'reference'->>'status', 'reference') AS model_status,
+          s.match->>'abstention' AS abstention,
+          s.match->'conclusion'->>'text' AS conclusion_text,
+          s.match->'conclusion'->'probability' AS conclusion_probability,
+          s.match->'conclusion'->>'reason' AS conclusion_reason,
           CASE WHEN o.fact IS NOT NULL THEN 'settled'
                WHEN conflicts.fixture IS NOT NULL THEN 'quarantined'
                WHEN s.match->>'abstention' IS NOT NULL THEN 'abstained'
@@ -172,8 +198,35 @@ def snapshot_row(run: DailyRun, match: DailyMatch, verified: bool) -> dict[str, 
         "abstention": match.abstention,
         "baseline": comparison.reference.model_dump(mode="json")
         if comparison
-        else {"identity": {"version": match.model}, "probabilities": match.probabilities},
+        else {
+            "identity": {"version": match.model},
+            "status": "reference",
+            "probabilities": match.probabilities,
+        },
         "adaptive": challenger.model_dump(mode="json") if challenger else None,
+        "missing_adaptive": comparison.missing_challenger if comparison else None,
+        "category_reviews": {
+            name: value.model_dump(
+                mode="json",
+                include={
+                    "model",
+                    "research_mean",
+                    "reference_mean",
+                    "validation",
+                    "thresholds_at_least",
+                },
+            )
+            for name, value in factor_review.categories.items()
+        }
+        if factor_review
+        else {},
+        "joint_goals": factor_review.joint_goals if factor_review else {},
+        "period_probabilities": factor_review.period_probabilities if factor_review else {},
+        "reconciled_means": factor_review.reconciled_means if factor_review else {},
+        "count_forecasts": [value.model_dump(mode="json") for value in match.count_forecasts],
+        "conclusion": safe_json(match.conclusion.model_dump(mode="json"))
+        if match.conclusion
+        else None,
         "factors": {
             name: value.model_dump(mode="json") for name, value in factor_review.factors.items()
         }
@@ -195,6 +248,7 @@ class Fixtures:
 
     def list(self, opts: FixtureQuery) -> dict[str, Any]:
         start, end = cutoff_params(opts)
+        family, _, minimum = (opts.category or "").rpartition("_at_least_")
         params = opts.model_dump() | {
             "scope": self.scope,
             "start": start,
@@ -202,6 +256,8 @@ class Fixtures:
             "term": like(opts.q),
             "empty": not opts.q.strip(),
             "offset": opts.offset,
+            "family": family,
+            "minimum": minimum,
         }
         column = {
             "competition": "competition",
@@ -219,8 +275,13 @@ class Fixtures:
                 SELECT id, competition, season, home, away, kickoff, source_date, status,
                     provider, observed_at, result, record, researched_at, cutoff, audited,
                         original_record,
-                    settled_score, settled_half, model, artifact, probabilities, evaluation,
-                        completeness,
+                    settled_score, settled_half, model, artifact,
+                    stored_probabilities->'result' AS probabilities,
+                    stored_probabilities->'home_goals' AS home_goals,
+                    stored_probabilities->'away_goals' AS away_goals,
+                    stored_probabilities->'both_score'->1 AS both_score,
+                    evaluation, completeness, model_status, abstention,
+                    conclusion_text, conclusion_probability, conclusion_reason,
                     count(*) OVER () AS total
                 FROM cards {MATCH_FILTER}
                 ORDER BY {column} {order} NULLS LAST, id LIMIT :size OFFSET :offset
@@ -237,8 +298,20 @@ class Fixtures:
                 if opts.offset
                 else 0
             )
+        items = []
+        for row in results:
+            item = dict(row)
+            item.pop("total")
+            item["expected_home_goals"] = goal_mean(item.pop("home_goals"))
+            item["expected_away_goals"] = goal_mean(item.pop("away_goals"))
+            item["conclusion_text"] = safe_json(item["conclusion_text"])
+            actual = row["settled_score"]
+            item["result_evaluation"] = (
+                evaluate_result(row["probabilities"], (actual[0], actual[1])) if actual else None
+            )
+            items.append(item)
         return {
-            "items": [{k: v for k, v in row.items() if k != "total"} for row in results],
+            "items": items,
             "total": total or 0,
             "page": opts.page,
             "size": opts.size,
@@ -260,8 +333,22 @@ class Fixtures:
             if row is None:
                 raise NotFound("Fixture not found")
             fixture = Fixture.model_validate(row.payload)
-            confirmed = list(audited_matches(db, now, key))
-            known = {run.record_key for run, _ in confirmed}
+            confirmed = {run.record_key: match for run, match in audited_matches(db, now, key)}
+            outcome = db.scalar(
+                text(f"""
+                SELECT fact FROM ({OUTCOMES}) o WHERE fact->>'fixture'=:key
+                ORDER BY CAST(fact->>'forecast_at' AS timestamptz), key LIMIT 1
+                """),
+                {"key": key},
+            )
+            official = SettledForecast.model_validate(outcome) if outcome else None
+            original_key = (
+                official.forecast
+                if official
+                else next(
+                    (record for record, match in confirmed.items() if match.probabilities), None
+                )
+            )
             snapshots = list(
                 db.scalars(
                     select(ResearchRow)
@@ -269,20 +356,13 @@ class Fixtures:
                         ResearchRow.kind.in_(("daily_football", "daily_prospective_test")),
                         ResearchRow.data["rows"].contains([{"fixture": key}]),
                     )
-                    .order_by(ResearchRow.created_at, ResearchRow.key)
+                    .order_by(
+                        ResearchRow.key != (original_key or ""),
+                        ResearchRow.created_at,
+                        ResearchRow.key,
+                    )
                     .limit(60)
                 )
-            )
-            outcomes = (
-                db.execute(
-                    text(f"""
-                SELECT * FROM ({OUTCOMES}) o WHERE fact->>'fixture'=:key
-                ORDER BY CAST(fact->>'forecast_at' AS timestamptz), key LIMIT 10
-            """),
-                    {"key": key},
-                )
-                .mappings()
-                .all()
             )
             learning = (
                 db.execute(
@@ -303,17 +383,24 @@ class Fixtures:
             run = DailyRun.model_validate(record.data)
             run = run.model_copy(update={"record_key": record.key})
             stored.extend(
-                snapshot_row(run, entry, record.key in known)
+                snapshot_row(run, entry, record.key in confirmed)
                 for entry in run.rows
                 if entry.fixture == key
+                and (entry.abstention or (entry.kickoff and run.created_at < entry.kickoff))
             )
-        official = outcomes[0]["fact"] if outcomes else None
-        original = next(
-            (item for item in stored if official and item["record"] == official["forecast"]), None
-        )
-        if original is None:
-            original = next(
-                (item for item in stored if item["audited"] and not item["abstention"]), None
+        stored.sort(key=lambda item: (item["created_at"], item["record"]))
+        original = next((item for item in stored if item["record"] == original_key), None)
+        displayed = original if official or fixture.status == "finished" else None
+        if displayed is None and not official:
+            displayed = max(
+                stored,
+                key=lambda item: (
+                    item["audited"],
+                    item["adaptive"] is not None,
+                    item["created_at"],
+                    item["record"],
+                ),
+                default=None,
             )
         observations = self.football.enriched_match(key, now)
         stats = object_of(observations.get("stats"))
@@ -323,30 +410,8 @@ class Fixtures:
             else {}
         )
         observed_score = label(fixture)
-        evaluations = []
-        if official:
-            matched = next(
-                (match for run, match in confirmed if run.record_key == official["forecast"]), None
-            )
-            if matched and matched.comparison and (adaptive := matched.comparison.challenger):
-                for name, definition in adaptive.definitions.items():
-                    if name not in adaptive.probabilities:
-                        continue
-                    actual = actual_goal_event(definition, *official["score"])
-                    values = adaptive.probabilities[name]
-                    predicted = max(range(len(values)), key=values.__getitem__)
-                    evaluations.append(
-                        {
-                            "event": name,
-                            "actual": actual,
-                            "predicted": predicted,
-                            "correct": predicted == actual,
-                            "loss": loss(values, actual),
-                            "reference_loss": loss(
-                                matched.comparison.reference.probabilities[name], actual
-                            ),
-                        }
-                    )
+        matched = confirmed.get(official.forecast) if official else None
+        evaluations = evaluate_events(matched, official.score) if matched and official else []
         data = fixture.model_dump(mode="json")
         for source in (
             data["source"],
@@ -360,8 +425,9 @@ class Fixtures:
             "fixture": data,
             "competition_name": self.competitions.get(fixture.competition),
             "original": original,
+            "display_record": displayed["record"] if displayed else None,
             "snapshots": stored,
-            "settled": safe_json(official),
+            "settled": safe_json(official.model_dump(mode="json")) if official else None,
             "observed_statistics": observed,
             "observed_score": observed_score,
             "evidence": {

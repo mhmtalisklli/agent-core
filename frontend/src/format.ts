@@ -3,14 +3,15 @@ import { numeric, string } from './api'
 export const zone = 'Europe/Istanbul'
 const dateFormat = new Intl.DateTimeFormat('tr-TR', { timeZone: zone, day: '2-digit', month: 'short', year: 'numeric' })
 const clockFormat = new Intl.DateTimeFormat('tr-TR', { timeZone: zone, hour: '2-digit', minute: '2-digit' })
+const preciseClockFormat = new Intl.DateTimeFormat('tr-TR', { timeZone: zone, hour: '2-digit', minute: '2-digit', second: '2-digit' })
 const ymdFormat = new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' })
 
-export function dateTime(value: unknown, part: 'date' | 'time' | 'both' = 'both'): string {
+export function dateTime(value: unknown, part: 'date' | 'time' | 'both' | 'precise' = 'both'): string {
   const stamp = typeof value === 'string' || typeof value === 'number' ? new Date(value) : undefined
   if (!stamp || Number.isNaN(stamp.valueOf())) return '—'
   if (part === 'time') return clockFormat.format(stamp)
   if (part === 'date') return dateFormat.format(stamp)
-  return `${dateFormat.format(stamp)} · ${clockFormat.format(stamp)}`
+  return `${dateFormat.format(stamp)} · ${(part === 'precise' ? preciseClockFormat : clockFormat).format(stamp)}`
 }
 
 export function localDay(offset = 0, anchor = Date.now()): string {

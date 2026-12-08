@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -10,6 +10,20 @@ from sqlalchemy.exc import DBAPIError
 from agentcore.communication.models import OperatorRow
 from agentcore.contracts import StartRun
 from agentcore.dashboard.read import ReadStore, reader
+from agentcore.domains.football.contracts import Fixture, MatchResult, SourceObservation, Team
+from agentcore.domains.football.daily.math import categories
+from agentcore.domains.football.daily.outcomes import SettledForecast
+from agentcore.domains.football.daily.service import DailyMatch, DailyRun
+from agentcore.domains.football.repositories import FootballRepository, identity
+from agentcore.domains.football.research.events import (
+    REFERENCE,
+    FixtureComparison,
+    Registry,
+    goal_forecast,
+)
+from agentcore.domains.football.research.features import FeatureState
+from agentcore.domains.football.research.goal_audit import loss
+from agentcore.domains.football.research.models import grid
 from agentcore.domains.football.research.store import ResearchStore
 from agentcore.local.dashboard import app_for
 from agentcore.platform.schedule import Schedule
@@ -166,5 +180,143 @@ def test_dashboard_reads_artifact_without_exposing_full_matrix_or_runtime_files(
             details = client.get(f"{endpoint}/venue_attack_defence", params={"model": key})
             assert details.json()["measurements"]["home_goals"]["columns"]["home.goal"]["learned"]
             assert client.get("/.agentcore/runtime.env").status_code == 404
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_dashboard_preserves_the_settled_forecast_and_exposes_its_distributions(
+    settings, service, paired
+):
+    settings = settings.model_copy(update={"football_enabled": True})
+    now = datetime.now(UTC)
+    kickoff = now - timedelta(hours=3)
+    tag = uuid4().hex
+    fixture = Fixture(
+        competition="eng_pl",
+        season="2026-27",
+        home=Team(id=tag, name=f"Dashboard Home {tag}"),
+        away=Team(id=f"away-{tag}", name="Dashboard Away"),
+        source_date=kickoff.date(),
+        kickoff=kickoff,
+        status="finished",
+        result=MatchResult(home=1, away=2, regulation=(1, 2), half_time=(0, 1)),
+        source=SourceObservation(
+            provider="football_data",
+            source_id=tag,
+            url="https://example.test/fixture",
+            retrieved_at=now,
+        ),
+    )
+    FootballRepository(service.sessions).ingest([fixture])
+    key = identity(fixture)
+    registry = Registry(thresholds={"total_goals": (2, 3)})
+    reference_values = categories(grid(2.2, 0.8))
+
+    def save(version, start, challenger_rates=None):
+        comparison = None
+        if challenger_rates:
+            challenger = goal_forecast(
+                REFERENCE.model_copy(update={"name": "adaptive", "version": version}),
+                start,
+                challenger_rates,
+                registry,
+                status="research",
+            )
+            comparison = FixtureComparison(
+                reference=goal_forecast(REFERENCE, start, (2.2, 0.8), registry),
+                challenger=challenger,
+            )
+        created = start + timedelta(minutes=5)
+        record = f"dashboard-test:{tag}:{version}"
+        run = DailyRun(
+            day=start.date(),
+            start=start,
+            end=kickoff + timedelta(hours=4),
+            created_at=created,
+            rows=[
+                DailyMatch(
+                    fixture=key,
+                    opposition=(fixture.home.name, fixture.away.name),
+                    competition=fixture.competition,
+                    kickoff=kickoff,
+                    source="known-schedule",
+                    observed_at=start,
+                    snapshot=FeatureState().feature(fixture, start, "prospective"),
+                    factors=[],
+                    synthesis=[],
+                    probabilities=reference_values,
+                    abstention=None,
+                    comparison=comparison,
+                )
+            ],
+            counts={"eng_pl": 1},
+        )
+        with service.sessions.begin() as db:
+            ResearchStore.put(db, record, "daily_football", run.model_dump(mode="json"), created)
+            ResearchStore.put(
+                db,
+                f"{record}:audit",
+                "daily_audit",
+                {"record_key": record, "passed": [key], "flags": {}},
+                created,
+            )
+        return record, created, comparison
+
+    original, timestamp, comparison = save(
+        "original", kickoff - timedelta(hours=2), (1.8, 1.2) if paired else None
+    )
+    later, _, _ = save("later", kickoff - timedelta(hours=1), (0.8, 2.2))
+    with service.sessions.begin() as db:
+        settlement = SettledForecast(
+            fixture=key,
+            competition="eng_pl",
+            forecast=original,
+            forecast_at=timestamp,
+            kickoff=kickoff,
+            score=(1, 2),
+            half_time=(0, 1),
+            model="daily-goal-grid-v1",
+            source=fixture.source,
+        )
+        ResearchStore.put(
+            db, f"outcome:{tag}", "daily_outcome", settlement.model_dump(mode="json"), now
+        )
+
+    engine = reader(settings)
+    app = app_for(settings, service, None, lambda: {}, ReadStore(engine), Path("frontend/dist"))
+    try:
+        with TestClient(app, base_url=URL, client=("127.0.0.1", 50123), headers=CLIENT) as client:
+            endpoint = "/api/control/football/fixtures"
+            filters = {"view": "all", "q": tag}
+            listing = client.get(endpoint, params=filters).raise_for_status().json()
+            assert listing["total"] == 1
+            row = listing["items"][0]
+            assert row["record"] == row["original_record"] == original
+            assert row["settled_score"] == [1, 2]
+            assert row["probabilities"] == (
+                comparison.challenger.probabilities["result"]
+                if comparison
+                else reference_values["result"]
+            )
+            assert row["expected_home_goals"] > row["expected_away_goals"]
+            assert 0 < row["both_score"] < 1
+            assert row["result_evaluation"]["correct"] is False
+            assert client.get(endpoint, params=filters | {"model": "later"}).json()["total"] == 0
+            detail = client.get(f"{endpoint}/{key}").raise_for_status().json()
+            assert detail["original"]["record"] == detail["display_record"] == original
+            assert detail["settled"]["forecast"] == original
+            assert [entry["record"] for entry in detail["snapshots"]] == [original, later]
+            entries = {entry["event"]: entry for entry in detail["evaluations"]}
+            assert entries["result"]["actual"] == 2
+            assert entries["result"]["reference"]["loss"] == pytest.approx(
+                loss(reference_values["result"], 2)
+            )
+            assert (entries["result"]["adaptive"] is not None) == paired
+            assert entries["both_score"]["actual"] == 1
+            assert entries["total_goals"]["actual"] == 3
+            if paired:
+                assert entries["at_least_3_goals"]["actual"] == 1
+                assert entries["scoreline"]["actual"] == 15
     finally:
         engine.dispose()

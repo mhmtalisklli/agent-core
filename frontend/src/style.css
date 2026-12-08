@@ -203,14 +203,48 @@ th.numeric, td.numeric { text-align: right; font-variant-numeric: tabular-nums; 
 .steps { margin: 0; padding: 0 16px 12px; list-style: none; display: grid; gap: 6px; }
 .steps li { border-left: 2px solid var(--blue-bright); padding: 5px 7px; display: grid; grid-template-columns: 1fr auto; gap: 5px; align-items: center; }
 .steps small { color: var(--quiet); }
-.match-title { padding: 7px 1px; }
-.match-title h3 { font-size: 23px; font-weight: 670; line-height: 1.2; }
+.fixtures-grid td { vertical-align: middle; }
+.fixtures-grid td:nth-child(3) { min-width: 165px; }
+.fixtures-grid td:nth-child(4) { min-width: 305px; }
+.fixtures-grid .row-link { white-space: normal; }
+.fixture-forecast, .fixture-check { display: grid; justify-items: start; gap: 5px; }
+.fixture-chances, .fixture-forecast-summary, .fixture-model { display: flex; gap: 4px 10px; flex-wrap: wrap; align-items: center; }
+.fixture-chances { display: grid; grid-template-columns: repeat(3, max-content); column-gap: 19px; color: var(--quiet); font-size: 11px; }
+.fixture-chances span { display: grid; gap: 2px; white-space: nowrap; }
+.fixture-chances b { color: var(--text); font-size: 13px; font-variant-numeric: tabular-nums; }
+.fixture-forecast-summary { color: var(--quiet); font-size: 11.5px; }
+.fixture-forecast-summary b { color: var(--text); }
+.fixture-finding { font-size: 11px; color: var(--quiet); white-space: normal; }
+.fixture-model { font-size: 10px; color: var(--quiet); overflow-wrap: anywhere; }
+.fixture-score { font-size: 15px; font-variant-numeric: tabular-nums; }
+.match-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.match-title { padding: 7px 1px; min-width: 0; }
+.match-title h3 { font-size: 23px; font-weight: 670; line-height: 1.2; overflow-wrap: anywhere; }
 .match-title span { color: var(--quiet); margin-top: 5px; display: inline-block; }
-.result-chances { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; padding: 0 10px 10px; text-align: center; }
-.result-chances > div { padding: 8px 4px; border-radius: 5px; background: var(--soft); }
-.result-chances .lead { background: var(--blue-bg); color: var(--blue); }
-.result-chances span { display: block; font-size: 10px; color: var(--quiet); }
-.result-chances b { display: block; margin-top: 5px; }
+.match-score { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; display: grid; text-align: center; flex-shrink: 0; }
+.match-score small { color: var(--quiet); font-size: 10px; }
+.match-score strong { font-size: 24px; font-variant-numeric: tabular-nums; }
+.drawer:has(.match-detail) { width: min(930px, 100%); }
+.football-note { padding: 10px 14px; color: var(--quiet); font-size: 12px; line-height: 1.45; }
+.metric-help { display: inline-flex; align-items: center; gap: 5px; }
+.metric-help abbr { text-decoration: none; cursor: help; color: var(--blue); }
+.forecast-sections { display: grid; gap: 9px; min-width: 0; }
+.forecast-section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; min-width: 0; }
+.forecast-section > summary { list-style: none; cursor: pointer; padding: 12px 14px; display: flex; align-items: center; gap: 9px; font-weight: 650; }
+.forecast-section > summary::-webkit-details-marker { display: none; }
+.forecast-section > summary::before { content: '›'; font-size: 19px; line-height: 1; color: var(--blue); }
+.forecast-section[open] > summary::before { transform: rotate(90deg); }
+.forecast-section > summary small { display: block; margin-top: 4px; font-size: 11px; font-weight: 400; color: var(--quiet); }
+.forecast-states { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; margin-left: auto; }
+.forecast-section-body { border-top: 1px solid var(--line); }
+.distribution-block + .distribution-block { border-top: 1px solid var(--line); }
+.distribution-block h3 { font-size: 12px; margin: 10px 14px 7px; font-weight: 650; }
+.football-probability { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.football-probability meter { width: clamp(24px, 7vw, 75px); height: 7px; }
+.football-probability meter::-webkit-meter-bar { border: 0; background: var(--soft); }
+.football-probability meter::-webkit-meter-optimum-value { background: var(--blue-bright); border-radius: 3px; }
+.football-probability b { display: inline-block; min-width: 46px; }
+.football-disclosure > .detail-stack { padding: 8px 10px 12px; }
 .related-links, .totals-strip { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; font-size: 12px; }
 .totals-strip { border-top: 1px solid var(--line); padding: 8px 13px; color: var(--quiet); }
 .intro { color: var(--quiet); line-height: 1.45; }

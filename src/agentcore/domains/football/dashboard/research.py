@@ -639,6 +639,7 @@ class ResearchView:
             result.append(
                 {
                     "id": name,
+                    "family": family,
                     "thresholds": registry.thresholds.get(name, ()),
                     "independent": object_of(bundle.get("independent_goals")).get(name),
                     "historical": joint.get(name),

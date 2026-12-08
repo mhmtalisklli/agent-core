@@ -29,7 +29,7 @@ test('the local build renders live records across every primary page', async ({ 
   await expect(page.getByRole('table').first()).toBeVisible()
   const firstMatch = page.locator('main tbody .row-link').first()
   await firstMatch.click()
-  await expect(page.getByRole('dialog')).toContainText('İlk araştırma kaydı')
+  await expect(page.getByRole('dialog')).toContainText('İlk model tahmini')
   await page.getByRole('button', { name: 'Ayrıntıyı kapat' }).click()
   await page.getByRole('tab', { name: 'Tarihsel maçlar' }).click()
   await expect(page.getByRole('button', { name: 'Sonraki sayfa' })).toBeEnabled()
@@ -79,4 +79,51 @@ test('a failed refresh leaves the last measurement visible and marks it stale', 
   await expect(page.getByRole('alert')).toContainText('Son alınan ölçüm gösteriliyor.')
   await expect(page.getByText(/Önceki ölçüm/)).toBeVisible()
   await expect(agents).toHaveText(previous!)
+})
+
+test('football shows saved probabilities, category evidence and the original result evaluation', async ({ page, request }) => {
+  type FixtureRow = { id: string; home: string; away: string; probabilities?: number[]; both_score?: number;
+    result_evaluation?: { correct: boolean }; settled_score?: [number, number] }
+  const headers = { 'X-AgentCore-Client': 'dashboard' }
+  const football = '/api/control/football/fixtures'
+  const fixtures = async (view: string): Promise<FixtureRow[]> => {
+    const response = await request.get(football, { params: { view, size: 100 }, headers })
+    expect(response.ok()).toBeTruthy()
+    return (await response.json()).items
+  }
+  const recent = (await fixtures('today')).find(row => row.probabilities?.length === 3)
+  const settled = (await fixtures('yesterday')).find(row => row.result_evaluation && row.settled_score)
+  test.skip(!recent || !settled, 'The operational database has no saved current and settled previous day fixture pair')
+  const match = (row: FixtureRow) => `${row.home} – ${row.away}`
+  const percent = new Intl.NumberFormat('tr-TR', { maximumFractionDigits: 1 })
+  await page.goto('/#football')
+  const todayMatch = page.getByRole('row').filter({ hasText: match(recent!) })
+  const result = todayMatch.getByLabel('Kayıtlı maç sonucu olasılıkları')
+  for (const probability of recent!.probabilities!) await expect(result).toContainText(`%${percent.format(probability * 100)}`)
+  if (recent!.both_score !== null && recent!.both_score !== undefined) await expect(todayMatch).toContainText('Karşılıklı gol')
+  await todayMatch.getByRole('link', { name: match(recent!) }).click()
+  const detail = page.getByRole('dialog')
+  await expect(detail).toContainText('Tahminde kullanılan son veri zamanı')
+  for (const heading of ['Maç sonucu dağılımı', 'Goller ve kesin skor', 'İlk yarı', 'İkinci yarı', 'Kornerler', 'Kartlar', 'Şutlar', 'İsabetli şutlar', 'Diğer kayıtlı kategoriler']) {
+    await expect(detail.locator('.forecast-section > summary').filter({ hasText: new RegExp(`^${heading}(?:$|[^a-z])`) }).first()).toBeVisible()
+  }
+  const goals = detail.locator('.forecast-section').filter({ has: page.locator('summary', { hasText: 'Goller ve kesin skor' }) })
+  await goals.locator('summary').first().click()
+  await expect(goals.getByRole('heading', { name: 'İki takımın da gol atması' })).toBeVisible()
+  await expect(goals.getByRole('heading', { name: 'Ev sahibi golleri' })).toBeVisible()
+  await expect(goals.getByText('Kalan 7 olasılık').first()).toBeVisible()
+  const corners = detail.locator('.forecast-section').filter({ has: page.locator('summary', { hasText: 'Kornerler' }) })
+  await corners.locator('summary').first().click()
+  await expect(corners.locator('.forecast-section-body')).toBeVisible()
+  await expect(detail.getByRole('heading', { name: 'Kaynak ve gözlenen istatistikler' })).toHaveCount(0)
+  await detail.getByText('Teknik kanıtlar ve kaynaklar', { exact: true }).click()
+  await expect(detail.getByRole('heading', { name: 'Kaynak ve gözlenen istatistikler' })).toBeVisible()
+  await page.getByRole('button', { name: 'Ayrıntıyı kapat' }).click()
+  await page.getByRole('tab', { name: 'Dünün maçları' }).click()
+  const yesterdayMatch = page.getByRole('row').filter({ hasText: match(settled!) })
+  await expect(yesterdayMatch).toContainText(settled!.settled_score!.join('–'))
+  await expect(yesterdayMatch.getByText(settled!.result_evaluation!.correct ? 'Doğru' : 'Yanlış', { exact: true })).toBeVisible()
+  await yesterdayMatch.getByRole('link', { name: match(settled!) }).click()
+  await expect(detail.getByRole('heading', { name: 'İlk model tahmini ve gerçekleşen sonuç' })).toBeVisible()
+  await expect(detail.getByRole('columnheader', { name: /Log kaybı/ })).toBeVisible()
 })

@@ -7,6 +7,7 @@ import { dateTime, num, percent, scoreline, short } from './format'
 import { Badge } from './components'
 import { label } from './labels'
 import type { PageProps } from './corePages'
+import { FixtureForecast, FootballDisclosure, ForecastSections, HistoricalEvaluation, modelName, researchName, VerdictBadge } from './footballForecasts'
 
 const football = '/football'
 const href = (page: string, detail: unknown) => `#${page}?detail=${encodeURIComponent(string(detail, ''))}`
@@ -14,17 +15,17 @@ const rowId = (row: RecordData, index: number) => string(row.id ?? row.key, Stri
 const options = (value: string[]): [string, string][] => value.map(key => [key, label(key)])
 const optionsFrom = (value: unknown): [string, string][] => Object.entries(object(value)).map(([key, name]) => [key, string(name)])
 const modelOptions = (models: RecordData[]) => models.map(row => [string(row.key), `${label(row.version)} · ${short(row.key, 23)}`] as [string, string])
+const dataCoverage: Record<string, string> = { complete: 'Tam veri', partial: 'Kısmi veri', missing: 'Eksik veri' }
 
-function ResultChances({ values }: { values: unknown }) {
-  if (!Array.isArray(values) || values.length !== 3) return <span className="muted-text">—</span>
-  const lead = values.indexOf(Math.max(...values))
-  return <div className="result-chances">{values.map((value, index) => <div className={index === lead ? 'lead' : ''} key={index}>
-    <span>{['Ev sahibi', 'Beraberlik', 'Deplasman'][index]}</span><b>{percent(value, true)}</b>
-  </div>)}</div>
+function EvaluationStatus({ value }: { value: unknown }) {
+  if (value === 'settled') return <Badge value="settled">Sonuç doğrulandı</Badge>
+  if (value === 'pending') return <Badge value="pending">Doğrulama bekliyor</Badge>
+  if (value === 'quarantined') return <Badge value="quarantined">Kaynaklar çelişiyor</Badge>
+  return <Badge value={value}>{value === 'unavailable' ? 'Değerlendirme yok' : label(value)}</Badge>
 }
 
-function SnapshotDetail({ record }: { record: RecordData }) {
-  const adaptive = object(record.adaptive), baseline = object(record.baseline)
+function SnapshotEvidence({ record }: { record: RecordData }) {
+  const adaptive = object(record.adaptive)
   const factors = object(record.factors)
   const consumed = object(record.consumed)
   const names = Object.keys(consumed)
@@ -33,11 +34,6 @@ function SnapshotDetail({ record }: { record: RecordData }) {
   const feature = object(consumed[target])
   const featureFields = Object.entries(object(feature.observed)).map<RecordData>(([id, data]) => ({ id, ...object(data) }))
   return <div className="detail-stack">
-    <Facts items={[[ 'Kaydedildi', dateTime(record.created_at)], ['Bilgi kesimi', dateTime(record.cutoff)],
-      ['Denetim', <Badge value={record.audited ? 'validated' : 'unknown'} />], ['Tür', record.mode === 'daily' ? 'Günlük araştırma' : 'Maç öncesi deney'],
-      ['Tahmin vermeme nedeni', string(record.abstention)]]} />
-    <div className="split-cards"><Panel title="Referans maç sonucu"><ResultChances values={object(baseline.probabilities).result} /></Panel>
-      <Panel title="Çok faktörlü maç sonucu"><ResultChances values={object(adaptive.probabilities).result} /></Panel></div>
     {Object.keys(adaptive).length > 0 && <div className="related-links">
       <LinkRow href={href('models', `factor-challenger:${string(object(adaptive.identity).artifact)}`)}>Model belgesini aç <ArrowRight size={15} /></LinkRow>
       <span className="quiet">{string(adaptive.calibration)}</span>
@@ -58,33 +54,65 @@ function SnapshotDetail({ record }: { record: RecordData }) {
       ]} /></details>
     </Panel>
     <Panel title="Uzman katkıları ve senaryolar"><Structured value={{ katkılar: record.contributions, bağlam: record.context, senaryo: record.scenario, uyarılar: record.warnings }} /></Panel>
+    <Panel title="Kayıtlı model kanıtı"><Structured value={{ referans: record.baseline, çok_faktörlü: record.adaptive,
+      kategori_durumları: record.category_reviews, birleşik_ortalamalar: record.reconciled_means,
+      deneysel_goller: record.joint_goals, yarılar: record.period_probabilities, sayım_modelleri: record.count_forecasts,
+      kayıtlı_sonuç: record.conclusion, tahmin_verilmeme_nedeni: record.abstention, model_eksikliği: record.missing_adaptive }} /></Panel>
   </div>
 }
 
-function MatchView({ data }: { data: RecordData }) {
+function MatchView({ data, categories }: { data: RecordData; categories: RecordData[] }) {
   const fixture = object(data.fixture), home = object(fixture.home), away = object(fixture.away)
   const snapshots = rows(data.snapshots)
   const [current, setCurrent] = useState('')
   const original = object(data.original)
-  const selected = snapshots.find(row => row.record === current) ?? (original.record ? original : snapshots.at(-1))
   const actual = object(data.settled)
-  return <><header className="match-title"><h3>{string(home.name)} <span>–</span> {string(away.name)}</h3><span>{string(data.competition_name)} · {dateTime(fixture.kickoff)}</span></header>
-    <Facts items={[[ 'Statü', <Badge value={fixture.status} />], ['Sonuç', scoreline(actual.score ?? fixture.result)],
-      ['İlk yarı', scoreline(actual.half_time ?? object(fixture.result).half_time)], ['Sezon', string(fixture.season)],
-      ['İlk araştırma kaydı', dateTime(original.created_at)], ['Uzlaşma', actual.forecast ? 'Doğrulandı' : 'Bekliyor']]} />
-    <Panel title="Kaynak ve gözlenen istatistikler"><Structured value={{ kaynak: fixture.source, ikinci_kaynak: fixture.corroboration,
-      alan_kaynakları: fixture.field_sources, istatistikler: data.observed_statistics, doğrulama: data.evidence }} /></Panel>
-    {selected ? <><div className="filters standalone"><Select title="Maç öncesi araştırma kaydı" value={selected.record}
-      options={snapshots.map(row => [string(row.record), `${dateTime(row.created_at)}${row.record === original.record ? ' · İlk doğrulanmış kayıt' : ''}`])} onChange={setCurrent} /></div>
-      <SnapshotDetail key={string(selected.record)} record={selected} /></> : <Empty text="Bu maç için saklanmış maç öncesi araştırma bulunamadı." />}
-    <Panel title="Orijinal araştırmanın olay değerlendirmesi"><Table rows={rows(data.evaluations)} rowKey={row => string(row.event)} columns={[
-      { key: 'event', title: 'Olay', cell: row => label(row.event) },
-      { key: 'correct', title: 'Değerlendirme', cell: row => <Badge value={row.correct ? 'succeeded' : 'failed'}>{row.correct ? 'İsabetli' : 'İsabetsiz'}</Badge> },
-      { key: 'loss', title: 'Deneysel log kaybı', cell: row => num(row.loss, 4), numeric: true },
-      { key: 'reference_loss', title: 'Referans log kaybı', cell: row => num(row.reference_loss, 4), numeric: true },
-    ]} /></Panel>
-    <Panel title="İlgili öğrenme kayıtları"><Structured value={data.learning} /></Panel>
-  </>
+  const selected = snapshots.find(row => row.record === (current || data.display_record))
+  const conclusion = object(selected?.conclusion)
+  const final = actual.score ?? object(fixture.result).regulation ?? fixture.result
+  const half = actual.half_time ?? object(fixture.result).half_time
+  const observed = { ...object(data.observed_statistics) }
+  if (Array.isArray(actual.score) && Array.isArray(actual.half_time)) {
+    const [homeGoals, awayGoals] = actual.score, [firstHome, firstAway] = actual.half_time
+    if (homeGoals >= firstHome && awayGoals >= firstAway) Object.assign(observed, {
+      first_half_goals: firstHome + firstAway, first_half_home_goals: firstHome, first_half_away_goals: firstAway,
+      second_half_goals: homeGoals + awayGoals - firstHome - firstAway, second_half_home_goals: homeGoals - firstHome, second_half_away_goals: awayGoals - firstAway,
+    })
+  }
+  return <div className="detail-stack match-detail">
+    <header className="match-heading"><div className="match-title"><h3>{string(home.name)} <span>–</span> {string(away.name)}</h3>
+      <span>{fixture.competition ? label(fixture.competition) : string(data.competition_name)} · {dateTime(fixture.kickoff)} · TSİ</span></div>
+      <div className="match-score">{final ? <><small>Gerçekleşen skor</small><strong>{scoreline(final)}</strong>
+        {half ? <small>İlk yarı {scoreline(half)}</small> : null}</> : <Badge value={fixture.status} />}</div></header>
+    <Facts items={[[ 'Maç durumu', <Badge value={fixture.status} />],
+      ['Sonuç doğrulama', <EvaluationStatus value={actual.forecast ? 'settled' : snapshots.length ? 'pending' : 'unavailable'} />],
+      ['Sezon', string(fixture.season)], ['İlk model tahmini', dateTime(actual.forecast_at ?? original.created_at, 'precise')]]} />
+    <HistoricalEvaluation data={data} original={original} />
+    {(snapshots.length > 1 || snapshots.length > 0 && !selected) && <div className="filters standalone">
+      <Select title="Gösterilen maç önü tahmini" value={selected?.record ?? ''} all={!selected ? 'Kayıt seçin' : undefined}
+        options={snapshots.map(row => [string(row.record), `${dateTime(row.created_at)}${row.record === original.record ? ' · İlk model tahmini' : ''}`])} onChange={setCurrent} />
+    </div>}
+    {selected ? <>
+      <Panel title="Kayıtlı model tahmini">
+        <Facts items={[
+          ['Model', modelName(object(selected.adaptive ?? selected.baseline))], ['Kaydedildi', dateTime(selected.created_at, 'precise')],
+          ['Tahminde kullanılan son veri zamanı', dateTime(selected.cutoff, 'precise')],
+          ['Kayıt denetimi', selected.audited ? 'Geçti' : 'Doğrulanmadı'],
+        ]} />
+        {conclusion.text ? <p className="football-note">{string(conclusion.text)} {numeric(conclusion.probability) !== undefined && percent(conclusion.probability, true)}</p>
+          : selected.abstention ? <p className="football-note">Model bu maç için tahmin vermedi.</p>
+          : conclusion.reason === 'no_category_meets_reliability' && <p className="football-note">Güvenilir bir sonuç seçmek için kanıt yetersiz. Kayıtlı olasılıklar aşağıda.</p>}
+      </Panel>
+      <ForecastSections key={string(selected.record)} record={selected} categories={categories} observed={observed} />
+    </> : <Empty text="Bu maç için gösterilebilecek özgün maç önü tahmini bulunamadı." />}
+    <FootballDisclosure title="Teknik kanıtlar ve kaynaklar">
+      <div className="detail-stack"><Panel title="Kaynak ve gözlenen istatistikler"><Structured value={{ kaynak: fixture.source, ikinci_kaynak: fixture.corroboration,
+        alan_kaynakları: fixture.field_sources, istatistikler: data.observed_statistics, doğrulama: data.evidence }} /></Panel>
+        {selected && <SnapshotEvidence key={string(selected.record)} record={selected} />}
+        <Panel title="İlgili öğrenme kayıtları"><Structured value={data.learning} /></Panel>
+      </div>
+    </FootballDisclosure>
+  </div>
 }
 
 export function FootballPage({ detail, close }: PageProps) {
@@ -95,16 +123,19 @@ export function FootballPage({ detail, close }: PageProps) {
   const models = useRemote<Page>(endpoint(`${football}/models`, { size: 100 }), 45_000)
   const detailRemote = useRemote<RecordData>(detail ? endpoint(`${football}/fixtures/${encodeURIComponent(detail)}`) : undefined, 40_000)
   const columns: Column<RecordData>[] = [
-    { key: 'kickoff', title: 'Başlama · TSİ', sortable: true, cell: row => row.kickoff ? dateTime(row.kickoff) : `${dateTime(row.source_date, 'date')} · saat eksik` },
-    { key: 'competition', title: 'Organizasyon', sortable: true, cell: row => label(row.competition) },
-    { key: 'home', title: 'Maç', sortable: true, cell: row => <><LinkRow href={href('football', row.id)}>{string(row.home)} – {string(row.away)}</LinkRow><small className="cell-sub">{row.season as string}</small></> },
-    { key: 'status', title: 'Durum', sortable: true, cell: row => <Badge value={row.status} /> },
-    { key: 'result', title: 'Skor', numeric: true, cell: row => <>{scoreline(row.settled_score ?? row.result)}{Array.isArray(row.settled_half) && <small className="cell-sub">İY {scoreline(row.settled_half)}</small>}</> },
-    { key: 'research', title: 'Araştırma kaydı', sortable: true, cell: row => row.record ? <><LinkRow href={href('football', row.id)}>{string(row.model)}</LinkRow><small className="cell-sub">{dateTime(row.researched_at)}</small></> : '—' },
-    { key: 'evaluation', title: 'Uzlaşma', sortable: true, cell: row => <Badge value={row.evaluation} /> },
-    { key: 'completeness', title: 'Veri kapsamı', cell: row => <Badge value={row.completeness} /> },
+    { key: 'kickoff', title: 'Başlama · TSİ', sortable: true, cell: row => <><b>{row.kickoff ? dateTime(row.kickoff, 'time') : 'Saat eksik'}</b>
+      <small className="cell-sub">{dateTime(row.kickoff ?? row.source_date, 'date')}</small></> },
+    { key: 'competition', title: 'Organizasyon', sortable: true, cell: row => <>{label(row.competition)}<small className="cell-sub">{string(row.season)}</small></> },
+    { key: 'home', title: 'Maç', sortable: true, cell: row => <LinkRow href={href('football', row.id)}>{string(row.home)} – {string(row.away)}</LinkRow> },
+    { key: 'research', title: 'Kayıtlı model tahmini', sortable: true, cell: row => <FixtureForecast row={row} /> },
+    { key: 'result', title: 'Gerçekleşen skor', numeric: true, cell: row => <><b className="fixture-score">{scoreline(row.settled_score ?? object(row.result).regulation ?? row.result)}</b>
+      {(row.settled_half ?? object(row.result).half_time) ? <small className="cell-sub">İlk yarı {scoreline(row.settled_half ?? object(row.result).half_time)}</small> : null}</> },
+    { key: 'evaluation', title: 'Sonuç doğrulama', sortable: true, cell: row => <div className="fixture-check"><EvaluationStatus value={row.evaluation} />
+        {row.result_evaluation ? <VerdictBadge value={object(row.result_evaluation).correct} /> : null}</div> },
+    { key: 'status', title: 'Maç durumu', sortable: true, cell: row => <div className="fixture-check"><Badge value={row.status} />
+      <small className="muted-text">{dataCoverage[string(row.completeness)] ?? 'Veri bilinmiyor'}</small></div> },
   ]
-  return <><PageTitle title="Futbol" detail="On organizasyonun maç takvimi ve özgün araştırma kayıtları" actions={<Live asOf={remote.asOf} stale={Boolean(remote.error)} refresh={remote.refresh} />} />
+  return <><PageTitle title="Futbol" detail="Maç takvimi, kayıtlı model tahminleri ve gerçekleşen sonuçlar" actions={<Live asOf={remote.asOf} stale={Boolean(remote.error)} refresh={remote.refresh} />} />
     <Tabs active={period} change={setPeriod} name="Maç dönemi" items={[[ 'today', 'Bugünün maçları'], ['yesterday', 'Dünün maçları'], ['all', 'Tarihsel maçlar']]} />
     <Panel><div className="filters wrap">
       <Search placeholder="Takım veya organizasyon ara" value={filters.values.q} onChange={value => filters.set('q', value)} />
@@ -114,13 +145,14 @@ export function FootballPage({ detail, close }: PageProps) {
     </div><details className="advanced-filters"><summary>Araştırma, sezon ve kapsam filtreleri</summary><div className="filters wrap">
       <Search placeholder="Sezon (2026-27)" value={filters.values.season} onChange={value => filters.set('season', value)} />
       <Select title="Model" all="Tümü" options={modelOptions(models.data?.items ?? [])} value={filters.values.model} onChange={value => filters.set('model', value)} />
-      <Select title="İstatistik kategorisi" all="Tümü" options={options((categories.data ?? []).map(item => string(item.id)))} value={filters.values.category} onChange={value => filters.set('category', value)} />
-      <Select title="Uzlaşma" all="Tümü" options={options(['settled', 'pending', 'abstained', 'unavailable', 'quarantined'])} value={filters.values.evaluation} onChange={value => filters.set('evaluation', value)} />
+      <Select title="İstatistik kategorisi" all="Tümü" options={(categories.data ?? []).map(item => [string(item.id), researchName(string(item.id))])} value={filters.values.category} onChange={value => filters.set('category', value)} />
+      <Select title="Sonuç doğrulama" all="Tümü" options={[[ 'settled', 'Sonuç doğrulandı'], ['pending', 'Doğrulama bekliyor'],
+        ['abstained', 'Tahmin verilmedi'], ['unavailable', 'Değerlendirme yok'], ['quarantined', 'Kaynaklar çelişiyor']]} value={filters.values.evaluation} onChange={value => filters.set('evaluation', value)} />
       <Select title="Veri kapsamı" all="Tümü" options={options(['complete', 'partial', 'missing'])} value={filters.values.completeness} onChange={value => filters.set('completeness', value)} />
       <button className="btn" onClick={filters.reset}>Filtreleri temizle</button>
-    </div></details><RemoteContent remote={remote}>{data => <><Table rows={data.items} rowKey={rowId} columns={columns} onSort={filters.sort}
-      sort={String(filters.values.sort)} direction={String(filters.values.direction)} /><Pagination page={data} change={value => filters.set('page', value)} /></>}</RemoteContent></Panel>
-    {detail && <Drawer title="Maç ayrıntısı" overline="Futbol araştırması" close={close}><RemoteContent remote={detailRemote}>{data => <MatchView key={detail} data={data} />}</RemoteContent></Drawer>}
+    </div></details><RemoteContent remote={remote}>{data => <div className="fixtures-grid"><Table rows={data.items} rowKey={rowId} columns={columns} onSort={filters.sort}
+      sort={String(filters.values.sort)} direction={String(filters.values.direction)} /><Pagination page={data} change={value => filters.set('page', value)} /></div>}</RemoteContent></Panel>
+    {detail && <Drawer title="Maç ayrıntısı" overline="Futbol araştırması" close={close}><RemoteContent remote={detailRemote}>{data => <MatchView key={detail} data={data} categories={categories.data ?? []} />}</RemoteContent></Drawer>}
   </>
 }
 
