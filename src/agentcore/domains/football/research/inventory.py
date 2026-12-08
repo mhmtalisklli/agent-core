@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 VERSION = "football-data-utilization-v1"
 
 # Factor, source, measured field, use, interpretation and applicable categories.
-FACTORS = (
+FACTORS: tuple[tuple[str, str, str, str, str, str], ...] = (
     (
         "venue_attack_defence",
         "canonical",
@@ -371,6 +371,98 @@ FACTORS = (
         "blocked",
         "no permitted timestamped historical archive",
         "result/goals",
+    ),
+)
+
+
+FACTORS += (
+    (
+        "previous_fixture_difficulty",
+        "canonical",
+        "regulation",
+        "experimental",
+        "pre-match opponent Elo and relative difficulty",
+        "all",
+    ),
+    (
+        "historical_match_intensity",
+        "pitchapi",
+        "stats",
+        "experimental",
+        "observed shots on both sides and aerial duels as separate intensity proxies",
+        "goals/shots/cards/corners/halves",
+    ),
+    (
+        "cumulative_player_workload",
+        "pitchapi",
+        "players",
+        "experimental",
+        "observed player-minutes and dated matches over 7, 14 and 30 days",
+        "all",
+    ),
+    (
+        "extra_time_workload",
+        "canonical",
+        "regulation",
+        "experimental",
+        "extra time only when separately recorded",
+        "all",
+    ),
+    (
+        "travel_workload",
+        "local",
+        "venue_coordinates",
+        "blocked",
+        "measured geography and itinerary evidence required",
+        "all",
+    ),
+    (
+        "next_fixture_difficulty",
+        "canonical",
+        "dated_kickoff",
+        "experimental",
+        "verified future fixtures and opponent Elo at analysis cutoff",
+        "all",
+    ),
+    (
+        "next_fixture_importance",
+        "canonical",
+        "stage",
+        "experimental/context",
+        "current rules bounds and rest until next fixture",
+        "all",
+    ),
+    (
+        "future_fixture_congestion",
+        "canonical",
+        "dated_kickoff",
+        "experimental",
+        "known seven day calendar and higher-rated opponents",
+        "all",
+    ),
+    (
+        "cross_competition_schedule",
+        "canonical",
+        "dated_kickoff",
+        "experimental",
+        "identified fixtures across competitions",
+        "all",
+    ),
+    (
+        "qualification_and_relegation",
+        "canonical",
+        "regulation",
+        "experimental/context",
+        "versioned conservative W/D/L reachable rank scenarios",
+        "all",
+    ),
+    (
+        "aggregate_and_goal_difference",
+        "canonical",
+        "stage",
+        "experimental/context",
+        "verified first-leg aggregate and conditional goal difference",
+        "all",
     ),
 )
 

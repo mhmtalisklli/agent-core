@@ -19,6 +19,8 @@ from agentcore.communication.contracts import (
     InboxStatus,
     MessageContent,
     MessageDeliveryResult,
+    NotificationIntent,
+    NotificationPriority,
     OperatorBinding,
     OperatorIdentity,
 )
@@ -302,6 +304,43 @@ def test_outbox_failures_retry_deadline_and_rate_limit(service, harness):
     assert outbound[0].attempts == 2
     assert outbound[-1].external_delivery_id == "acknowledged"
     assert len(provider.delivered) == 1
+
+
+def test_outbox_keeps_correlated_pages_in_order_across_retry_and_restart(service, harness):
+    account, _, _, provider, clock = harness
+    correlation = uuid4()
+    with service.sessions.begin() as db:
+        conversation_id = db.scalar(
+            select(ConversationRow.id).where(ConversationRow.account_id == account.id)
+        )
+        assert conversation_id is not None
+        repository = CommunicationRepository(db)
+        for index, batch in enumerate((correlation, correlation, uuid4())):
+            page = NotificationIntent(
+                event_key=f"test-page-{index}",
+                conversation_id=conversation_id,
+                correlation_id=batch,
+                priority=NotificationPriority.NORMAL,
+                content=MessageContent(text=f"Page {index}"),
+            )
+            repository.enqueue(account.id, page, clock.now)
+            repository.enqueue(account.id, page, clock.now)
+
+    provider.results.append(MessageDeliveryResult(outcome=DeliveryOutcome.TEMPORARY))
+    engine = communication(service, harness)
+    with engine.start():
+        assert engine.deliver_next()
+        assert engine.deliver_next()
+        assert not engine.deliver_next()
+    assert [page.content.text for page in provider.delivered] == ["Page 2"]
+
+    clock.advance(2)
+    restarted = communication(service, harness)
+    with restarted.start():
+        while restarted.deliver_next():
+            pass
+    assert [page.content.text for page in provider.delivered] == ["Page 2", "Page 0", "Page 1"]
+    assert [row.attempts for row in messages(service, account)] == [2, 1, 1]
 
 
 def test_verified_notifications_approval_and_cross_owner_denial(settings, service, harness):

@@ -49,7 +49,7 @@ class AttemptStatus(StrEnum):
 
 
 class ExecutionPolicy(Contract):
-    timeout_seconds: float = Field(default=5, gt=0, le=60)
+    timeout_seconds: float = Field(default=5, gt=0, le=300)
     max_attempts: int = Field(default=2, ge=1, le=5)
     retry_delay_seconds: float = Field(default=0.1, ge=0, le=5)
 

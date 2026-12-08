@@ -121,7 +121,10 @@ notify_on_change = true
 id = "football_pitch_acquisition"
 workflow = "football_pitch_acquisition"
 cron = "7,37 * * * *"
-max_duration_seconds = 120
+max_duration_seconds = 270
+max_attempts = 2
+retry_seconds = 45
+resume_after_deadline = true
 notify_on_success = false
 
 [[schedules]]
@@ -129,6 +132,8 @@ id = "football_daily_refresh"
 workflow = "football_daily_preparation"
 cron = "45 7 * * *"
 missed = "skip"
+grace_seconds = 840
+max_duration_seconds = 150
 notify_on_success = false
 priority = 25
 max_attempts = 2
@@ -187,4 +192,12 @@ notify_on_success = true
 id = "football_advanced_counts"
 workflow = "football_advanced_counts"
 cron = "55 11 * * *"
+max_duration_seconds = 300
+notify_on_success = false
+
+[[schedules]]
+id = "football_advanced_readiness"
+workflow = "football_advanced_counts"
+cron = "55 8,17 * * *"
+max_duration_seconds = 300
 notify_on_success = false

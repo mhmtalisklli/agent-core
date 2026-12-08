@@ -10,6 +10,7 @@ from hashlib import sha256
 from itertools import zip_longest
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from uuid import UUID
 
 import httpx
 from sqlalchemy import func, literal_column, select, text
@@ -486,6 +487,18 @@ async def collect(
     pending = upcoming + [
         item for pair in zip_longest(priority_stats, other) for item in pair if item is not None
     ]
+    now = datetime.now(UTC)
+    recent_outcomes = [
+        item
+        for item in pending
+        if item[0] in football.enabled
+        and item[2] in linked
+        and item[-1] in {"detail", "events", "stats"}
+        and (at := kickoff(item[3])) is not None
+        and now - timedelta(days=2) <= at < now
+    ][:30]
+    urgent = set(recent_outcomes)
+    pending = recent_outcomes + [item for item in pending if item not in urgent]
     remaining = max(0, maximum - adapter.attempts)
     profile_reserve = min(50, remaining // 10)
     selected = pending[: remaining - profile_reserve]
@@ -635,6 +648,7 @@ async def pitch_bulk(
     maximum: int = 0,
     refresh: bool = False,
     incremental: bool = False,
+    operation: UUID | None = None,
 ) -> dict[str, Any]:
     if not 0 <= maximum <= football.repository.pitch_limit - ROUTINE_RESERVE:
         raise ProviderFault("invalid_bulk_budget")
@@ -655,36 +669,58 @@ async def pitch_bulk(
                 limits=httpx.Limits(max_connections=6, max_keepalive_connections=6),
             ) as client:
                 adapter = PitchBulkClient(football.repository, client)
-                snapshots = cached_listings(football)
-                complete = len(snapshots) == 2 * len(football.enabled)
-                latest = read_rows(football, "pitch_refresh")
-                stale = (
-                    not latest
-                    or datetime.now(UTC) - latest[-1].created_at >= CURRENT_LISTING_MAX_AGE
-                )
-                if refresh or not complete or (incremental and stale):
-                    seasons = (
-                        (football.current, football.history)
-                        if refresh or not complete
-                        else (football.current,)
-                    )
-                    required = len(seasons) * (len(football.enabled) + 1)
-                    if maximum and maximum < required:
-                        return {"status": "discovery_budget_too_small", "required": required}
-                    snapshots.update(await discover(football, adapter, seasons))
-                plan = coverage(football, snapshots)
-                result = await collect(football, adapter, snapshots, maximum) if maximum else {}
-                links = persist_player_links(football) if maximum else {}
-                return {
-                    "status": adapter.stop_reason or "ready",
-                    "player_links": links,
-                    "requests": adapter.attempts,
-                    "quota": adapter.quota,
-                    "plan": plan,
-                    **result,
-                }
+                try:
+                    return await acquisition_pass(football, adapter, maximum, refresh, incremental)
+                finally:
+                    if operation is not None:
+                        now = datetime.now(UTC)
+                        with football.repository.sessions.begin() as db:
+                            record(
+                                db,
+                                f"pitch-run:{operation}",
+                                "pitch_run_receipt",
+                                {
+                                    "run": str(operation),
+                                    "attempted_http": adapter.attempts,
+                                    "provider_remaining": adapter.quota.get("x-quota-remaining"),
+                                    "stop_reason": adapter.stop_reason,
+                                },
+                                now,
+                            )
         finally:
             guard.execute(text("SELECT pg_advisory_unlock(913790439)"))
+
+
+async def acquisition_pass(
+    football: "FootballService",
+    adapter: PitchBulkClient,
+    maximum: int,
+    refresh: bool,
+    incremental: bool,
+) -> dict[str, Any]:
+    snapshots = cached_listings(football)
+    complete = len(snapshots) == 2 * len(football.enabled)
+    latest = read_rows(football, "pitch_refresh")
+    stale = not latest or datetime.now(UTC) - latest[-1].created_at >= CURRENT_LISTING_MAX_AGE
+    if refresh or not complete or (incremental and stale):
+        seasons = (
+            (football.current, football.history) if refresh or not complete else (football.current,)
+        )
+        required = len(seasons) * (len(football.enabled) + 1)
+        if maximum and maximum < required:
+            return {"status": "discovery_budget_too_small", "required": required}
+        snapshots.update(await discover(football, adapter, seasons))
+    plan = coverage(football, snapshots)
+    result = await collect(football, adapter, snapshots, maximum) if maximum else {}
+    links = persist_player_links(football) if maximum else {}
+    return {
+        "status": adapter.stop_reason or "ready",
+        "player_links": links,
+        "requests": adapter.attempts,
+        "quota": adapter.quota,
+        "plan": plan,
+        **result,
+    }
 
 
 def coverage(
@@ -850,15 +886,19 @@ async def scheduled_bulk(
     request: FootballInput,
 ) -> IngestionReport:
     context.require("football:pitch-acquire")
+    from agentcore.domains.football.daily.outcomes import ingest_recent_outcomes, record_settlements
     from agentcore.domains.football.research.repair import recover_turkish_archive
 
     try:
-        result = await pitch_bulk(football, maximum=220, incremental=True)
+        result = await pitch_bulk(football, maximum=220, incremental=True, operation=context.run_id)
     except ProviderFault as error:
         result = {"status": str(error)}
     repair = (
         recover_turkish_archive(football, datetime.now(UTC)) if result["status"] == "ready" else {}
     )
+    now = datetime.now(UTC)
+    outcomes = ingest_recent_outcomes(football, now)
+    settlements = record_settlements(football, now)
     return IngestionReport(
         title="PitchAPI veri alımı",
         status=str(result["status"]),
@@ -869,6 +909,8 @@ async def scheduled_bulk(
             f"PitchAPI · {result['status']} · HTTP {result.get('requests', 0)}",
             f"Kuyruk başlangıcı: {result.get('pending_at_start', 'bilinmiyor')}",
             f"Kota: {result.get('quota', {})}",
+            f"Sonuç alımı {outcomes['updated']} · uyuşmazlık {outcomes['conflicts']} · "
+            f"yeni sonuçlandırma {settlements['production']}",
             *(
                 [f"Arşivden doğrulanan skor {repair['results']}, saat {repair['kickoffs']}"]
                 if repair.get("records_changed")

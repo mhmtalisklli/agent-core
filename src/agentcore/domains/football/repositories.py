@@ -1,5 +1,6 @@
 from datetime import UTC, date, datetime
 from hashlib import sha256
+from typing import Any
 
 from sqlalchemy import Date, DateTime, Integer, String, func, select, text, tuple_
 from sqlalchemy.dialects.postgresql import JSONB
@@ -7,8 +8,10 @@ from sqlalchemy.orm import Mapped, Session, mapped_column, sessionmaker
 from sqlalchemy.sql import ColumnElement, Select
 
 from agentcore.contracts import Payload
+from agentcore.domains.football.canonical import reconcile_fields
 from agentcore.domains.football.contracts import Fixture
 from agentcore.domains.football.providers import ProviderFault
+from agentcore.domains.football.research.store import ResearchStore
 from agentcore.persistence.models import Base
 
 
@@ -90,7 +93,9 @@ class FootballRepository:
             tuple_(ObservationRow.identity, ObservationRow.revision).in_(latest)
         )
 
-    def ingest(self, fixtures: list[Fixture]) -> tuple[int, int, int]:
+    def ingest(
+        self, fixtures: list[Fixture], *, expected: dict[str, int] | None = None
+    ) -> tuple[int, int, int]:
         identities = [identity(item) for item in fixtures]
         if len(set(identities)) != len(identities):
             raise ProviderFault("duplicate_fixture_snapshot")
@@ -105,32 +110,74 @@ class FootballRepository:
             }
             for key, item in zip(identities, fixtures, strict=True):
                 old = current.get(key)
+                if expected is not None and (old is None or expected.get(key) != old.revision):
+                    unchanged += 1
+                    continue
                 previous = Fixture.model_validate(old.payload) if old is not None else None
-                if (
-                    previous
-                    and previous.corroboration
-                    and not item.corroboration
-                    and item.source_date == previous.source_date
-                    and item.kickoff is None
-                    and item.source.provider == previous.source.provider
-                ):
-                    item = item.model_copy(
-                        update={
-                            "kickoff": previous.kickoff,
-                            "corroboration": previous.corroboration,
-                            "result": item.result or previous.result,
-                            "status": "finished" if item.result or previous.result else item.status,
-                        }
-                    )
                 observed = max(
                     item.source.retrieved_at,
                     item.corroboration.retrieved_at
                     if item.corroboration
                     else item.source.retrieved_at,
                 )
-                excluded = {
+                if old is not None and previous is not None:
+                    if old.provider != item.source.provider:
+                        raise ProviderFault("conflicting_provider_mapping")
+                    if observed < old.observed_at:
+                        marker = sha256(
+                            f"{key}:{observed.isoformat()}:{old.revision}".encode()
+                        ).hexdigest()
+                        ResearchStore.put(
+                            db,
+                            f"fixture-stale:{marker}",
+                            "fixture_conflict",
+                            {
+                                "fixture": key,
+                                "competition": item.competition,
+                                "season": item.season,
+                                "reasons": {"observation": "stale_observation"},
+                                "source": item.source.model_dump(mode="json"),
+                            },
+                            datetime.now(UTC),
+                        )
+                        unchanged += 1
+                        continue
+                    incoming = item
+                    item, conflicts = reconcile_fields(previous, incoming)
+                    if conflicts:
+                        evidence: Payload = {
+                            "fixture": key,
+                            "competition": incoming.competition,
+                            "season": incoming.season,
+                            "reasons": dict(conflicts),
+                            "prior": previous.model_dump(
+                                mode="json", include=set(conflicts) | {"source", "field_sources"}
+                            ),
+                            "incoming": incoming.model_dump(
+                                mode="json",
+                                include=set(conflicts)
+                                | {"source", "source_date", "kickoff", "result", "field_sources"},
+                            ),
+                        }
+                        mark = sha256(
+                            repr(
+                                (
+                                    key,
+                                    conflicts,
+                                    incoming.source_date,
+                                    incoming.kickoff,
+                                    incoming.result,
+                                    incoming.status,
+                                )
+                            ).encode()
+                        ).hexdigest()
+                        ResearchStore.put(
+                            db, f"fixture-conflict:{mark}", "fixture_conflict", evidence, observed
+                        )
+                excluded: dict[str, Any] = {
                     "source": {"retrieved_at", "published_at"},
                     "corroboration": {"retrieved_at", "published_at"},
+                    "field_sources": {"__all__": {"retrieved_at", "published_at"}},
                 }
                 serialized = item.model_dump_json(exclude=excluded, exclude_none=False)
                 if item.stage is None:
@@ -141,10 +188,6 @@ class FootballRepository:
                 if old and old.fingerprint == digest:
                     unchanged += 1
                     continue
-                if old and old.provider != item.source.provider:
-                    raise ProviderFault("conflicting_provider_mapping")
-                if old and observed < old.observed_at:
-                    raise ProviderFault("out_of_order_observation")
                 inserted += old is None
                 changed += old is not None
                 db.add(

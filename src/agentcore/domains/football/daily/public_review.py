@@ -14,7 +14,7 @@ from agentcore.contracts import Contract, Payload
 from agentcore.domains.football.contracts import Fixture
 from agentcore.domains.football.repositories import ObservationRow, identity
 from agentcore.domains.football.research.service import Research
-from agentcore.domains.football.research.store import ResearchRow
+from agentcore.domains.football.research.store import ResearchRow, ResearchStore
 from agentcore.providers.base import ChatMessage, DataClass, ProviderError, ProviderRequest
 from agentcore.providers.router import ModelRouter
 
@@ -30,6 +30,118 @@ class Emphasis(Contract):
 
 class Review(Contract):
     items: list[Emphasis] = Field(min_length=1, max_length=6)
+
+
+class LocalEvaluation(Contract):
+    match: int = Field(ge=1, le=4)
+    focus: Literal["workload", "schedule", "incentives", "opponent"]
+
+
+async def review_local_context(
+    run: DailyRun,
+    research: Research,
+    router: ModelRouter,
+    owner: UUID,
+    correlation: UUID,
+) -> list[str]:
+    if not run.record_key:
+        return []
+    key = f"local-context:{run.record_key}"
+    with research.repository.sessions() as db:
+        saved = db.get(ResearchRow, key)
+        if saved and isinstance(lines := saved.data.get("lines"), list):
+            return [line for line in lines if isinstance(line, str)]
+    local = next(
+        (model for model in router.catalog.for_agent("master") if model.provider == "ollama"), None
+    )
+    if local is None:
+        return []
+    categories = {
+        "workload": ("played_minutes14", "prior_shot_activity"),
+        "schedule": ("next_rest_hours", "upcoming_higher_rated"),
+        "incentives": ("qualification_swing", "aggregate_deficit"),
+        "opponent": ("previous_opponent_elo", "next_opponent_elo"),
+    }
+    evidence: dict[int, dict[str, dict[str, float]]] = {}
+    matches = [m for m in run.rows if m.probabilities and m.factor_review][:4]
+    for index, match in enumerate(matches, 1):
+        assert match.factor_review is not None
+        values = match.factor_review.vector.inputs()
+        evidence[index] = {
+            name: {k: round(v, 1) for k, v in values.items() if k.rsplit(".", 1)[-1] in features}
+            for name, features in categories.items()
+        }
+    if not any(any(v.values()) for v in evidence.values()):
+        return []
+    request = ProviderRequest(
+        model="",
+        model_version="",
+        explicit_model=local.id,
+        correlation_id=correlation,
+        prompt_version="local-football-context-v1",
+        context_limit=3072,
+        output_limit=128,
+        data_class=DataClass.INTERNAL,
+        budget_class="scheduled_research",
+        schema_=LocalEvaluation.model_json_schema(),
+        messages=(
+            ChatMessage(
+                role="system",
+                content="Select a match and one nonempty focus with the most material uncertainty. "
+                "Use observed minutes for workload and rules for context. Return JSON only.",
+            ),
+            ChatMessage(role="user", content=json.dumps(evidence, separators=(",", ":"))),
+        ),
+    )
+    try:
+        selected = await router.interpret(
+            owner, request, LocalEvaluation.model_validate, agent="master", single_attempt=True
+        )
+    except ProviderError as error:
+        with research.repository.sessions.begin() as db:
+            ResearchStore.put(
+                db,
+                key,
+                "daily_local_review",
+                {"record": run.record_key, "status": error.code.value},
+                datetime.now(UTC),
+            )
+        return []
+    selected_values = evidence.get(selected.match, {}).get(selected.focus)
+    if not selected_values:
+        return []
+    names = " – ".join(matches[selected.match - 1].opposition)
+    labels = {
+        "workload": "Geçmiş oynama süresi ve maç temposu",
+        "schedule": "Sıradaki fikstür ve dinlenme",
+        "incentives": "Puan veya tur senaryosu",
+        "opponent": "Rakip gücü",
+    }
+    hypotheses = {
+        "workload": "rotation_after_observed_workload",
+        "schedule": "rotation_before_difficult_fixture",
+        "incentives": "match_behavior_under_qualification_bounds",
+        "opponent": "response_to_opponent_strength",
+    }
+    output = [f"{names} · {labels[selected.focus]}. Bu etkenin maçtaki etkisi henüz doğrulanmadı."]
+    with research.repository.sessions.begin() as db:
+        ResearchStore.put(
+            db,
+            key,
+            "daily_local_review",
+            {
+                "record": run.record_key,
+                "status": "validated",
+                "provider": "ollama",
+                "model": local.id,
+                "selection": selected.model_dump(mode="json"),
+                "verified_inputs": dict(selected_values),
+                "hypothesis": hypotheses[selected.focus],
+                "lines": list[JsonValue](output),
+            },
+            datetime.now(UTC),
+        )
+    return output
 
 
 class PublicSample(Contract):

@@ -30,6 +30,7 @@ class Schedule(Contract):
     max_attempts: int = Field(default=1, ge=1, le=3)
     retry_seconds: int = Field(default=60, ge=5, le=3600)
     priority: int = Field(default=20, ge=10, le=40)
+    resume_after_deadline: bool = False
 
     @model_validator(mode="after")
     def validate_schedule(self) -> "Schedule":
@@ -72,6 +73,8 @@ class Schedule(Contract):
 
     def fingerprint(self) -> str:
         omit = {"catch_up_limit"} if self.missed != "catch_up" else set()
+        if not self.resume_after_deadline:
+            omit.add("resume_after_deadline")
         if not self.notify_on_success:
             omit.add("notify_on_success")
         if not self.notify_on_change:

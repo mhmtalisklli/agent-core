@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict, deque
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from itertools import groupby
 from statistics import mean, pstdev
 from typing import TYPE_CHECKING, Literal
@@ -24,11 +24,12 @@ from agentcore.domains.football.research.native_features import (
     PlayerLine,
     normalize,
 )
+from agentcore.domains.football.research.tournament import TournamentContext, competition_context
 
 if TYPE_CHECKING:
     from agentcore.domains.football.services import FootballService
 
-FEATURE_VERSION: Literal["football-factors-v2"] = "football-factors-v2"
+FEATURE_VERSION: Literal["football-factors-v3"] = "football-factors-v3"
 FIELDS = ("stats", "players", "lineups", "events", "shots", "detail")
 WARM = 12
 STAT_FAMILIES: dict[str, str] = {
@@ -91,6 +92,47 @@ STAT_FAMILIES: dict[str, str] = {
     **dict.fromkeys(("coach_continuity", "coach_change", "coach_formations"), "manager"),
     **dict.fromkeys(
         (
+            "previous_opponent_elo",
+            "previous_elo_gap",
+            "prior_shot_activity",
+            "prior_aerial_duels",
+            "extra_time_minutes",
+            "played_minutes7",
+            "played_minutes14",
+            "played_minutes30",
+            "matches7",
+            "matches14",
+            "matches30",
+        ),
+        "workload",
+    ),
+    **dict.fromkeys(
+        (
+            "next_rest_hours",
+            "next_opponent_elo",
+            "next_elo_gap",
+            "upcoming_matches7",
+            "upcoming_higher_rated",
+            "cross_competition_next",
+            "next_rank_margin",
+            "past_cross_competition7",
+        ),
+        "schedule",
+    ),
+    **dict.fromkeys(
+        (
+            "points_max",
+            "table_goal_difference",
+            "qualification_margin",
+            "championship_margin",
+            "aggregate_deficit",
+            "qualification_swing",
+            "relegation_swing",
+        ),
+        "tournament",
+    ),
+    **dict.fromkeys(
+        (
             "half_one",
             "half_two",
             "late_leading_shots",
@@ -133,13 +175,18 @@ class PlayerHistory(Contract):
 
 
 class FactorVector(Contract):
-    version: Literal["football-factors-v1", "football-factors-v2"] = FEATURE_VERSION
+    version: Literal["football-factors-v1", "football-factors-v2", "football-factors-v3"] = (
+        FEATURE_VERSION
+    )
     fixture: str
     cutoff: AwareDatetime
     mode: Literal["archive", "prospective"]
     measures: dict[str, Measure]
     scenarios: tuple[tuple[LineupScenario, ...], tuple[LineupScenario, ...]]
     players: tuple[tuple[PlayerHistory, ...], tuple[PlayerHistory, ...]] = ((), ())
+    tournament: TournamentContext | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     def inputs(self) -> dict[str, float]:
         return {key: value.value for key, value in self.measures.items()}
@@ -156,6 +203,8 @@ class PriorMatch:
     native: NativeSide | None
     points: int
     opponent_elo: float
+    own_elo: float
+    extra_time: bool
 
 
 @dataclass(frozen=True)
@@ -206,6 +255,7 @@ class RollingFactors:
         )
         self.season_at: dict[str, datetime] = {}
         self.referees: dict[str, deque[PriorMatch]] = defaultdict(lambda: deque(maxlen=30))
+        self.calendar = fixtures
 
     def update(self, fixture: Fixture, native: NativeMatch | None) -> None:
         result = label(fixture)
@@ -247,6 +297,8 @@ class RollingFactors:
                 side,
                 points,
                 self.rating.elo[opponent.id],
+                self.rating.elo[team.id],
+                bool(fixture.result and fixture.result.extra_time is not None),
             )
             previous.append(source)
             self.season_points[fixture.season, team.id] += points
@@ -266,10 +318,13 @@ class RollingFactors:
         cutoff: datetime,
         mode: Literal["archive", "prospective"],
         referee: tuple[str, datetime] | None = None,
+        calendar: Sequence[Fixture] = (),
+        ratings: Mapping[str, float] | None = None,
     ) -> FactorVector:
         measures: dict[str, Measure] = {}
         sides = []
         squads = []
+        context = competition_context(fixture, self.calendar, cutoff)
         for prefix, own, other in (
             ("home", fixture.home, fixture.away),
             ("away", fixture.away, fixture.home),
@@ -298,9 +353,22 @@ class RollingFactors:
                     )
             if rows:
                 self._canonical_features(measures, prefix, fixture, own.id, other.id, rows, mode)
+                measures.update(
+                    {f"{prefix}.{name}": value for name, value in workload(rows, cutoff).items()}
+                )
             shapes = self._context_features(measures, prefix, recent)
             sides.append(shapes)
             squads.append(player_history(recent) if mode == "prospective" else ())
+            available = agenda(
+                fixture, own.id, calendar or self.calendar, cutoff, ratings or self.rating.elo
+            )
+            measures.update({f"{prefix}.{key}": value for key, value in available.items()})
+            measures.update(
+                {
+                    f"{prefix}.{key}": value
+                    for key, value in incentives(context, fixture, own.id).items()
+                }
+            )
         if referee is not None and (records := self.referees.get(referee[0])):
             for name in ("yellows", "fouls"):
                 valid = [row for row in records if name in row.measures]
@@ -317,6 +385,7 @@ class RollingFactors:
             measures=dict(sorted(measures.items())),
             scenarios=(sides[0], sides[1]),
             players=(squads[0], squads[1]),
+            tournament=context if mode == "prospective" else None,
         )
 
     def _canonical_features(
@@ -439,6 +508,153 @@ class RollingFactors:
         return tuple(scenarios)
 
 
+def workload(rows: Sequence[PriorMatch], cutoff: datetime) -> dict[str, Measure]:
+    recent = rows[-1]
+    result = {
+        "previous_opponent_elo": measurement(recent.opponent_elo, [recent]),
+        "previous_elo_gap": measurement(recent.opponent_elo - recent.own_elo, [recent]),
+    }
+    if "shots" in recent.measures and "shots_allowed" in recent.measures:
+        result["prior_shot_activity"] = measurement(
+            recent.measures["shots"] + recent.measures["shots_allowed"], [recent]
+        )
+    if "aerials" in recent.measures:
+        result["prior_aerial_duels"] = measurement(recent.measures["aerials"], [recent])
+    for days in (7, 14, 30):
+        window = [
+            row
+            for row in rows
+            if row.kickoff_verified and cutoff - timedelta(days=days) <= row.at < cutoff
+        ]
+        if not window:
+            continue
+        result[f"matches{days}"] = measurement(len(window), window)
+        supported = [
+            row
+            for row in window
+            if row.native and any(player.minutes is not None for player in row.native.players)
+        ]
+        if supported:
+            minutes = sum(
+                player.minutes or 0
+                for row in supported
+                if row.native
+                for player in row.native.players
+            )
+            result[f"played_minutes{days}"] = measurement(minutes, supported)
+        if days == 30 and (extended := [row for row in window if row.extra_time]):
+            result["extra_time_minutes"] = measurement(30 * len(extended), extended)
+    return result
+
+
+def schedule_measure(value: float, rows: Sequence[Fixture], at: datetime | None = None) -> Measure:
+    return Measure(
+        value=value,
+        support=len(rows),
+        available_at=max(observed(row) for row in rows) if at is None else at,
+        fixtures=tuple(identity(row) for row in rows),
+    )
+
+
+def agenda(
+    target: Fixture,
+    club: str,
+    calendar: Sequence[Fixture],
+    cutoff: datetime,
+    ratings: Mapping[str, float],
+) -> dict[str, Measure]:
+    rows = [
+        row
+        for row in calendar
+        if club in (row.home.id, row.away.id) and row.kickoff and observed(row) <= cutoff
+    ]
+    past_cross = [
+        row
+        for row in rows
+        if row.competition != target.competition
+        and label(row) is not None
+        and row.kickoff
+        and cutoff - timedelta(days=7) <= row.kickoff < cutoff
+    ]
+    output = (
+        {"past_cross_competition7": schedule_measure(len(past_cross), past_cross)}
+        if past_cross
+        else {}
+    )
+    start = target.kickoff
+    if start is None or observed(target) > cutoff:
+        return output
+    future = sorted(
+        (
+            row
+            for row in rows
+            if row.result is None
+            and row.status == "scheduled"
+            and row.kickoff
+            and start < row.kickoff <= start + timedelta(days=14)
+        ),
+        key=lambda row: row.kickoff or start,
+    )
+    if not future:
+        return output
+    upcoming = future[0]
+    assert upcoming.kickoff is not None
+    output["next_rest_hours"] = schedule_measure(
+        (upcoming.kickoff - start).total_seconds() / 3600, [upcoming, target]
+    )
+    output["cross_competition_next"] = schedule_measure(
+        float(upcoming.competition != target.competition), [upcoming, target]
+    )
+    if within := [
+        row for row in future if row.kickoff and row.kickoff <= start + timedelta(days=7)
+    ]:
+        output["upcoming_matches7"] = schedule_measure(len(within), within)
+    rated = [
+        (row, ratings.get(row.away.id if row.home.id == club else row.home.id)) for row in future
+    ]
+    if (rating := rated[0][1]) is not None and (own := ratings.get(club)) is not None:
+        output["next_opponent_elo"] = schedule_measure(rating, [upcoming], cutoff)
+        output["next_elo_gap"] = schedule_measure(rating - own, [upcoming], cutoff)
+        output["upcoming_higher_rated"] = schedule_measure(
+            sum(v > own for _, v in rated if v is not None),
+            [row for row, v in rated if v is not None],
+            cutoff,
+        )
+    rules = competition_context(upcoming, calendar, cutoff)
+    if not rules.partial and (position := rules.table.get(club)):
+        boundary = 24 if upcoming.competition.startswith("uefa_") else 1
+        output["next_rank_margin"] = schedule_measure(
+            boundary - position.current.worst_rank_bound, [upcoming], rules.available_at
+        )
+    return output
+
+
+def incentives(context: TournamentContext, item: Fixture, club: str) -> dict[str, Measure]:
+    raw: dict[str, float] = {}
+    if context.aggregate_before:
+        home, away = context.aggregate_before
+        raw["aggregate_deficit"] = away - home if club == item.home.id else home - away
+    if not context.partial and (position := context.table.get(club)):
+        raw.update(points_max=position.max_points, table_goal_difference=position.goal_difference)
+        scenarios = position.verified_outcomes
+        win, loss = scenarios["win"], scenarios["loss"]
+        if context.competition.startswith("uefa_"):
+            raw["qualification_margin"] = 24 - position.current.worst_rank_bound
+            raw["qualification_swing"] = float(win.qualification != loss.qualification)
+        else:
+            raw["championship_margin"] = 1 - position.current.best_rank_bound
+            raw["relegation_swing"] = float(win.relegation != loss.relegation)
+    return {
+        key: Measure(
+            value=value,
+            support=max(1, context.known_matches),
+            available_at=context.available_at,
+            fixtures=context.references or (identity(item),),
+        )
+        for key, value in raw.items()
+    }
+
+
 def player_impact(players: Sequence[PlayerLine], starters: tuple[str, ...]) -> dict[str, float]:
     values: dict[str, float] = {}
     for field in ("xg", "xa"):
@@ -517,6 +733,11 @@ INTERACTIONS = {
     "rest_rotation": ("rest", "rotation", False),
     "manager_formation": ("coach_change", "formation_stability", False),
     "standing_attack": ("behind_leader", "xg", False),
+    "workload_rotation": ("played_minutes14", "rotation", False),
+    "upcoming_rotation": ("next_elo_gap", "rotation", False),
+    "incentive_shots": ("qualification_swing", "shots", False),
+    "incentive_fouls": ("qualification_swing", "fouls", False),
+    "intensity_rest": ("prior_shot_activity", "rest", False),
 }
 
 
@@ -557,6 +778,10 @@ def live_vectors(
     cutoff: datetime,
 ) -> dict[str, FactorVector]:
     output = {}
+    calendar = [row for rows in grouped.values() for row in rows]
+    pool = FeatureState(track_opponents=True)
+    for played in past_fixtures(calendar, cutoff):
+        pool.update(played)
     for league in sorted({target.competition for target in targets}):
         group = grouped[league]
         matches = [item for item in targets if item.competition == league]
@@ -581,7 +806,9 @@ def live_vectors(
                 if isinstance(referee, str) and referee.strip()
                 else None
             )
-            output[identity(item)] = rolling.snapshot(item, cutoff, "prospective", assignment)
+            output[identity(item)] = rolling.snapshot(
+                item, cutoff, "prospective", assignment, calendar, pool.elo
+            )
     return output
 
 

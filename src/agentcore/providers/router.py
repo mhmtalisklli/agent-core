@@ -136,7 +136,9 @@ class ModelRouter:
             raise ProviderError(ProviderErrorCode.BUSY)
         try:
             models = self.candidates(agent, request)
-            priority = request.budget_class == "scheduled_research" and request.externally_shareable
+            priority = request.budget_class == "scheduled_research" and (
+                request.externally_shareable or request.data_class == "internal"
+            )
             last = ProviderErrorCode.UNAVAILABLE
             for index in range(
                 min(

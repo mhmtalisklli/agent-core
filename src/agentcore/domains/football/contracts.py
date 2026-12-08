@@ -72,6 +72,9 @@ class Fixture(Contract):
     statistics: MatchStatistics | None = None
     source: SourceObservation
     corroboration: SourceObservation | None = None
+    field_sources: dict[str, SourceObservation] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
 
 
 class TeamForm(Contract):

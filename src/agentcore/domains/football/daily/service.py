@@ -4,6 +4,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, date, datetime, time, timedelta
 from typing import TYPE_CHECKING, Literal
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from pydantic import AwareDatetime, Field, JsonValue
@@ -32,7 +33,10 @@ from agentcore.domains.football.daily.math import (
     valid,
 )
 from agentcore.domains.football.daily.presentation import digest, message_pages, render
-from agentcore.domains.football.daily.public_review import review_public_history
+from agentcore.domains.football.daily.public_review import (
+    review_local_context,
+    review_public_history,
+)
 from agentcore.domains.football.daily.scenarios import (
     ScenarioReview,
     build_reviews,
@@ -60,7 +64,7 @@ from agentcore.domains.football.research.features import Feature, FeatureState, 
 from agentcore.domains.football.research.models import grid, rates
 from agentcore.domains.football.research.service import Request, Research
 from agentcore.domains.football.research.store import ResearchRow, ResearchStore
-from agentcore.persistence.models import RunRow
+from agentcore.persistence.models import AttemptRow, RunRow
 from agentcore.platform.models import OccurrenceRow
 
 if TYPE_CHECKING:
@@ -105,7 +109,7 @@ class DailyRun(Contract):
     record_key: str | None = None
     limitations: list[str] = Field(default_factory=list)
     audit: dict[str, list[str]] = Field(default_factory=dict)
-    evidence_version: Literal[1, 2, 3] = 1
+    evidence_version: Literal[1, 2, 3, 4] = 1
     preparation_required: bool = False
 
 
@@ -150,15 +154,63 @@ def pregame_state(fixtures: list[Fixture], cutoff: datetime) -> FeatureState:
     return state
 
 
+def legacy_audit(db: Session, key: str, run: DailyRun, audits: list[ResearchRow]) -> set[str]:
+    if not key.startswith("daily-preview:") or run.evidence_version != 1:
+        return set()
+    try:
+        run_id = UUID(key.removeprefix("daily-preview:"))
+    except ValueError:
+        return set()
+    workflow = db.get(RunRow, run_id)
+    if (
+        workflow is None
+        or workflow.workflow_id != "football_prospective_test"
+        or workflow.status != "succeeded"
+    ):
+        return set()
+    steps = db.scalars(
+        select(AttemptRow).where(
+            AttemptRow.run_id == workflow.id,
+            AttemptRow.agent_id == "football_daily_verification",
+            AttemptRow.status == "succeeded",
+        )
+    ).all()
+    if len(steps) != 1 or steps[0].finished_at is None:
+        return set()
+    step = steps[0]
+    finished_at = step.finished_at
+    assert finished_at is not None
+    found = [
+        row
+        for row in audits
+        if row.data.get("record_key") is None
+        and row.data.get("day") == run.day.isoformat()
+        and row.data.get("mode") == run.mode
+        and step.started_at <= row.created_at <= finished_at
+    ]
+    if len(found) != 1 or not isinstance(flags := found[0].data.get("flags"), dict):
+        return set()
+    lines = (workflow.output or {}).get("lines")
+    if (
+        not isinstance(lines, list)
+        or f"Denetlenen {len(run.rows)} · karantina {len(flags)}" not in lines
+    ):
+        return set()
+    return {row.fixture for row in run.rows} - flags.keys() - run.audit.keys()
+
+
 def audited_matches(db: Session, as_of: datetime) -> Iterator[tuple[DailyRun, DailyMatch]]:
     """Read only positively audited, immutable pre-match snapshots in creation order."""
     passed: dict[str, set[str]] = defaultdict(set)
     rejected: dict[str, set[str]] = defaultdict(set)
-    for record in db.scalars(
-        select(ResearchRow).where(
-            ResearchRow.kind == "daily_audit", ResearchRow.created_at <= as_of
+    audits = list(
+        db.scalars(
+            select(ResearchRow).where(
+                ResearchRow.kind == "daily_audit", ResearchRow.created_at <= as_of
+            )
         )
-    ):
+    )
+    for record in audits:
         marker, matches, flags = (record.data.get(key) for key in ("record_key", "passed", "flags"))
         if not isinstance(marker, str):
             continue
@@ -171,15 +223,28 @@ def audited_matches(db: Session, as_of: datetime) -> Iterator[tuple[DailyRun, Da
         .where(
             ResearchRow.kind.in_(("daily_football", "daily_prospective_test")),
             ResearchRow.created_at <= as_of,
-            ResearchRow.key.in_(passed.keys()),
         )
         .order_by(ResearchRow.created_at, ResearchRow.key)
     ):
         run = DailyRun.model_validate(record.data)
+        if run.record_key is None:
+            run = run.model_copy(update={"record_key": record.key})
+        eligible = passed[record.key] - rejected[record.key]
+        if record.key not in rejected and not eligible:
+            eligible = legacy_audit(db, record.key, run, audits)
         for match in run.rows:
-            if match.fixture in passed[record.key] - rejected[record.key] and (
+            if match.fixture in eligible and (
                 not match.probabilities
-                or (match.kickoff and run.start <= run.created_at < match.kickoff)
+                or (
+                    match.kickoff
+                    and run.start <= run.created_at < match.kickoff < run.end
+                    and match.snapshot.mode == "prospective"
+                    and match.snapshot.cutoff == run.start
+                    and match.snapshot.available_at <= run.start
+                    and match.observed_at <= run.start
+                    and set(match.probabilities) == set(CATEGORIES)
+                    and all(valid(p) for p in match.probabilities.values())
+                )
             ):
                 yield run, match
 
@@ -269,7 +334,7 @@ class DailyResearch:
             )
 
     def present_saved(self, run: DailyRun) -> list[str]:
-        return [digest(run)]
+        return message_pages(digest(run).splitlines())
 
     def findings(self, feature: Feature, evidence: Mapping[str, Payload]) -> list[Finding]:
         facts: dict[str, list[JsonValue]] = {
@@ -636,7 +701,7 @@ class DailyResearch:
                 mode="prospective_test" if preview_key else "daily",
                 record_key=key,
                 limitations=limitations,
-                evidence_version=3,
+                evidence_version=4,
                 preparation_required=require_preparation,
             )
             kind = "daily_prospective_test" if preview_key else "daily_football"
@@ -667,6 +732,23 @@ class DailyResearch:
                 lines=["Denetlenecek günlük kayıt yok."],
             )
         run = DailyRun.model_validate(saved[0])
+        if run.evidence_version < 4 and run.record_key:
+            with self.research.repository.sessions() as db:
+                prior = db.scalar(
+                    select(ResearchRow)
+                    .where(
+                        ResearchRow.kind == "daily_audit",
+                        ResearchRow.data["record_key"].astext == run.record_key,
+                    )
+                    .order_by(ResearchRow.created_at.desc())
+                    .limit(1)
+                )
+            if prior is not None:
+                return DailyReport(
+                    title="Saklanan bağımsız denetim",
+                    status="quarantined" if prior.data.get("flags") else "verified",
+                    lines=[f"Denetlenen {len(run.rows)} maçın özgün denetimi saklanıyor."],
+                )
         groups = self.research.rows(Request(), run.start)
         evidence = {identity(item): item for rows in groups.values() for item in rows}
         states = (
@@ -679,13 +761,13 @@ class DailyResearch:
         )
         with self.research.repository.sessions() as db:
             count_models = available(db, run.start)
-            challenger = freshest(db, run.start) if run.evidence_version == 3 else None
+            challenger = freshest(db, run.start) if run.evidence_version >= 3 else None
         targets = [
             source for item in run.rows if (source := evidence.get(item.fixture)) is not None
         ]
         expanded = (
             live_vectors(self.football, groups, targets, run.start)
-            if run.evidence_version == 3
+            if run.evidence_version >= 3
             else {}
         )
         prep = self.preparation(run.day, run.start) if run.preparation_required else None
@@ -732,7 +814,7 @@ class DailyResearch:
                     item.count_forecasts, key=lambda count: count.candidate
                 ):
                     flags.append("unreproducible_count_forecast")
-            if run.evidence_version == 3:
+            if run.evidence_version >= 3:
                 vector = expanded.get(item.fixture)
                 if vector is None or any(
                     value.available_at > run.start for value in vector.measures.values()
@@ -800,23 +882,35 @@ class DailyResearch:
                 {item.id: item.name for item in self.football.competitions},
                 audited=True,
             )
-            if self.public_review_model and self.research.router:
+            if self.research.router:
                 with self.research.repository.sessions() as db:
                     owner = db.scalar(select(RunRow.owner_id).where(RunRow.id == context.run_id))
                 if owner:
-                    public_notes = await review_public_history(
-                        publishable,
-                        self.research,
-                        self.research.router,
-                        self.public_review_model,
-                        owner,
-                        context.correlation_id,
+                    public_notes = (
+                        await review_public_history(
+                            publishable,
+                            self.research,
+                            self.research.router,
+                            self.public_review_model,
+                            owner,
+                            context.correlation_id,
+                        )
+                        if self.public_review_model
+                        else []
                     )
+                    if not public_notes:
+                        public_notes = await review_local_context(
+                            publishable,
+                            self.research,
+                            self.research.router,
+                            owner,
+                            context.correlation_id,
+                        )
                     if public_notes:
                         owner_lines.extend(
                             (
                                 "",
-                                "Takımların geçmiş maçlarından öne çıkanlar",
+                                "Kanıta dayalı maç bağlamı",
                                 *public_notes,
                             )
                         )
@@ -824,7 +918,7 @@ class DailyResearch:
             return verified.model_copy(
                 update={
                     "lines": [*lines, *verified.lines],
-                    "owner_messages": [digest(publishable)],
+                    "owner_messages": message_pages(digest(publishable).splitlines()),
                     "detail_messages": messages,
                     "status": "quarantined" if failures else "verified",
                 }
@@ -837,15 +931,45 @@ class DailyResearch:
 
     async def performance(self, context: AgentContext, request: DailyInput) -> DailyReport:
         context.require("football:daily")
+        from agentcore.domains.football.daily.outcomes import (
+            SettledForecast,
+            ingest_recent_outcomes,
+            record_settlements,
+        )
+
         now = datetime.now(UTC)
+        ingest_recent_outcomes(self.football, now)
+        record_settlements(self.football, now)
         span = {"day": 1, "week": 7, "month": 30, "cumulative": None}[request.period]
         since = now - timedelta(days=span) if span else None
+        through = None
+        if request.day:
+            since = datetime.combine(request.day, time(), ISTANBUL)
+            through = since + timedelta(days=1)
         with self.research.repository.sessions() as db:
+            official = {
+                str(row.data["fixture"]): SettledForecast.model_validate(row.data)
+                for row in db.scalars(
+                    select(ResearchRow).where(
+                        ResearchRow.kind == "daily_outcome",
+                        ResearchRow.created_at <= now,
+                    )
+                )
+            }
             first: dict[str, tuple[DailyRun, DailyMatch]] = {}
             monitored = []
             for run, match in audited_matches(db, now):
+                if through and (
+                    match.kickoff is None or not (since and since <= match.kickoff < through)
+                ):
+                    continue
                 prior = first.get(match.fixture)
-                if prior is None or (not prior[1].probabilities and match.probabilities):
+                settled = official.get(match.fixture)
+                if (
+                    prior is None
+                    or (not prior[1].probabilities and match.probabilities)
+                    or (settled and run.record_key == settled.forecast)
+                ):
                     first[match.fixture] = run, match
                 if match.factor_review and (since is None or (match.kickoff or run.start) >= since):
                     monitored.append(match)
@@ -867,9 +991,16 @@ class DailyResearch:
                 abstained += 1
                 continue
             item = latest.get(row.fixture)
-            status = settlement_state(row, item, now)
+            saved = official.get(row.fixture)
+            status = (
+                "settled"
+                if saved and saved.forecast == run.record_key
+                else settlement_state(row, item, now)
+            )
+            if status == "settled" and (saved is None or saved.forecast != run.record_key):
+                status = "pending_concordance"
             outcome_status[status] += 1
-            actual = label(item) if item and status == "settled" else None
+            actual = saved.score if saved and saved.forecast == run.record_key else None
             if actual is None or item is None:
                 unresolved += 1
                 continue
@@ -878,6 +1009,7 @@ class DailyResearch:
                 sum(index * p for index, p in enumerate(row.probabilities[key]))
                 for key in ("home_goals", "away_goals")
             ]
+            half = saved.half_time if saved else item.result.half_time if item.result else None
             settlements.append(
                 {
                     "fixture": row.fixture,
@@ -886,9 +1018,7 @@ class DailyResearch:
                     "competition": row.competition,
                     "created_at": run.created_at.isoformat(),
                     "goals": list(actual),
-                    "half_time": list[JsonValue](item.result.half_time)
-                    if item.result and item.result.half_time
-                    else None,
+                    "half_time": list[JsonValue](half) if half is not None else None,
                     "expected_goals": list[JsonValue](expected),
                     "goal_residuals": list[JsonValue](
                         goal - predicted for goal, predicted in zip(actual, expected, strict=True)
@@ -936,6 +1066,7 @@ class DailyResearch:
         simulation = simulate()
         payload: Payload = {
             "period": request.period,
+            "day": request.day.isoformat() if request.day else None,
             "eligible": eligible,
             "unresolved": unresolved,
             "outcome_status": {k: v for k, v in outcome_status.items()},
@@ -1073,9 +1204,13 @@ def settlement_state(row: DailyMatch, item: Fixture | None, now: datetime) -> st
         return "unmatched"
     if item.status in {"cancelled", "abandoned", "postponed"}:
         return item.status
-    if item.kickoff and item.kickoff != row.kickoff:
+    if not item.kickoff or not row.kickoff:
+        return "pending"
+    if item.kickoff != row.kickoff:
         return "rescheduled"
-    if not row.kickoff or not row.kickoff < observed(item) <= now or label(item) is None:
+    result_source = item.field_sources.get("result")
+    result_at = result_source.retrieved_at if result_source else observed(item)
+    if not row.kickoff < result_at <= now or label(item) is None:
         return "pending"
     return "settled"
 

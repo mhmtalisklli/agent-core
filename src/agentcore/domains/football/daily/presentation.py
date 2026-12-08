@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 from agentcore.domains.football.daily.count_lifecycle import TITLES
-from agentcore.domains.football.daily.math import expected_goals, goal_threshold
 from agentcore.domains.football.daily.scenarios import render_scenarios
 
 if TYPE_CHECKING:
@@ -229,62 +228,41 @@ def message_pages(lines: list[str], limit: int = 3800) -> list[str]:
     return pages
 
 
-def digest(run: DailyRun, *, max_matches: int = 8) -> str:
-    """One owner-facing message from audited rows, with no raw distributions."""
-    day = run.start.astimezone(ISTANBUL).strftime("%d.%m.%Y")
-    lines = [f"Maç öncesi araştırma · {day} · İstanbul saati"]
+def digest(run: DailyRun) -> str:
+    """Produce one concise, non-duplicated line per audited fixture."""
     if not run.rows:
-        return lines[0] + "\nBu zaman aralığında tahmine uygun, doğrulanmış maç bulunamadı."
-    ordered = sorted(run.rows, key=lambda match: (match.kickoff is None, match.kickoff))
-    predicted = [match for match in ordered if match.probabilities]
-    withheld = len(ordered) - len(predicted)
-    for match in ordered[:max_matches]:
+        return "Bu zaman aralığında araştırmaya uygun, doğrulanmış maç bulunamadı."
+    lines = []
+    ordered = sorted(run.rows, key=lambda m: (m.kickoff is None, m.kickoff, m.opposition))
+    for match in ordered:
         home, away = match.opposition
         local = match.kickoff.astimezone(ISTANBUL) if match.kickoff else None
-        start = local.strftime("%d.%m %H:%M") if local else ""
-        prefix = f"• {home} – {away}" + (f" ({start})" if start else "")
+        day = local.date() if local else run.day
+        clock = local.strftime("%H:%M") if local else "saat belirsiz"
         if not match.probabilities:
-            lines.append(f"{prefix} — Sonuç çıkarmak için veri yetersiz.")
-            continue
-        p = match.probabilities["result"]
-        ranks = sorted(range(3), key=p.__getitem__, reverse=True)
-        leader, runner = ranks[:2]
-        if p[leader] - p[runner] < 0.05:
-            lines.append(f"{prefix} — Dengeli maç. Belirgin favori yok.")
+            finding = "Güvenli bir tahmin için yeterli veri yok."
         else:
-            label = (f"{home} galibiyeti", "Beraberlik", f"{away} galibiyeti")[leader]
-            direction = "hafif önde" if p[leader] < 0.5 else "öne çıkıyor"
-            lines.append(f"{prefix} — {label} {direction} ({percent(p[leader])}).")
-        home_goals = decimal(expected_goals(match.probabilities["home_goals"]))
-        away_goals = decimal(expected_goals(match.probabilities["away_goals"]))
-        three_goals = percent(goal_threshold(match.probabilities["total_goals"], 3)[1])
-        both = percent(match.probabilities["both_score"][1])
-        lines.append(
-            f"  Gol beklentisi {home_goals}–{away_goals}. En az 3 gol {three_goals}. "
-            f"İki takımın da gol atması {both}."
-        )
-        active = [
-            f"{TITLES[item.category]} {decimal(item.mean, 1)}"
-            for item in match.count_forecasts
-            if item.active
-        ]
-        if active:
-            lines.append("  Beklenen toplamlar · " + " · ".join(active) + ".")
-    if len(ordered) > max_matches:
-        lines.append(f"Kalan {len(ordered) - max_matches} maç ayrıntılı raporda.")
-    if withheld or run.audit:
-        lines.append(
-            f"Veri yetersizliği veya denetim nedeniyle {withheld + len(run.audit)} maçta "
-            "olasılık yayımlanmadı."
-        )
-    if predicted and any(
-        not any(
-            fact.factor == "starting_lineups" and fact.status == "verified"
-            for fact in match.factors
-        )
-        for match in predicted
-    ):
-        lines.append("Bazı ilk 11’ler belirsiz. Gol tahminleri geçmiş maçlardan hesaplandı.")
-    if predicted and not any(item.active for match in predicted for item in match.count_forecasts):
-        lines.append("Korner, kart, şut ve ilk yarı için doğrulanmış tahmin bulunmuyor.")
+            probabilities = match.probabilities["result"]
+            leader, runner, _ = sorted(range(3), key=probabilities.__getitem__, reverse=True)
+            if probabilities[leader] - probabilities[runner] < 0.05:
+                finding = "Dengeli maç, belirgin favori yok."
+            else:
+                side = ("Ev sahibi", "Beraberlik", "Deplasman ekibi")[leader]
+                edge = "az farkla önde" if probabilities[leader] < 0.5 else "önde"
+                finding = f"{side} {edge}."
+            goals = sum(i * p for i, p in enumerate(match.probabilities["total_goals"]))
+            finding += f" Gol beklentisi {decimal(goals, 1)}."
+            approved = [
+                f"{TITLES[count.category].lower()} {decimal(count.mean, 1)}"
+                for count in match.count_forecasts
+                if count.active and count.category in TITLES
+            ]
+            if approved:
+                finding += " Diğer beklentiler " + ", ".join(approved) + "."
+            if not any(
+                fact.factor == "starting_lineups" and fact.status == "verified"
+                for fact in match.factors
+            ):
+                finding += " İlk 11’ler belirsiz."
+        lines.append(f"{day:%d.%m.%Y} | {clock} | {home} – {away} | {finding}")
     return "\n".join(lines)

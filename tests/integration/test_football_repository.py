@@ -23,7 +23,11 @@ def test_observation_idempotency_correction_and_point_in_time(service):
         status="finished",
         result=MatchResult(home=1, away=0),
         source=SourceObservation(
-            provider="mock", source_id="a:b", url="https://example.test", retrieved_at=now
+            provider="football_data",
+            source_id="a:b",
+            url="https://example.test",
+            retrieved_at=now,
+            published_at=now,
         ),
     )
     assert repo.ingest([fixture]) == (1, 0, 0)
@@ -33,7 +37,10 @@ def test_observation_idempotency_correction_and_point_in_time(service):
             "result": MatchResult(home=2, away=0),
             "source_date": date(2026, 11, 2),
             "source": fixture.source.model_copy(
-                update={"retrieved_at": now + timedelta(seconds=1)}
+                update={
+                    "retrieved_at": now + timedelta(seconds=1),
+                    "published_at": now + timedelta(seconds=1),
+                }
             ),
         }
     )

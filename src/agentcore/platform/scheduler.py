@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from agentcore.contracts import TERMINAL_STATUSES, Payload, RunStatus, StartRun, WorkflowRun
 from agentcore.observability.events import worker_event
-from agentcore.persistence.models import RunRow
+from agentcore.persistence.models import AttemptRow, RunEventRow, RunRow
 from agentcore.platform.events import EventKind, record
 from agentcore.platform.models import OccurrenceRow, PlatformEventRow, ScheduleRow
 from agentcore.platform.schedule import Schedule
@@ -218,7 +218,31 @@ class Scheduler:
     def _complete(self, db: Session, item: OccurrenceRow, run: RunRow, now: datetime) -> None:
         plan = Schedule.model_validate(item.policy)
         succeeded = run.status == RunStatus.SUCCEEDED
-        if run.status == RunStatus.FAILED and item.attempt < plan.max_attempts:
+        timed_out = bool(
+            plan.resume_after_deadline
+            and run.status == RunStatus.CANCELLED
+            and db.scalar(
+                select(RunEventRow.id)
+                .where(
+                    RunEventRow.run_id == run.id,
+                    RunEventRow.actor == "scheduler",
+                    RunEventRow.action.in_(("cancel_requested", "cancelled")),
+                )
+                .limit(1)
+            )
+        )
+        completed_checkpoint = False
+        if timed_out:
+            completed = db.scalars(select(AttemptRow).where(AttemptRow.run_id == run.id)).all()
+            completed_checkpoint = (
+                len(completed) == 1
+                and completed[0].status == "succeeded"
+                and completed[0].output is not None
+            )
+            succeeded = completed_checkpoint
+        if succeeded:
+            item.state = "succeeded"
+        elif (run.status == RunStatus.FAILED or timed_out) and item.attempt < plan.max_attempts:
             item.state = "retry"
             item.ready_at = now + timedelta(seconds=plan.retry_seconds)
         else:
@@ -229,7 +253,12 @@ class Scheduler:
             EventKind.COMPLETED if succeeded else EventKind.FAILED,
             plan.id,
             now,
-            {"run": str(run.id), "owner": str(run.owner_id)},
+            {
+                "run": str(run.id),
+                "owner": str(run.owner_id),
+                "scheduler_deadline": timed_out,
+                "completed_checkpoint": completed_checkpoint,
+            },
             notify=run.status == RunStatus.FAILED and item.attempt > 1 and item.state != "retry",
         )
         if succeeded and run.output:

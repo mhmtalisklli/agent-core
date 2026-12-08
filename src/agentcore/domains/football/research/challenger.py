@@ -41,6 +41,29 @@ from agentcore.domains.football.research.validation import (
 if TYPE_CHECKING:
     from agentcore.domains.football.services import FootballService
 
+RELATIONSHIPS = {
+    "earlier_intensity_and_performance": {
+        "prior_shot_activity",
+        "prior_aerial_duels",
+        "interaction_intensity_rest",
+    },
+    "upcoming_difficulty_and_rotation": {"interaction_upcoming_rotation"},
+    "upcoming_decisive_match_and_attack": {"next_rank_margin"},
+    "qualified_or_eliminated_and_lineup": {"qualification_margin", "qualification_swing"},
+    "must_win_and_shots": {"interaction_incentive_shots"},
+    "draw_suffices_and_tactics": {"qualification_swing", "qualification_margin"},
+    "aggregate_deficit_and_pressure": {"aggregate_deficit"},
+    "goal_difference_and_attack": {"table_goal_difference"},
+    "stakes_and_discipline": {"interaction_incentive_fouls"},
+    "squad_depth_and_workload": {"interaction_workload_rotation"},
+    "previous_minutes_and_participation": {
+        "played_minutes7",
+        "played_minutes14",
+        "played_minutes30",
+    },
+    "relative_strength_and_effort": {"previous_elo_gap", "interaction_intensity_rest"},
+}
+
 
 class ResearchModels(Contract):
     dataset: str
@@ -177,6 +200,12 @@ def compare(
         "reference": measure(test, test_days, None, threshold),
         **{name: measure(test, test_days, value, threshold) for name, value in candidates.items()},
     }
+    prior = fit(
+        train, category, model.penalty, excluded=frozenset({"workload", "schedule", "tournament"})
+    )
+    if model.dispersion:
+        prior = prior.model_copy(update={"dispersion": model.dispersion})
+    metrics["same_split_prior_factors"] = measure(test, test_days, prior, threshold)
     ablations = {}
     feature_families = sorted({family(key) for key in model.names})
     for group in feature_families:
@@ -186,6 +215,28 @@ def compare(
         result = measure(test, test_days, ablated, threshold)
         result["delta_vs_full"] = result["log_loss"] - metrics[selected]["log_loss"]
         ablations[group] = result
+    relationships = {}
+    for name, terms in RELATIONSHIPS.items():
+        columns = frozenset(key for key in model.names if key.rsplit(".", 1)[-1] in terms)
+        support = [
+            sum(bool(columns & row.values.keys()) for row in split) for split in (train, val, test)
+        ]
+        row: dict[str, Any] = {
+            "observed_train_validation_test": support,
+            "columns": sorted(columns),
+            "status": "unsupported",
+        }
+        if support[0] >= 80 and min(support[1:]) >= 40:
+            restricted = fit(train, category, model.penalty, excluded_columns=columns)
+            if model.dispersion:
+                restricted = restricted.model_copy(update={"dispersion": model.dispersion})
+            losses = measure(test, test_days, restricted, threshold)
+            row.update(
+                status="evaluated_exploratory",
+                loss_without=losses["log_loss"],
+                loss_delta=losses["log_loss"] - metrics[selected]["log_loss"],
+            )
+        relationships[name] = row
     leagues = sorted({item.league for item in test})
     by_league = {}
     for league in leagues:
@@ -261,6 +312,7 @@ def compare(
             "test_metrics": metrics,
             "by_league": by_league,
             "ablation": ablations,
+            "relationships": relationships,
             "model_inputs": list(model.names),
             "training_variance_to_mean": pvariance(r.target for r in train)
             / max(0.01, mean(r.target for r in train)),
@@ -283,7 +335,15 @@ def result_challenger(rows: Sequence[Example], fitted: Mapping[str, Fitted]) -> 
 
     if not {"home_goals", "away_goals"} <= fitted.keys():
         return {}
-    _, _, held = partition(rows)
+    train, _, held = partition(rows)
+    overall: Counter[int] = Counter()
+    league: dict[str, Counter[int]] = defaultdict(Counter)
+    for row in train:
+        if (actual := label(row.fixture)) is not None:
+            marker = targets(*actual)["result"]
+            overall[marker] += 1
+            league[row.fixture.competition][marker] += 1
+    frequencies: dict[str, list[tuple[list[float], int]]] = defaultdict(list)
     pairs: dict[str, list[tuple[list[float], list[float], int, date]]] = defaultdict(list)
     for row in held:
         goals = label(row.fixture)
@@ -295,6 +355,16 @@ def result_challenger(rows: Sequence[Example], fitted: Mapping[str, Fitted]) -> 
         a = categories(grid(*row.base_goals))
         b = categories(grid(min(4.5, alternative[0]), min(4.5, alternative[1])))
         observed = targets(*goals)
+        for name, sample in (
+            ("global_result_frequency", overall),
+            ("league_result_frequency", league[row.fixture.competition] or overall),
+        ):
+            frequencies[name].append(
+                (
+                    [(sample[k] + 1) / (sum(sample.values()) + 3) for k in range(3)],
+                    observed["result"],
+                )
+            )
         for minimum in GOAL_THRESHOLDS:
             key = f"at_least_{minimum}_goals"
             a[key], b[key] = (
@@ -305,7 +375,7 @@ def result_challenger(rows: Sequence[Example], fitted: Mapping[str, Fitted]) -> 
         for name, truth in observed.items():
             for key in (name, f"{row.fixture.competition}:{name}"):
                 pairs[key].append((a[name], b[name], truth, row.fixture.source_date))
-    return {
+    comparison = {
         name: {
             "reference": score([(a, y) for a, _, y, _ in values]).model_dump(mode="json"),
             "multi_factor": score([(b, y) for _, b, y, _ in values]).model_dump(mode="json"),
@@ -315,6 +385,10 @@ def result_challenger(rows: Sequence[Example], fitted: Mapping[str, Fitted]) -> 
         }
         for name, values in pairs.items()
     }
+    comparison["frequency_reference"] = {
+        name: score(values).model_dump(mode="json") for name, values in frequencies.items()
+    }
+    return comparison
 
 
 def analyze(
@@ -360,6 +434,10 @@ def analyze(
         "fixtures": len(rows),
         "competitions": dict(by_league),
         "coverage": dict(coverage),
+        "training_fixture_ids": sorted(row.feature.fixture for row in rows),
+        "historical_interaction_coverage": dict(
+            sorted((k, n) for k, n in coverage.items() if "interaction_" in k)
+        ),
         "starts": lineup,
         "counts": counts,
         "joint_goals": result_challenger(rows, models),
@@ -408,6 +486,54 @@ def study(
         if existing := db.get(ResearchRow, key):
             return existing.data
         rows = list(archive_examples(football, fixtures, cutoff))
+        previous = db.scalar(
+            select(ResearchRow)
+            .where(
+                ResearchRow.kind == "factor_challenger",
+                ResearchRow.data["metrics"]["feature_version"].astext == FEATURE_VERSION,
+            )
+            .order_by(ResearchRow.created_at.desc())
+            .limit(1)
+        )
+        if previous is not None:
+            metadata = previous.data.get("metrics")
+            if isinstance(metadata, dict) and isinstance(
+                known := metadata.get("training_fixture_ids"), list
+            ):
+                keys = set(str(key) for key in known)
+                added = [row for row in rows if row.feature.fixture not in keys]
+                days = len({row.fixture.source_date for row in added})
+                leagues = len({row.fixture.competition for row in added})
+                removed = len(keys - {row.feature.fixture for row in rows})
+                old_coverage = metadata.get("coverage")
+                coverage = Counter(key for row in rows for key in row.feature.measures)
+                enriched = sum(
+                    count - int(prior) >= 30
+                    for name, count in coverage.items()
+                    if isinstance(old_coverage, dict)
+                    and isinstance(prior := old_coverage.get(name, 0), int)
+                )
+                ready = (
+                    (len(added) >= 24 and days >= 3 and leagues >= 2)
+                    or removed >= 12
+                    or enriched >= 4
+                )
+                ResearchStore.put(
+                    db,
+                    f"factor-readiness:{digest}",
+                    "factor_readiness",
+                    {
+                        "added": len(added),
+                        "days": days,
+                        "leagues": leagues,
+                        "removed": removed,
+                        "materially_enriched_columns": enriched,
+                        "ready": ready,
+                    },
+                    datetime.now(UTC),
+                )
+                if not ready:
+                    return previous.data
         trained, metrics = analyze(rows, digest, datetime.now(UTC))
         now = datetime.now(UTC)
         payload: Payload = {

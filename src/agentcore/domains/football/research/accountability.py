@@ -4,9 +4,11 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Literal
 
+from pydantic import Field
+
 from agentcore.contracts import Contract
 from agentcore.domains.football.daily.evidence import Finding
-from agentcore.domains.football.daily.math import GOAL_THRESHOLDS, goal_threshold
+from agentcore.domains.football.daily.math import GOAL_THRESHOLDS, expected_goals, goal_threshold
 from agentcore.domains.football.daily.math import categories as goal_categories
 from agentcore.domains.football.research.challenger import ResearchModels
 from agentcore.domains.football.research.factor_engine import FactorVector
@@ -78,6 +80,40 @@ FEATURE_KEYS = {
     "referee": ("ref_yellows", "ref_fouls"),
     "physical_workload": ("distance",),
     "replacement_and_lineup_effects": ("player_xg90", "continuity"),
+    "previous_fixture_difficulty": ("previous_opponent_elo", "previous_elo_gap"),
+    "historical_match_intensity": (
+        "prior_shot_activity",
+        "prior_aerial_duels",
+        "interaction_intensity_rest",
+    ),
+    "cumulative_player_workload": (
+        "played_minutes7",
+        "played_minutes14",
+        "played_minutes30",
+        "matches7",
+        "matches14",
+        "matches30",
+        "interaction_workload_rotation",
+    ),
+    "extra_time_workload": ("extra_time_minutes",),
+    "next_fixture_difficulty": (
+        "next_opponent_elo",
+        "next_elo_gap",
+        "interaction_upcoming_rotation",
+    ),
+    "next_fixture_importance": ("next_rank_margin", "next_rest_hours"),
+    "future_fixture_congestion": ("upcoming_matches7", "upcoming_higher_rated"),
+    "cross_competition_schedule": ("past_cross_competition7", "cross_competition_next"),
+    "qualification_and_relegation": (
+        "points_max",
+        "qualification_margin",
+        "championship_margin",
+        "qualification_swing",
+        "relegation_swing",
+        "interaction_incentive_shots",
+        "interaction_incentive_fouls",
+    ),
+    "aggregate_and_goal_difference": ("aggregate_deficit", "table_goal_difference"),
 }
 OBSERVED = {
     "venue": "venue",
@@ -107,6 +143,11 @@ RULES = {
     "possession_and_pressure_over_time": "The momentum series needs a validated pressure mapping.",
     "referee": "Dated referee assignment required before applying referee history.",
     "replacement_and_lineup_effects": "A player absence effect requires a controlled comparison.",
+    "travel_workload": "No verified venue coordinates and itinerary observations.",
+    "qualification_and_relegation": "Certainty requires verified rules and complete fixtures.",
+    "aggregate_and_goal_difference": "Requires a linked prior leg or a complete points table.",
+    "next_fixture_difficulty": "Requires a confirmed kickoff and pre-cutoff opponent rating.",
+    "next_fixture_importance": "Requires a known next kickoff and complete standings.",
 }
 
 
@@ -139,6 +180,9 @@ class FixtureReview(Contract):
     categories: dict[str, CategoryReview]
     dataset: str | None = None
     joint_goals: dict[str, list[float]] = {}
+    reconciled_means: dict[str, float] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
 
 
 def applicable_category(name: str, tags: str, category: str) -> bool:
@@ -282,10 +326,36 @@ def assess(
                     "validation": "research_preview",
                 }
             )
+    coherent: dict[str, float] = {}
+    if joint:
+        home_goals, away_goals = (
+            expected_goals(joint[name]) for name in ("home_goals", "away_goals")
+        )
+        coherent.update(
+            home_goals=home_goals, away_goals=away_goals, total_goals=home_goals + away_goals
+        )
+        first = categories_out["first_half_goals"].research_mean
+        second = categories_out["second_half_goals"].research_mean
+        if first is not None and second is not None and first + second > 0:
+            coherent["first_half_goals"] = coherent["total_goals"] * first / (first + second)
+            coherent["second_half_goals"] = coherent["total_goals"] - coherent["first_half_goals"]
+    total = categories_out["corners"].research_mean
+    home_corners = categories_out["home_corners"].research_mean
+    away_corners = categories_out["away_corners"].research_mean
+    if (
+        total is not None
+        and home_corners is not None
+        and away_corners is not None
+        and home_corners + away_corners > 0
+    ):
+        coherent["corners"] = total
+        coherent["home_corners"] = total * home_corners / (home_corners + away_corners)
+        coherent["away_corners"] = total - coherent["home_corners"]
     return FixtureReview(
         vector=vector,
         factors=factors,
         categories=categories_out,
         dataset=research.dataset if research else None,
         joint_goals=joint,
+        reconciled_means=coherent,
     )

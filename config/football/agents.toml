@@ -131,7 +131,7 @@ implementation = "football_pitch_acquisition"
 input_schema = "football.input@1"
 output_schema = "football.report@1"
 permissions = ["football:pitch-acquire"]
-policy = { timeout_seconds = 60, max_attempts = 1 }
+policy = { timeout_seconds = 180, max_attempts = 1 }
 
 [[agents]]
 id = "football_daily_research"
@@ -176,7 +176,7 @@ implementation = "football_daily_preparation"
 input_schema = "football.daily-input@1"
 output_schema = "football.daily-report@1"
 permissions = ["football:prepare"]
-policy = { timeout_seconds = 60, max_attempts = 1 }
+policy = { timeout_seconds = 90, max_attempts = 1 }
 
 [[agents]]
 id = "football_advanced_counts"
@@ -185,7 +185,7 @@ implementation = "football_advanced_counts"
 input_schema = "football.daily-input@1"
 output_schema = "football.daily-report@1"
 permissions = ["football:experiment"]
-policy = { timeout_seconds = 60, max_attempts = 1 }
+policy = { timeout_seconds = 240, max_attempts = 1 }
 
 [[agents]]
 id = "football_count_activate"

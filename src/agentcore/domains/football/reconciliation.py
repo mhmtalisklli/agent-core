@@ -21,7 +21,7 @@ def regulation(fixture: Fixture) -> tuple[int, int] | None:
     if result.regulation is not None:
         return result.regulation
     if fixture.competition.startswith("uefa_") and (
-        not fixture.stage or not fixture.stage.startswith("League,")
+        fixture.stage != "LEAGUE_STAGE" and not (fixture.stage or "").startswith("League,")
     ):
         return None
     return result.home, result.away

@@ -604,7 +604,7 @@ class CommunicationEngine:
                     if platform_event.kind == "report_completed"
                     else []
                 )
-                for index, page in enumerate(football[:1] or [details]):
+                for index, page in enumerate(football or [details]):
                     key = f"platform:{platform_event.key}"
                     repo.enqueue(
                         self.account_id,
@@ -617,7 +617,7 @@ class CommunicationEngine:
                             content=MessageContent(
                                 text=page,
                                 artifacts=()
-                                if suppressed or football and len(football) == 1
+                                if suppressed or football
                                 else self.master.platform_attachment(
                                     platform_event.kind, run.id, conversation.operator_id
                                 ),

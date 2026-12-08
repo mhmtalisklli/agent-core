@@ -11,7 +11,7 @@ from pydantic import Field
 from agentcore.contracts import Contract
 from agentcore.domains.football.research.factor_engine import STAT_FAMILIES
 
-MODEL_VERSION = "multi-factor-ridge-glm-v1"
+MODEL_VERSION = "multi-factor-ridge-glm-v2"
 type Array = NDArray[np.float64]
 
 GROUPS = {
@@ -21,6 +21,8 @@ GROUPS = {
     "shots": {"strength", "chance", "tactical", "player", "manager", "events"},
     "halves": {"strength", "chance", "player", "events", "context"},
 }
+for groups in GROUPS.values():
+    groups.update(("workload", "schedule", "tournament"))
 TARGET_GROUP = {
     "home_goals": "goals",
     "away_goals": "goals",
@@ -47,11 +49,22 @@ INTERACTION_GROUPS = {
     "rest_rotation": {"goals", "halves", "cards"},
     "manager_formation": {"goals", "shots"},
     "standing_attack": {"goals"},
+    "workload_rotation": {"goals", "shots", "corners", "halves"},
+    "upcoming_rotation": {"goals", "shots", "halves"},
+    "incentive_shots": {"goals", "shots", "corners"},
+    "incentive_fouls": {"cards"},
+    "intensity_rest": {"goals", "shots", "cards", "halves"},
 }
 
 
 def family(feature: str) -> str:
     name = feature.rsplit(".", 1)[-1]
+    if name in {"interaction_workload_rotation", "interaction_intensity_rest"}:
+        return "workload"
+    if name == "interaction_upcoming_rotation":
+        return "schedule"
+    if name in {"interaction_incentive_shots", "interaction_incentive_fouls"}:
+        return "tournament"
     return (
         "interactions"
         if name.startswith("interaction_")
@@ -110,6 +123,7 @@ def fit(
     penalty: float,
     *,
     excluded: frozenset[str] = frozenset(),
+    excluded_columns: frozenset[str] = frozenset(),
     partial_pool: bool = True,
 ) -> Fitted:
     samples = len(points)
@@ -118,7 +132,7 @@ def fit(
         key
         for row in points
         for key in row.values
-        if applicable(key, category) and family(key) not in excluded
+        if applicable(key, category) and family(key) not in excluded and key not in excluded_columns
     }
     columns = []
     names = []

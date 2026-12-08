@@ -147,6 +147,20 @@ class CommunicationRepository:
             MessageRow.status == status,
             MessageRow.retry_at <= now,
         )
+        if status == DeliveryStatus.PENDING:
+            preceding = aliased(MessageRow)
+            query = query.where(
+                ~exists(
+                    select(preceding.sequence).where(
+                        preceding.account_id == MessageRow.account_id,
+                        preceding.conversation_id == MessageRow.conversation_id,
+                        preceding.correlation_id == MessageRow.correlation_id,
+                        preceding.direction == Direction.OUTBOUND,
+                        preceding.sequence < MessageRow.sequence,
+                        preceding.status.in_((DeliveryStatus.PENDING, DeliveryStatus.SENDING)),
+                    )
+                )
+            )
         if commands_only:
             query = query.where(
                 func.ltrim(MessageRow.content["text"].astext).startswith("/")

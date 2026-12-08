@@ -109,6 +109,10 @@ class FootballService:
                     )
                 )
         report = self.summary(all_fixtures, season, "Futbol veri eşitleme")
+        if any(counts[:2]) and season == self.current:
+            from agentcore.domains.football.daily.outcomes import record_settlements
+
+            record_settlements(self, datetime.now(UTC))
         status = ("kısmi kapsam" if all_fixtures else "kaynak engeli") if issues else report.status
         return report.model_copy(
             update={

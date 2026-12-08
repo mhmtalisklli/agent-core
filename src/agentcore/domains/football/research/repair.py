@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import JsonValue
 
+from agentcore.domains.football.canonical import VOID, authority, field_source
 from agentcore.domains.football.contracts import Fixture, MatchResult, SourceObservation
 from agentcore.domains.football.pitch_bulk import (
     cached_listings,
@@ -13,11 +14,123 @@ from agentcore.domains.football.pitch_bulk import (
     match_evidence_many,
     unique_links,
 )
-from agentcore.domains.football.repositories import identity
+from agentcore.domains.football.repositories import ObservationRow, identity
 from agentcore.domains.football.research.store import ResearchStore
 
 if TYPE_CHECKING:
     from agentcore.domains.football.services import FootballService
+
+
+def recover_canonical(
+    football: "FootballService",
+    keys: set[str],
+    baseline: datetime,
+    reviewed: datetime,
+    now: datetime,
+) -> dict[str, int]:
+    repo = football.repository
+    with repo.sessions() as db:
+        snapshots = [
+            {
+                row.identity: (row.revision, Fixture.model_validate(row.payload))
+                for row in db.scalars(
+                    repo.current(
+                        ObservationRow.identity.in_(keys), ObservationRow.observed_at <= cutoff
+                    )
+                )
+            }
+            for cutoff in (baseline, reviewed, now)
+        ]
+    before, damaged, current = snapshots
+    patched = []
+    evidence: dict[str, JsonValue] = {}
+    counts = {
+        "reviewed": len(keys),
+        "kickoffs": 0,
+        "scores": 0,
+        "halves": 0,
+        "changed": 0,
+        "deferred": 0,
+    }
+    expected = {}
+    for key in sorted(before.keys() & damaged.keys() & current.keys()):
+        old_revision, old = before[key]
+        bad_revision, bad = damaged[key]
+        revision, latest = current[key]
+        if (
+            not old.kickoff
+            or authority(field_source(old, "kickoff")) < 2
+            or bad.kickoff is not None
+            or bad.source_date == old.source_date
+            or bad.source.provider != "openfootball"
+            or latest.status in VOID
+            or (latest.kickoff is not None and latest.kickoff != old.kickoff)
+            or (latest.kickoff is None and latest.source_date != bad.source_date)
+            or (
+                latest.result is not None
+                and old.result is not None
+                and (latest.result.home, latest.result.away) != (old.result.home, old.result.away)
+            )
+        ):
+            counts["deferred"] += 1
+            continue
+        restored = latest.result or old.result
+        if (
+            latest.result
+            and old.result
+            and old.result.half_time
+            and latest.result.half_time is None
+        ):
+            restored = latest.result.model_copy(update={"half_time": old.result.half_time})
+        if latest.kickoff and restored == latest.result:
+            continue
+        provenance = {**latest.field_sources, "kickoff": field_source(old, "kickoff")}
+        if restored is not None:
+            provenance["result"] = field_source(latest if latest.result else old, "result")
+            if restored.half_time:
+                provenance["half_time"] = field_source(
+                    old if old.result and old.result.half_time else latest, "half_time"
+                )
+        patched.append(
+            latest.model_copy(
+                update={
+                    "kickoff": old.kickoff,
+                    "source_date": old.source_date,
+                    "corroboration": old.corroboration,
+                    "source": latest.source.model_copy(update={"retrieved_at": now}),
+                    "status": "finished" if restored is not None else old.status,
+                    "result": restored,
+                    "field_sources": provenance,
+                }
+            )
+        )
+        expected[key] = revision
+        counts["kickoffs"] += latest.kickoff is None
+        counts["scores"] += restored is not None and latest.result is None
+        counts["halves"] += bool(
+            restored and restored.half_time and not (latest.result and latest.result.half_time)
+        )
+        evidence[key] = {
+            "evidence_revision": old_revision,
+            "damaged_revision": bad_revision,
+            "replaced_revision": revision,
+        }
+    if patched:
+        counts["changed"] = repo.ingest(patched, expected=expected)[1]
+        with repo.sessions.begin() as db:
+            ResearchStore.put(
+                db,
+                f"canonical-recovery:{now.isoformat()}",
+                "fixture_recovery",
+                {
+                    **counts,
+                    "evidence": evidence,
+                    "baseline": baseline.isoformat(),
+                    "reviewed": reviewed.isoformat(),
+                },
+                now,
+            )
+    return counts
 
 
 def reconcile_result(
