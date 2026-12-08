@@ -20,6 +20,118 @@ def test_research_is_append_only_across_instances(service):
         assert db.get(ResearchRow, key).data == {"revision": 1}
 
 
+def test_earlier_legacy_audit_corrects_the_settlement_link_once(service):
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from agentcore.domains.football.contracts import Fixture, MatchResult, SourceObservation, Team
+    from agentcore.domains.football.daily.math import categories
+    from agentcore.domains.football.daily.outcomes import official_settlements, record_settlements
+    from agentcore.domains.football.daily.service import DailyMatch, DailyRun
+    from agentcore.domains.football.repositories import FootballRepository, identity
+    from agentcore.domains.football.research.features import FeatureState
+    from agentcore.domains.football.research.models import grid
+    from agentcore.persistence.models import AttemptRow, RunRow
+
+    repository = FootballRepository(service.sessions)
+    football = SimpleNamespace(repository=repository)
+    now = datetime.now(UTC)
+    kickoff = now - timedelta(hours=3)
+    item = Fixture(
+        competition="eng_pl",
+        season="2026-27",
+        home=Team(id=uuid4().hex, name="Home"),
+        away=Team(id=uuid4().hex, name="Away"),
+        source_date=kickoff.date(),
+        kickoff=kickoff,
+        status="finished",
+        result=MatchResult(home=2, away=1, regulation=(2, 1)),
+        source=SourceObservation(
+            provider="football_data",
+            source_id="verified-result",
+            url="https://example.test",
+            retrieved_at=now - timedelta(minutes=1),
+        ),
+    )
+    repository.ingest([item])
+    fixture = identity(item)
+
+    def save(hours_before, *, linked, valid):
+        start = kickoff - timedelta(hours=hours_before)
+        run_id = uuid4()
+        key = f"daily-preview:{run_id}"
+        match = DailyMatch(
+            fixture=fixture,
+            opposition=("Home", "Away"),
+            competition=item.competition,
+            kickoff=kickoff,
+            source="verified-schedule",
+            observed_at=start,
+            snapshot=FeatureState().feature(item, start, "prospective"),
+            factors=[],
+            synthesis=[],
+            probabilities=categories(grid(1.5, 1.0)),
+            abstention=None,
+        )
+        research = DailyRun(
+            day=start.date(),
+            start=start,
+            end=start + timedelta(days=1),
+            created_at=start,
+            rows=[match],
+            counts={item.competition: 1},
+            mode="prospective_test",
+        )
+        with service.sessions.begin() as db:
+            ResearchStore.put(
+                db, key, "daily_prospective_test", research.model_dump(mode="json"), start
+            )
+            if linked:
+                audit = {"record_key": key, "passed": [fixture], "flags": {}}
+            else:
+                db.add(
+                    RunRow(
+                        id=run_id,
+                        correlation_id=uuid4(),
+                        workflow_id="football_prospective_test",
+                        workflow_version="1",
+                        agent_definitions=[],
+                        status="succeeded",
+                        input={},
+                        output={"lines": ["Denetlenen 1 · karantina 0"]},
+                        idempotency_key=key,
+                        created_at=start,
+                        updated_at=start + timedelta(seconds=5),
+                    )
+                )
+                db.flush()
+                db.add(
+                    AttemptRow(
+                        run_id=run_id,
+                        agent_id="football_daily_verification",
+                        node_id="audit",
+                        attempt=1,
+                        status="succeeded",
+                        started_at=start + timedelta(seconds=1),
+                        finished_at=start + timedelta(seconds=3),
+                    )
+                )
+                audit = {"day": research.day.isoformat(), "mode": research.mode, "flags": {}}
+            audit_at = start + timedelta(seconds=2 if valid else 10)
+            ResearchStore.put(db, f"audit:{run_id}", "daily_audit", audit, audit_at)
+        return key
+
+    later = save(1, linked=True, valid=True)
+    assert record_settlements(football, now)["production"] == 1
+    save(3, linked=False, valid=False)
+    earlier = save(2, linked=False, valid=True)
+    assert record_settlements(football, now)["corrected_forecast_link"] == 1
+    assert not any(record_settlements(football, now).values())
+    with service.sessions() as db:
+        assert db.get(ResearchRow, f"settled-forecast:{fixture}").data["forecast"] == later
+        assert official_settlements(db, now)[fixture].forecast == earlier
+
+
 @pytest.mark.anyio
 async def test_prospective_probabilities_with_persisted_evidence(service):
     from datetime import timedelta

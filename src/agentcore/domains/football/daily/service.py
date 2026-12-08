@@ -229,8 +229,8 @@ def audited_matches(db: Session, as_of: datetime) -> Iterator[tuple[DailyRun, Da
         run = DailyRun.model_validate(record.data)
         if run.record_key is None:
             run = run.model_copy(update={"record_key": record.key})
-        eligible = passed[record.key] - rejected[record.key]
-        if record.key not in rejected and not eligible:
+        eligible = passed.get(record.key, set()) - rejected.get(record.key, set())
+        if record.key not in passed and record.key not in rejected:
             eligible = legacy_audit(db, record.key, run, audits)
         for match in run.rows:
             if match.fixture in eligible and (
@@ -932,8 +932,8 @@ class DailyResearch:
     async def performance(self, context: AgentContext, request: DailyInput) -> DailyReport:
         context.require("football:daily")
         from agentcore.domains.football.daily.outcomes import (
-            SettledForecast,
             ingest_recent_outcomes,
+            official_settlements,
             record_settlements,
         )
 
@@ -947,15 +947,7 @@ class DailyResearch:
             since = datetime.combine(request.day, time(), ISTANBUL)
             through = since + timedelta(days=1)
         with self.research.repository.sessions() as db:
-            official = {
-                str(row.data["fixture"]): SettledForecast.model_validate(row.data)
-                for row in db.scalars(
-                    select(ResearchRow).where(
-                        ResearchRow.kind == "daily_outcome",
-                        ResearchRow.created_at <= now,
-                    )
-                )
-            }
+            official = official_settlements(db, now)
             first: dict[str, tuple[DailyRun, DailyMatch]] = {}
             monitored = []
             for run, match in audited_matches(db, now):

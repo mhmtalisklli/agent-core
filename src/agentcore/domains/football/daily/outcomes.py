@@ -5,6 +5,7 @@ from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select, text
+from sqlalchemy.orm import Session
 
 from agentcore.contracts import Contract, Payload
 from agentcore.domains.football.contracts import Fixture, MatchResult, SourceObservation
@@ -32,6 +33,23 @@ class SettledForecast(Contract):
     half_time: tuple[int, int] | None
     model: str
     source: SourceObservation
+
+
+def official_settlements(db: Session, cutoff: datetime) -> dict[str, SettledForecast]:
+    results: dict[str, SettledForecast] = {}
+    rows = db.scalars(
+        select(ResearchRow).where(
+            ResearchRow.kind.in_(("daily_outcome", "daily_outcome_correction")),
+            ResearchRow.created_at <= cutoff,
+        )
+    )
+    for row in rows:
+        data = row.data if row.kind == "daily_outcome" else row.data["settlement"]
+        current = SettledForecast.model_validate(data)
+        previous = results.get(current.fixture)
+        if previous is None or current.forecast_at < previous.forecast_at:
+            results[current.fixture] = current
+    return results
 
 
 def score_pair(data: dict[str, Any]) -> tuple[int, int] | None:
@@ -260,7 +278,8 @@ def record_settlements(football: "FootballService", now: datetime) -> dict[str, 
                 )
             )
         }
-        added = {"production": 0, "research": 0}
+        added = {"production": 0, "research": 0, "corrected_forecast_link": 0}
+        official = official_settlements(db, now)
         conflicts = {
             str(row.data["fixture"]): row.created_at
             for row in db.scalars(
@@ -295,7 +314,14 @@ def record_settlements(football: "FootballService", now: datetime) -> dict[str, 
                 ):
                     continue
                 seen.add(key)
-                if db.get(ResearchRow, key) is not None:
+                previous = official.get(match.fixture) if group == "production" else None
+                if previous is not None and (
+                    previous.forecast_at <= run.created_at
+                    or previous.kickoff != match.kickoff
+                    or previous.score != actual
+                ):
+                    continue
+                if group == "research" and db.get(ResearchRow, key) is not None:
                     continue
                 result = item.result
                 assert (
@@ -314,11 +340,23 @@ def record_settlements(football: "FootballService", now: datetime) -> dict[str, 
                     else match.model,
                     source=item.field_sources.get("result") or item.corroboration or item.source,
                 )
+                data = snapshot.model_dump(mode="json")
+                if previous is not None:
+                    # Preserve the provider outcome and the original settlement receipt.
+                    ResearchStore.put(
+                        db,
+                        f"settled-correction:{match.fixture}:{sha256(snapshot.forecast.encode()).hexdigest()}",
+                        "daily_outcome_correction",
+                        {"supersedes": previous.forecast, "settlement": data},
+                        now,
+                    )
+                    added["corrected_forecast_link"] += 1
+                    continue
                 ResearchStore.put(
                     db,
                     key,
                     kind,
-                    snapshot.model_dump(mode="json"),
+                    data,
                     now,
                 )
                 added[group] += 1

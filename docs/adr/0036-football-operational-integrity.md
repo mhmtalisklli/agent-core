@@ -15,8 +15,12 @@ Before accepting a PitchAPI outcome, match the canonical fixture to completed
 listing and detail records and check the competition scope, teams, kickoff
 and regulation score. Preserve the first eligible audited forecast and its
 original cutoff. Forecast and experiment outcomes have separate immutable
-identities. Fixture refresh and PitchAPI acquisition can settle results while
-the daily schedule continues to summarize persisted outcomes.
+identities. When a provably earlier compatible forecast is identified for the
+same verified outcome, append a correction to its forecast link while retaining
+the original settlement receipt. Accept legacy audits only within the verified
+execution window of their own original workflow. Fixture refresh and PitchAPI
+acquisition can settle results while the daily schedule continues to summarize
+persisted outcomes.
 
 ## Scheduling and communication
 
