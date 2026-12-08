@@ -1,6 +1,7 @@
 """Retry useful football evidence reviews on the existing scheduled worker."""
 
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
@@ -9,6 +10,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from agentcore.contracts import Payload
+from agentcore.domains.football.daily.learning_feedback import MIN_FIXTURES, latest_feedback
 from agentcore.domains.football.daily.reasoning import TOPICS, Case, Fact, Role, study_batch
 from agentcore.domains.football.research.service import Research
 from agentcore.domains.football.research.store import ResearchRow, ResearchStore
@@ -144,6 +146,67 @@ def enqueue_discovery(db: Session, discovery: Payload, now: datetime) -> None:
         )
 
 
+def enqueue_feedback(db: Session, now: datetime) -> None:
+    from agentcore.domains.football.research.adaptive_study import TARGETS
+
+    feedback = latest_feedback(db, now)
+    if feedback is None or not isinstance(groups := feedback.data.get("groups"), list):
+        return
+    questions = {category: question for _, category, question in FOCUS}
+    for group in groups:
+        if not isinstance(group, dict) or group.get("lane") in {
+            "reference",
+            "count_reference",
+            "candidate_reference",
+        }:
+            continue
+        signals = group.get("signals")
+        score = group.get("metrics")
+        target = group.get("family")
+        if (
+            not signals
+            or not isinstance(target, str)
+            or target not in {*TARGETS, *questions, "result"}
+            or not isinstance(score, dict)
+            or not isinstance(count := score.get("count"), int)
+        ):
+            continue
+        model = group.get("model")
+        # A new research request requires a new error mode or material independent support.
+        evidence = (model, target, group.get("competition"), signals, count // MIN_FIXTURES)
+        key = sha256(repr(evidence).encode()).hexdigest()
+        question = questions.get(target, "factor choice, missing features and competition transfer")
+        ResearchStore.put(
+            db,
+            f"football-research-job:feedback:{key}",
+            KIND,
+            {
+                "state": "pending",
+                "priority": -1,
+                "attempt": 0,
+                "scope": target,
+                "ready_at": now.isoformat(),
+                "cutoff": now.isoformat(),
+                "first_provider": None,
+                "feedback_record": feedback.key,
+                "archive_record": model
+                if isinstance(model, str) and model.startswith("factor-challenger:")
+                else None,
+                "fact": {
+                    "categories": [target],
+                    "question": f"Design tests of {question}, calibration and distribution fit.",
+                    "tests": {
+                        name: {"relationship": relation, "measured": False}
+                        for name, relation in TOPICS.items()
+                    },
+                    "verification": "independent prospective matches, chronological holdout, "
+                    "factor interactions and season or league transfer",
+                },
+            },
+            now,
+        )
+
+
 def states(db: Session) -> dict[str, Payload]:
     jobs: dict[str, Payload] = {}
     for row in db.scalars(
@@ -235,7 +298,7 @@ async def drain(research: Research, owner: UUID, correlation: UUID) -> Payload:
         )
         success = isinstance(result.get("analysis"), dict) and bool(winning_provider)
         # Only request a second opinion for the highest priority model weaknesses.
-        second_opinion = success and first is None and data["priority"] in {0, 1}
+        second_opinion = success and first is None and data["priority"] in {-1, 0, 1}
         completion = success and not second_opinion
         update: Payload = {
             "job": key,

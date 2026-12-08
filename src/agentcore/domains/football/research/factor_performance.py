@@ -76,7 +76,7 @@ def score_research(
                 paired[f"{dataset}:{row.competition}:{event}"].append(entry)
         detail = details.get(key, {}).get("stats", {})
         if detail.get("phase") == "post_match" and detail.get("status") == "observed":
-            truth.update(labels(detail.get("data"), competition=row.competition))
+            truth.update(labels(detail.get("data"), fixture=fixture))
         halves = half_totals(fixture, observed)
         if halves is not None:
             truth.update(first_half_goals=halves[0], second_half_goals=halves[1])

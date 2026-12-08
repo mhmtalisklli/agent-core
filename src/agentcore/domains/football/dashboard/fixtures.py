@@ -9,6 +9,8 @@ from agentcore.dashboard.privacy import clean_url, safe_json
 from agentcore.dashboard.read import ReadStore, like, object_of, today, utc_range
 from agentcore.domains.football.contracts import Fixture
 from agentcore.domains.football.daily.advanced import labels
+from agentcore.domains.football.daily.evaluation import Settlement, current_evaluations
+from agentcore.domains.football.daily.forecast_reports import available_reports
 from agentcore.domains.football.daily.outcomes import SettledForecast
 from agentcore.domains.football.daily.service import DailyMatch, DailyRun, audited_matches
 from agentcore.domains.football.dashboard.forecasts import (
@@ -354,7 +356,13 @@ class Fixtures:
                 not match.abstention and (not match.kickoff or run.created_at >= match.kickoff)
             ):
                 raise NotFound("Pre-match research record not found")
-            return ResultReader(db, match, run.start).read()
+            values = ResultReader(db, match, run.start, run.event_registry).read()
+            evaluation = next(iter(current_evaluations(db, fixture=fixture, forecast=record)), None)
+            return values.model_copy(
+                update={
+                    "settlement": Settlement.model_validate(evaluation.data) if evaluation else None
+                }
+            )
 
     def detail(self, key: str) -> dict[str, Any]:
         now = datetime.now(UTC)
@@ -371,6 +379,7 @@ class Fixtures:
             if row is None:
                 raise NotFound("Fixture not found")
             fixture = Fixture.model_validate(row.payload)
+            reports = available_reports(db, key)
             confirmed = {run.record_key: match for run, match in audited_matches(db, now, key)}
             outcome = db.scalar(
                 text(f"""
@@ -443,7 +452,7 @@ class Fixtures:
         observations = self.football.enriched_match(key, now)
         stats = object_of(observations.get("stats"))
         observed = (
-            labels(stats.get("data"), competition=fixture.competition)
+            labels(stats.get("data"), fixture=fixture)
             if (stats.get("phase") == "post_match" and stats.get("status") == "observed")
             else {}
         )
@@ -465,6 +474,7 @@ class Fixtures:
             "original": original,
             "display_record": displayed["record"] if displayed else None,
             "snapshots": stored,
+            "reported_snapshots": sorted({item.forecast for item in reports}),
             "settled": safe_json(official.model_dump(mode="json")) if official else None,
             "observed_statistics": observed,
             "observed_score": observed_score,

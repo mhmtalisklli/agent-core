@@ -7,7 +7,7 @@ const labels: Record<string, string> = {
   succeeded: 'Başarılı', failed: 'Başarısız', rejected: 'Reddedildi', cancelled: 'İptal edildi', interrupted: 'Kesildi',
   retry: 'Yeniden deneme', skipped: 'Atlandı', pending: 'Bekliyor', leased: 'İnceleniyor', completed: 'Tamamlandı',
   finished: 'Tamamlandı', scheduled: 'Planlandı', listed: 'Listelendi', postponed: 'Ertelendi', abandoned: 'Yarıda kaldı',
-  settled: 'Uzlaştırıldı', abstained: 'Tahmin verilmedi', quarantined: 'Karantinada', complete: 'Tam', partial: 'Kısmi', missing: 'Eksik',
+  settled: 'Sonuç doğrulandı', abstained: 'Tahmin verilmedi', quarantined: 'Karantinada', complete: 'Tam', partial: 'Kısmi', missing: 'Eksik',
   observed: 'Gözlendi', consumed: 'Modelde kullanıldı', available: 'Mevcut', human: 'Uzman tanımlı', autonomous: 'Otonom',
   supported: 'Desteklendi', registered: 'Kaydedildi', uncertain: 'Belirsiz', insufficient_training_support: 'Eğitim verisi yetersiz',
   insufficient_validation_support: 'Doğrulama verisi yetersiz', screened_only: 'Ön taramada', reexamined: 'Yeniden sınandı',

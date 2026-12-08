@@ -1,8 +1,6 @@
 """Project immutable match research into explicit distributions and coverage gaps."""
 
 from datetime import datetime
-from itertools import accumulate
-from math import ceil, exp, fsum, isfinite, sqrt
 from typing import Literal
 
 from sqlalchemy import select
@@ -10,8 +8,8 @@ from sqlalchemy.orm import Session
 
 from agentcore.contracts import Contract
 from agentcore.dashboard.read import object_of
-from agentcore.domains.football.daily.advanced import nll
 from agentcore.domains.football.daily.count_lifecycle import Candidate, CountForecast
+from agentcore.domains.football.daily.evaluation import Settlement
 from agentcore.domains.football.daily.math import expected_goals, valid
 from agentcore.domains.football.daily.research_output import ResearchStatus
 from agentcore.domains.football.daily.service import DailyMatch
@@ -23,10 +21,23 @@ from agentcore.domains.football.dashboard.forecast_history import (
 )
 from agentcore.domains.football.research.accountability import PRODUCTION_INPUTS
 from agentcore.domains.football.research.adaptive_evaluation import HALF_MODELS
-from agentcore.domains.football.research.events import REFERENCE, Definition, GoalForecast, Registry
+from agentcore.domains.football.research.events import (
+    REFERENCE,
+    Definition,
+    GoalForecast,
+    Registry,
+    threshold_name,
+)
+from agentcore.domains.football.research.forecast_values import (
+    count_distribution,
+    count_interval,
+    saved_values,
+)
 from agentcore.domains.football.research.store import ResearchRow
 
-type Lane = Literal["adaptive", "reference", "joint", "count", "candidate"]
+type Lane = Literal[
+    "adaptive", "reference", "joint", "count", "candidate", "count_reference", "candidate_reference"
+]
 
 
 class Result(Contract):
@@ -34,6 +45,7 @@ class Result(Contract):
     definition: Definition
     lane: Lane
     version: str
+    artifact: str | None = None
     status: ResearchStatus
     probabilities: list[float]
     origin: Literal["stored_distribution", "stored_count_parameters", "stored_threshold"]
@@ -49,28 +61,7 @@ class Result(Contract):
 class Measurements(Contract):
     outputs: list[Result]
     missing: dict[str, str]
-
-
-def count_distribution(mean: float, dispersion: float) -> list[float]:
-    # Each known count keeps its original mass. The final bin holds the remaining upper tail.
-    if not all(isfinite(item) and item >= 0 for item in (mean, dispersion)):
-        return []
-    if mean == 0:
-        return [1.0]
-    variance = mean + dispersion * mean * mean
-    limit = ceil(min(256.0, max(24.0, mean + 7 * sqrt(variance))))
-    exact = [exp(-nll(count, mean, dispersion)) for count in range(limit)]
-    probabilities = [*exact, max(0.0, 1 - fsum(exact))]
-    return probabilities if valid(probabilities) else []
-
-
-def count_interval(values: list[float]) -> tuple[int, int]:
-    cumulative = list(accumulate(values))
-
-    def quantile(threshold: float) -> int:
-        return next((i for i, p in enumerate(cumulative) if p >= threshold), len(values) - 1)
-
-    return quantile(0.05), quantile(0.95)
+    settlement: Settlement | None = None
 
 
 def count_output(
@@ -83,6 +74,7 @@ def count_output(
     factors: tuple[int | None, int | None],
     *,
     lane: Lane = "count",
+    artifact: str | None = None,
 ) -> Result | None:
     probabilities = count_distribution(mean, dispersion)
     if not probabilities:
@@ -92,6 +84,7 @@ def count_output(
         definition=Definition(family=event, operation="count"),
         lane=lane,
         version=model,
+        artifact=artifact,
         status=status,
         probabilities=probabilities,
         origin="stored_count_parameters",
@@ -106,7 +99,9 @@ def count_output(
 
 
 class ResultReader:
-    def __init__(self, db: Session, match: DailyMatch, cutoff: datetime) -> None:
+    def __init__(
+        self, db: Session, match: DailyMatch, cutoff: datetime, registry: Registry | None = None
+    ) -> None:
         self.db, self.match, self.cutoff = db, match, cutoff
         self.review = match.factor_review
         pair = match.comparison
@@ -118,10 +113,10 @@ class ResultReader:
             not self.study or self.study.model.dataset != self.adaptive.identity.artifact
         ):
             self.goal_study = ForecastArtifact.at(db, self.adaptive.identity.artifact, cutoff)
-        registry = Registry.load()
-        self.catalog = registry.goals()
-        for family in registry.thresholds:
-            self.catalog.update(registry.count(family))
+        self.registry = registry or Registry.load()
+        self.catalog = self.registry.goals()
+        for family in self.registry.thresholds:
+            self.catalog.update(self.registry.count(family))
         self.unusable: set[str] = set()
 
     def goals(
@@ -160,6 +155,13 @@ class ResultReader:
                     definition=definition,
                     lane=lane,
                     version=version,
+                    artifact=forecast.identity.artifact
+                    if forecast
+                    else REFERENCE.artifact
+                    if reference
+                    else self.review.dataset
+                    if self.review
+                    else None,
                     status=forecast.status
                     if forecast
                     else "reference"
@@ -249,6 +251,7 @@ class ResultReader:
                     saved.dispersion,
                     measure,
                     factors,
+                    artifact=self.review.dataset,
                 )
                 if output is None:
                     self.unusable.add(event)
@@ -260,15 +263,12 @@ class ResultReader:
                         definition = Definition(
                             family=event, operation="threshold", minimum=minimum
                         )
-                        event_id = next(
-                            (key for key, value in self.catalog.items() if value == definition),
-                            f"{event}_at_least_{minimum}",
-                        )
                         results.append(
                             Result(
-                                event=event_id,
+                                event=threshold_name(event, minimum),
                                 definition=definition,
                                 version=model,
+                                artifact=self.review.dataset,
                                 status="research",
                                 lane="count",
                                 probabilities=[1 - p, p],
@@ -280,21 +280,78 @@ class ResultReader:
                                 else measure,
                             )
                         )
+        candidates: dict[str, Result] = {}
+        levels: dict[str, int] = {}
         for saved_count in self.match.count_forecasts:
-            output = self.candidate(saved_count)
+            row = self.db.get(ResearchRow, saved_count.candidate)
+            candidate = (
+                Candidate.model_validate(row.data)
+                if row and row.kind == "count_candidate" and row.created_at <= self.cutoff
+                else None
+            )
+            if candidate and candidate.category == saved_count.category:
+                levels[saved_count.candidate] = candidate.threshold
+            output = self.candidate(saved_count, candidate)
             if output is None:
                 self.unusable.add(saved_count.category)
             else:
+                candidates[saved_count.candidate] = output
                 results.append(output)
+        results.extend(self.count_comparisons(candidates, levels))
         return results
 
-    def candidate(self, saved: CountForecast) -> Result | None:
-        row = self.db.get(ResearchRow, saved.candidate)
-        candidate = (
-            Candidate.model_validate(row.data)
-            if row and row.kind == "count_candidate" and row.created_at <= self.cutoff
-            else None
-        )
+    def count_comparisons(
+        self, candidates: dict[str, Result], levels: dict[str, int]
+    ) -> list[Result]:
+        results = []
+        for value in saved_values(self.match, self.registry, levels):
+            if value.lane not in {"count_reference", "candidate_reference", "candidate"}:
+                continue
+            lane: Lane = "candidate"
+            status: ResearchStatus = "shadow"
+            version = value.version
+            if value.lane == "candidate":
+                saved = candidates.get(value.artifact)
+                if not saved or value.definition.operation != "threshold":
+                    continue
+                version, status = saved.version, saved.status
+            else:
+                lane = (
+                    "count_reference" if value.lane == "count_reference" else "candidate_reference"
+                )
+                status = "reference"
+            history = History(reason="no_event_measurement")
+            if value.mean is not None:
+                result = count_output(
+                    value.event,
+                    version,
+                    status,
+                    value.mean,
+                    value.dispersion,
+                    history,
+                    (None, None),
+                    lane=lane,
+                    artifact=value.artifact,
+                )
+                if result:
+                    results.append(result)
+            elif value.probabilities and valid(value.probabilities):
+                results.append(
+                    Result(
+                        event=value.event,
+                        definition=value.definition,
+                        version=version,
+                        artifact=value.artifact,
+                        lane=lane,
+                        status=status,
+                        probabilities=value.probabilities,
+                        origin="stored_threshold",
+                        history=history,
+                    )
+                )
+        return results
+
+    def candidate(self, saved: CountForecast, candidate: Candidate | None) -> Result | None:
         history = History(reason="no_bound_artifact")
         version = saved.candidate
         factors: tuple[int | None, int | None] = (None, None)
@@ -331,6 +388,7 @@ class ResultReader:
             history,
             factors,
             lane="candidate",
+            artifact=saved.candidate,
         )
 
     def candidate_history(self, key: str, league: str) -> History:

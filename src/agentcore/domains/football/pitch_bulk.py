@@ -14,6 +14,7 @@ from uuid import UUID
 
 import httpx
 from sqlalchemy import func, literal_column, select, text
+from sqlalchemy.dialects.postgresql import distinct_on
 
 from agentcore.contracts import AgentContext, Payload
 from agentcore.domains.football.alternative_sources import (
@@ -21,13 +22,10 @@ from agentcore.domains.football.alternative_sources import (
     PitchAPIProvider,
     pitch_season,
 )
-from agentcore.domains.football.contracts import (
-    FootballInput,
-    IngestionReport,
-)
+from agentcore.domains.football.contracts import Fixture, FootballInput, IngestionReport
 from agentcore.domains.football.pitch_identity import normalized_club
 from agentcore.domains.football.providers import MAX_BYTES, ProviderFault
-from agentcore.domains.football.repositories import FootballRepository, identity
+from agentcore.domains.football.repositories import FootballRepository, ObservationRow, identity
 from agentcore.domains.football.research.store import ResearchRow, ResearchStore
 from agentcore.security.secret_files import read_private_key
 
@@ -40,6 +38,11 @@ KNOWN_UNAVAILABLE = ["injuries", "suspensions", "player_availability", "team_new
 MINIMUM_REMOTE_RESERVE = 100
 ROUTINE_RESERVE = 100
 CURRENT_LISTING_MAX_AGE = timedelta(hours=3)
+OUTCOME_RETRY_AGE = timedelta(days=3)
+OUTCOME_RETRY_DELAY = timedelta(hours=2)
+OUTCOME_FIELDS = ("stats", "detail", "events")
+
+type DetailWork = tuple[str, str, str, str, str]
 
 
 class PitchBulkClient(PitchAPIProvider):
@@ -120,6 +123,13 @@ def finished_detail(state: Any, fetched_at: datetime) -> bool:
     """Recognize completed detail checkpoints written before an explicit phase was stored."""
     stamp = kickoff(state)
     return state == "finished" or (stamp is not None and stamp < fetched_at)
+
+
+def detail_phase(data: Payload, retrieved: datetime) -> str:
+    phase = data.get("phase")
+    if phase == "pre_match":
+        return phase
+    return "post_match" if finished_detail(data.get("fixture_state"), retrieved) else "pre_match"
 
 
 def record(db: Any, key: str, kind: str, payload: Payload, now: datetime) -> None:
@@ -495,12 +505,15 @@ async def collect(
         for item in pending
         if item[0] in football.enabled
         and item[2] in linked
-        and item[-1] in {"detail", "events", "stats"}
+        and item[-1] in OUTCOME_FIELDS
         and (at := kickoff(item[3])) is not None
         and now - timedelta(days=2) <= at < now
     ][:30]
-    urgent = set(recent_outcomes)
-    pending = recent_outcomes + [item for item in pending if item not in urgent]
+    retry = outcome_retries(football, matches, linked, now)
+    urgent = set(recent_outcomes) | set(retry)
+    pending = list(dict.fromkeys(recent_outcomes + retry)) + [
+        item for item in pending if item not in urgent
+    ]
     remaining = max(0, maximum - adapter.attempts)
     profile_reserve = min(50, remaining // 10)
     selected = pending[: remaining - profile_reserve]
@@ -517,7 +530,7 @@ async def collect(
         if adapter.stop_reason:
             break
 
-        async def fetch(item: tuple[str, str, str, str, str]) -> None:
+        async def fetch(item: DetailWork) -> None:
             competition, season, match, state, field = item
             path = f"/matches/{match}" + (f"/{field}" if field != "detail" else "")
             try:
@@ -546,15 +559,23 @@ async def collect(
                 "publication_at": None,
                 "data": normalize_detail(field, data),
             }
-            now = datetime.now(UTC)
+            retrieved = datetime.now(UTC)
             with football.repository.sessions.begin() as db:
                 record(
                     db,
                     f"pitch-detail:{match}:{field.replace('/', '-')}",
                     "pitch_detail",
                     payload,
-                    now,
+                    retrieved,
                 )
+                if item in retry:
+                    record(
+                        db,
+                        f"pitch-outcome-retry:{match}:{field}",
+                        "pitch_outcome_retry",
+                        {"match": match, "field": field, "fetched_at": retrieved.isoformat()},
+                        retrieved,
+                    )
             counters[status] += 1
 
         await asyncio.gather(*(fetch(item) for item in selected[index : index + 6]))
@@ -566,6 +587,74 @@ async def collect(
         "targeted": len(selected),
         "observations": dict(counters),
     }
+
+
+def outcome_retries(
+    football: "FootballService",
+    matches: list[DetailWork],
+    linked: dict[str, str],
+    now: datetime,
+) -> list[DetailWork]:
+    """Recheck recent empty or incomplete results with the shared acquisition budget."""
+    from agentcore.domains.football.daily.advanced import KEYS, regulation_statistics
+
+    recent = {
+        item[2]: item
+        for item in matches
+        if item[0] in football.enabled
+        and item[2] in linked
+        and (start := kickoff(item[3])) is not None
+        and now - OUTCOME_RETRY_AGE <= start < now
+    }
+    if not recent:
+        return []
+    repository = football.repository
+    mid, field = (ResearchRow.data[name].astext for name in ("match", "field"))
+    with repository.sessions() as db:
+        details = {
+            (str(row.data["match"]), str(row.data["field"])): row
+            for row in db.scalars(
+                select(ResearchRow)
+                .where(
+                    ResearchRow.kind == "pitch_detail",
+                    mid.in_(recent),
+                    field.in_(OUTCOME_FIELDS),
+                    ResearchRow.data["phase"].astext.is_distinct_from("pre_match"),
+                )
+                .ext(distinct_on(mid, field))
+                .order_by(mid, field, ResearchRow.created_at.desc(), ResearchRow.key)
+            )
+        }
+        attempts = {
+            (match, kind): stamp
+            for match, kind, stamp in db.execute(
+                select(mid, field, func.max(ResearchRow.created_at))
+                .where(ResearchRow.kind == "pitch_outcome_retry", mid.in_(recent))
+                .group_by(mid, field)
+            )
+        }
+        fixtures = {
+            row.identity: Fixture.model_validate(row.payload)
+            for row in db.scalars(
+                repository.current(ObservationRow.identity.in_({linked[mid] for mid in recent}))
+            )
+        }
+    overdue: list[tuple[datetime, DetailWork]] = []
+    for (match, field_name), row in details.items():
+        checked = max(row.created_at, attempts.get((match, field_name), row.created_at))
+        if checked > now - OUTCOME_RETRY_DELAY:
+            continue
+        item = recent[match]
+        data = row.data.get("data")
+        fixture = fixtures.get(linked[match])
+        if row.data.get("status") == "observed" and data:
+            if field_name != "stats" or fixture is None:
+                continue
+            counts, _, _ = regulation_statistics(data, fixture)
+            if set(KEYS.values()) <= counts.keys():
+                continue
+        overdue.append((checked, (*item[:4], field_name)))
+    return [item for _, item in sorted(overdue)[:12]]
 
 
 def profile_ids(
@@ -912,7 +1001,8 @@ async def scheduled_bulk(
             f"Kuyruk başlangıcı: {result.get('pending_at_start', 'bilinmiyor')}",
             f"Kota: {result.get('quota', {})}",
             f"Sonuç alımı {outcomes['updated']} · uyuşmazlık {outcomes['conflicts']} · "
-            f"yeni sonuçlandırma {settlements['production']}",
+            f"yeni maç sonucu {settlements['production']} · "
+            f"güncellenen tahmin {settlements['snapshots']}",
             *(
                 [f"Arşivden doğrulanan skor {repair['results']}, saat {repair['kickoffs']}"]
                 if repair.get("records_changed")
@@ -936,6 +1026,7 @@ def match_evidence_many(
     as_of: datetime,
     *,
     fields: Collection[str] | None = None,
+    observed_post_match: bool = False,
 ) -> dict[str, dict[str, Payload]]:
     if as_of.tzinfo is None or any(
         not re.fullmatch(r"[a-f0-9]{64}", value) for value in canonicals
@@ -966,12 +1057,17 @@ def match_evidence_many(
         result: dict[str, dict[str, Payload]] = defaultdict(dict)
         for row in db.scalars(query):
             source_id = str(row.data["match"])
+            phase = detail_phase(row.data, row.created_at)
+            if observed_post_match and (
+                phase != "post_match"
+                or row.data.get("status") != "observed"
+                or not row.data.get("data")
+            ):
+                continue
             result[reverse[source_id]][str(row.data["field"])] = {
                 **row.data,
                 "retrieved_at": row.created_at.isoformat(),
                 "available_at": row.created_at.isoformat(),
-                "phase": "post_match"
-                if finished_detail(row.data.get("fixture_state"), row.created_at)
-                else "pre_match",
+                "phase": phase,
             }
         return dict(result)

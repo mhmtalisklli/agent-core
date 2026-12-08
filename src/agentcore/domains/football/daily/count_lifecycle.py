@@ -419,7 +419,9 @@ def evaluate_shadows(football: FootballService, db: Session, now: datetime) -> l
         for row in records
         if settlement_state(row, observed.get(row.fixture), now) == "settled"
     }
-    details = match_evidence_many(football, settled, now, fields=("stats",))
+    details = match_evidence_many(
+        football, settled, now, fields=("stats",), observed_post_match=True
+    )
     values: dict[str, dict[str, tuple[date, float, float, int]]] = defaultdict(dict)
     for snapshot in records:
         if snapshot.fixture not in settled or snapshot.kickoff is None:
@@ -427,7 +429,7 @@ def evaluate_shadows(football: FootballService, db: Session, now: datetime) -> l
         fixture = observed[snapshot.fixture]
         stats = details.get(snapshot.fixture, {}).get("stats", {})
         actual = (
-            labels(stats.get("data"), competition=fixture.competition)
+            labels(stats.get("data"), fixture=fixture)
             if (stats.get("status") == "observed" and stats.get("phase") == "post_match")
             else {}
         )

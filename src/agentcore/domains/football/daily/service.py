@@ -139,6 +139,7 @@ class DailyReport(Contract):
     lines: list[str]
     coverage: dict[str, int] = Field(default_factory=dict)
     owner_messages: list[str] = Field(default_factory=list)
+    forecast_record: str | None = Field(default=None, exclude_if=lambda value: value is None)
     detail_messages: list[str] = Field(default_factory=list)
     promotion_ready: list[str] = Field(default_factory=list)
 
@@ -1011,6 +1012,7 @@ class DailyResearch:
             return verified.model_copy(
                 update={
                     "lines": [*lines, *verified.lines],
+                    "forecast_record": run.record_key,
                     "owner_messages": message_pages(
                         digest(run.model_copy(update={"audit": failures})).splitlines()
                     ),
@@ -1026,6 +1028,9 @@ class DailyResearch:
 
     async def performance(self, context: AgentContext, request: DailyInput) -> DailyReport:
         context.require("football:daily")
+        from agentcore.domains.football.daily.evaluation import Settlement, current_evaluations
+        from agentcore.domains.football.daily.evaluation_metrics import summary_lines
+        from agentcore.domains.football.daily.forecast_reports import available_reports
         from agentcore.domains.football.daily.outcomes import (
             ingest_recent_outcomes,
             official_settlements,
@@ -1042,6 +1047,15 @@ class DailyResearch:
             since = datetime.combine(request.day, time(), ISTANBUL)
             through = since + timedelta(days=1)
         with self.research.repository.sessions() as db:
+            snapshots = [
+                Settlement.model_validate(row.data)
+                for row in current_evaluations(
+                    db, start=since, end=min(through, now) if through else now
+                )
+            ]
+            snapshot_summary = summary_lines(
+                snapshots, available_reports(db) if request.period == "day" else []
+            )
             official = official_settlements(db, now)
             first: dict[str, tuple[DailyRun, DailyMatch]] = {}
             monitored = []
@@ -1162,6 +1176,7 @@ class DailyResearch:
             "metrics": {key: value.model_dump(mode="json") for key, value in measured.items()},
             "calibration_review": list[JsonValue](review),
             "multifactor_research": score_research(self.football, monitored, latest, now),
+            "snapshot_summary": list[JsonValue](snapshot_summary),
             "simulation": simulation.model_dump(mode="json"),
         }
         with self.research.repository.sessions.begin() as db:
@@ -1231,7 +1246,7 @@ class DailyResearch:
             overview += " Gerçek sonuçla eşleşen değerlendirme henüz yok."
         overview += " Sentetik deneyler bu ölçüme dahil edilmedi."
         return DailyReport(
-            owner_messages=[overview],
+            owner_messages=message_pages(snapshot_summary if snapshots else [overview]),
             title=f"Futbol performansı · {request.period}",
             lines=[
                 f"Aday {eligible} · çekimser {abstained} · sonuç bekleyen {unresolved}",

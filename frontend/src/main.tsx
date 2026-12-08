@@ -56,7 +56,7 @@ function App() {
   const page = all.find(item => item.id === route.page)!
   const param = (name: string) => route.params.get(name) ?? undefined
   const close = () => {
-    const params = new URLSearchParams(route.params); params.delete('detail')
+    const params = new URLSearchParams(route.params); params.delete('detail'); params.delete('forecast')
     location.hash = route.page + (params.size ? `?${params}` : '')
   }
   const props = { detail: param('detail'), close }
@@ -64,7 +64,7 @@ function App() {
     switch (route.page) {
       case 'agents': return <AgentsPage {...props} />
       case 'tasks': return <TasksPage key={param('view') ?? 'default'} initialView={param('view')} {...props} />
-      case 'football': return <FootballPage {...props} />
+      case 'football': return <FootballPage {...props} forecast={param('forecast')} />
       case 'performance': return <PerformancePage key={`${param('view')}:${param('category')}`} initialView={param('view')} initialCategory={param('category')} />
       case 'factors': return <FactorsPage key={param('model') ?? 'default'} initialModel={param('model')} {...props} />
       case 'discovery': return <DiscoveryPage {...props} />

@@ -141,3 +141,47 @@ test('football shows saved probabilities, category evidence and the original res
   await expect(detail.getByRole('heading', { name: 'İlk model tahmini ve gerçekleşen sonuç' })).toBeVisible()
   await expect(detail.getByRole('columnheader', { name: /Log kaybı/ })).toBeVisible()
 })
+
+test('performance opens an exact delivered forecast and a settled count target', async ({ page, request }) => {
+  const headers = { 'X-AgentCore-Client': 'dashboard' }
+  const endpoint = '/api/control/football/performance'
+  const resultResponse = await request.get(endpoint, { headers })
+  const countResponse = await request.get(endpoint, { headers, params: { category: 'corners', population: 'snapshots' } })
+  expect(resultResponse.ok() && countResponse.ok()).toBeTruthy()
+  const result = await resultResponse.json()
+  const counts = await countResponse.json()
+  const report = result.reports[0]
+  test.skip(!report || !counts.states.settled, 'The local database has no delivered report or verified corner outcome')
+
+  await page.goto('/#performance')
+  await page.getByRole('combobox', { name: 'Telegram raporu' }).selectOption(report.id)
+  await page.getByRole('combobox', { name: 'Görünüm' }).selectOption('snapshots')
+  const published = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Tahmin kayıtları' }) })
+  await expect(published.getByText('Telegram kaydı', { exact: false })).toBeVisible()
+  const deliveredMatch = published.getByRole('link').first()
+  await expect(deliveredMatch).toHaveAttribute('href', new RegExp(`forecast=${encodeURIComponent(report.forecast)}$`))
+  await deliveredMatch.click()
+  await expect(page.getByRole('dialog').getByRole('combobox', { name: 'Gösterilen maç önü tahmini' })).toHaveValue(report.forecast)
+  await page.getByRole('button', { name: 'Ayrıntıyı kapat' }).click()
+
+  await page.goto('/#performance')
+  await page.getByRole('combobox', { name: 'Telegram raporu' }).selectOption('')
+  await page.getByRole('combobox', { name: 'Olay' }).selectOption('corners')
+  await expect(page.getByRole('columnheader', { name: 'Gerçekleşen / hedef kapsama' }).first()).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Aynı maçlarda referans ve araştırma modeli' })).toBeVisible()
+
+  const firstSettled = counts.snapshots.items.find((row: { state: string }) => row.state === 'settled')
+  if (!firstSettled) {
+    await page.getByRole('combobox', { name: 'Dönem' }).selectOption('yesterday')
+  }
+  const settled = page.getByRole('row').filter({ hasText: 'Sonuç doğrulandı' }).first()
+  await expect(settled).toBeVisible()
+  await settled.getByRole('link').click()
+  const cornerGroup = page.getByRole('dialog').locator('.forecast-section').filter({ has: page.locator('summary', { hasText: 'Kornerler' }) })
+  await cornerGroup.locator('summary').first().click()
+  const corner = cornerGroup.locator('[data-target="corners"]')
+  await expect(corner).toContainText('Beklenen değer')
+  await expect(corner).toContainText('Gerçekleşen')
+  await expect(corner).toContainText('Mutlak hata')
+  await expect(corner).toContainText(/Aralık (içinde|dışında)/)
+})

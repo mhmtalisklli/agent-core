@@ -1,4 +1,4 @@
-"""Corroborate outcomes and persist each first audited forecast's settlement."""
+"""Corroborate outcomes and settle both the first forecast and subsequent snapshots."""
 
 from datetime import datetime, timedelta
 from hashlib import sha256
@@ -259,6 +259,9 @@ def ingest_recent_outcomes(football: "FootballService", now: datetime) -> dict[s
 
 
 def record_settlements(football: "FootballService", now: datetime) -> dict[str, int]:
+    from agentcore.domains.football.daily.evaluation import record_evaluations
+    from agentcore.domains.football.daily.forecast_reports import link_reports
+    from agentcore.domains.football.daily.learning_feedback import latest_feedback, record_feedback
     from agentcore.domains.football.daily.service import audited_matches, observed, settlement_state
     from agentcore.domains.football.research.events import actual_goal_event
     from agentcore.domains.football.research.goal_audit import loss
@@ -266,16 +269,17 @@ def record_settlements(football: "FootballService", now: datetime) -> dict[str, 
     repo = football.repository
     with repo.sessions.begin() as db:
         db.execute(text("SELECT pg_advisory_xact_lock(913790444)"))
+        audited = list(audited_matches(db, now))
         forecasts = [
             (run, match)
-            for run, match in audited_matches(db, now)
+            for run, match in audited
             if match.probabilities and match.kickoff and match.kickoff < now
         ]
         fixtures = {
             row.identity: Fixture.model_validate(row.payload)
             for row in db.scalars(
                 repo.current(
-                    ObservationRow.identity.in_({m.fixture for _, m in forecasts}),
+                    ObservationRow.identity.in_({m.fixture for _, m in audited}),
                     ObservationRow.observed_at <= now,
                 )
             )
@@ -378,4 +382,8 @@ def record_settlements(football: "FootballService", now: datetime) -> dict[str, 
                     now,
                 )
                 added[group] += 1
+        added["snapshots"] = record_evaluations(db, football, audited, fixtures, conflicts, now)
+        if added["snapshots"] or latest_feedback(db, now) is None:
+            record_feedback(db, now)
+        link_reports(db, audited, now)
     return added

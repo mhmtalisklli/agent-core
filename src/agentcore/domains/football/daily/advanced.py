@@ -26,7 +26,7 @@ from agentcore.domains.football.daily.count_lifecycle import (
 from agentcore.domains.football.daily.math import score
 from agentcore.domains.football.daily.reasoning import Case, Fact, study_batch
 from agentcore.domains.football.daily.service import DailyInput, DailyReport
-from agentcore.domains.football.pitch_bulk import cached_listings, finished_detail, unique_links
+from agentcore.domains.football.pitch_bulk import match_evidence_many
 from agentcore.domains.football.repositories import identity
 from agentcore.domains.football.research.features import replay
 from agentcore.domains.football.research.service import Request
@@ -59,13 +59,13 @@ CATEGORIES = (
 )
 
 
-def integer_stats(data: Any) -> dict[str, tuple[int, int]]:
+def integer_stats(data: Any, *, scope: str = "All") -> dict[str, tuple[int, int]]:
     """Keep the actual sides and exclude ambiguous totals, even when sums agree."""
     values: dict[str, set[tuple[int, int]]] = defaultdict(set)
     if not isinstance(data, dict):
         return {}
     for period in data.get("periods", []):
-        if period.get("period") != "All":
+        if period.get("period") != scope:
             continue
         for group in period.get("groups", []):
             for item in group.get("items", []):
@@ -75,11 +75,48 @@ def integer_stats(data: Any) -> dict[str, tuple[int, int]]:
     return {key: next(iter(pairs)) for key, pairs in values.items() if key and len(pairs) == 1}
 
 
-def labels(data: Any, *, competition: str = "") -> dict[str, int]:
-    # UEFA whole-match counts can include extra time.
-    if competition.startswith("uefa_"):
+def regulation_statistics(
+    data: Any, fixture: Fixture
+) -> tuple[dict[str, tuple[int, int]], set[str], str]:
+    """Use the two regulation halves or a verified regulation-only match total."""
+    first = integer_stats(data, scope="FirstHalf")
+    second = integer_stats(data, scope="SecondHalf")
+    halves = {
+        name: (first[name][0] + second[name][0], first[name][1] + second[name][1])
+        for name in first.keys() & second.keys()
+    }
+    stage = fixture.stage or ""
+    league_match = (
+        not fixture.competition.startswith("uefa_")
+        or stage == "LEAGUE_STAGE"
+        or stage.startswith("League,")
+    )
+    scoreline = fixture.result
+    if not league_match or (
+        scoreline and (scoreline.extra_time is not None or scoreline.penalties is not None)
+    ):
+        return halves, set(), "regulation_statistics_unavailable"
+    whole = integer_stats(data)
+    conflicting = {name for name in whole.keys() & halves.keys() if whole[name] != halves[name]}
+    return (
+        {name: pair for name, pair in (whole | halves).items() if name not in conflicting},
+        conflicting,
+        "statistic_missing",
+    )
+
+
+def labels(data: Any, *, competition: str = "", fixture: Fixture | None = None) -> dict[str, int]:
+    if fixture is not None:
+        values, _, _ = regulation_statistics(data, fixture)
+    elif competition.startswith("uefa_"):
+        # A competition code alone does not establish regulation time.
         return {}
-    values = integer_stats(data)
+    else:
+        values = integer_stats(data)
+    return count_labels(values)
+
+
+def count_labels(values: dict[str, tuple[int, int]]) -> dict[str, int]:
     result = {category: sum(values[key]) for category, key in KEYS.items() if key in values}
     for family in ("corners", "shots", "shots_on_target"):
         if KEYS[family] in values:
@@ -246,29 +283,15 @@ def sample(
     groups: dict[str, list[Fixture]] | None = None,
 ) -> dict[str, list[Example]]:
     cutoff = as_of or datetime.now(UTC)
-    links = unique_links(cached_listings(football, cutoff).values())
-    with football.repository.sessions() as db:
-        stats = {
-            links[mid]: labels(raw)
-            for mid, raw, state, retrieved in db.execute(
-                select(
-                    ResearchRow.data["match"].astext,
-                    ResearchRow.data["data"],
-                    ResearchRow.data["fixture_state"].astext,
-                    ResearchRow.created_at,
-                )
-                .where(
-                    ResearchRow.kind == "pitch_detail",
-                    ResearchRow.created_at <= cutoff,
-                    ResearchRow.data["field"].astext == "stats",
-                    ResearchRow.data["status"].astext == "observed",
-                )
-                .order_by(ResearchRow.created_at, ResearchRow.key)
-            )
-            if mid in links and finished_detail(state, retrieved)
-        }
-    result: dict[str, list[Example]] = {key: [] for key in CATEGORIES}
     source = football.research.rows(Request(), cutoff) if groups is None else groups
+    stats = match_evidence_many(
+        football,
+        {identity(row) for rows in source.values() for row in rows if row.status == "finished"},
+        cutoff,
+        fields=("stats",),
+        observed_post_match=True,
+    )
+    result: dict[str, list[Example]] = {key: [] for key in CATEGORIES}
     for league, fixtures in source.items():
         items = {identity(row): row for row in fixtures}
         for row in replay(fixtures):
@@ -276,8 +299,8 @@ def sample(
             if min(f.home_games, f.away_games) < 2:
                 continue
             item = items[f.fixture]
-            # Provider whole-match counts have ambiguous extra-time semantics in cups.
-            total = {} if league.startswith("uefa_") else dict(stats.get(f.fixture, {}))
+            evidence = stats.get(f.fixture, {}).get("stats", {})
+            total = labels(evidence.get("data"), fixture=item)
             half = item.result.half_time if item.result else None
             if half is not None and all(0 <= h <= g for h, g in zip(half, row.goals, strict=True)):
                 total["first_half_goals"] = sum(half)
@@ -309,7 +332,12 @@ async def advanced(
 ) -> DailyReport:
     context.require("football:experiment")
     from agentcore.domains.football.daily.outcomes import ingest_recent_outcomes, record_settlements
-    from agentcore.domains.football.daily.research_queue import drain, enqueue, enqueue_discovery
+    from agentcore.domains.football.daily.research_queue import (
+        drain,
+        enqueue,
+        enqueue_discovery,
+        enqueue_feedback,
+    )
     from agentcore.domains.football.research.adaptive_study import adaptive_study, artifact
     from agentcore.domains.football.research.challenger import EVENT_MODEL_VERSION, study
     from agentcore.domains.football.research.factor_discovery import discover
@@ -343,6 +371,7 @@ async def advanced(
                 now = datetime.now(UTC)
                 enqueue(db, model, now)
                 enqueue_discovery(db, discoveries, now)
+                enqueue_feedback(db, now)
         return DailyReport(
             title="Tam faktörlü araştırma hazırlığı",
             lines=[

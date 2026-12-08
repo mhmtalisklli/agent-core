@@ -471,10 +471,14 @@ def adaptive_study(
     fixtures: Mapping[str, list[Fixture]],
     cutoff: datetime,
 ) -> Payload:
+    from agentcore.domains.football.daily.learning_feedback import latest_feedback
+
     started = monotonic()
     registry = Registry.load()
     with football.repository.sessions.begin() as db:
         db.execute(text("SELECT pg_advisory_xact_lock(913790445)"))
+        feedback = latest_feedback(db, cutoff)
+        feedback_record = feedback.key if feedback else None
         legacy = artifact(db, cutoff, EVENT_MODEL_VERSION)
         legacy_data: Payload = (
             legacy.data
@@ -538,6 +542,7 @@ def adaptive_study(
                         "ready": False,
                         "source_rows_added": scope[0] - earlier_scope,
                         "reason": "no_material_source_delta",
+                        "forecast_feedback": feedback_record,
                     },
                     datetime.now(UTC),
                 )
@@ -572,6 +577,7 @@ def adaptive_study(
                     "new_competitions": leagues,
                     "enriched_columns": enriched,
                     "ready": ready,
+                    "forecast_feedback": feedback_record,
                 },
                 datetime.now(UTC),
             )
@@ -592,7 +598,10 @@ def adaptive_study(
             return {}
         now = datetime.now(UTC)
         metrics.update(
-            canonical_digest=canonical, source_scope_count=scope[0], discovery_signature=discoveries
+            canonical_digest=canonical,
+            source_scope_count=scope[0],
+            discovery_signature=discoveries,
+            forecast_feedback=feedback_record,
         )
         payload: Payload = {
             "models": research.model_dump(mode="json"),

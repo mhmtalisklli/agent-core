@@ -61,14 +61,15 @@ function SnapshotEvidence({ record }: { record: RecordData }) {
   </div>
 }
 
-function MatchView({ data }: { data: RecordData }) {
+function MatchView({ data, initialForecast }: { data: RecordData; initialForecast?: string }) {
   const fixture = object(data.fixture), home = object(fixture.home), away = object(fixture.away)
   const snapshots = rows(data.snapshots)
-  const [current, setCurrent] = useState('')
+  const [current, setCurrent] = useState(initialForecast ?? '')
   const original = object(data.original)
   const actual = object(data.settled)
-  const selected = snapshots.find(row => row.record === (current || data.display_record))
-  const measurements = useRemote<ResearchMeasurements>(selected ? endpoint(`${football}/fixtures/${encodeURIComponent(string(data.id))}/research/${encodeURIComponent(string(selected.record))}`) : undefined, 0)
+  const selected = snapshots.find(row => row.record === current) ?? snapshots.find(row => row.record === data.display_record)
+  const reported = Array.isArray(data.reported_snapshots) ? data.reported_snapshots : []
+  const measurements = useRemote<ResearchMeasurements>(selected ? endpoint(`${football}/fixtures/${encodeURIComponent(string(data.id))}/research/${encodeURIComponent(string(selected.record))}`) : undefined, 25_000)
   const measured = measurements.data?.outputs.find(output => output.event === 'result')
   const final = actual.score ?? object(fixture.result).regulation ?? fixture.result
   const half = actual.half_time ?? object(fixture.result).half_time
@@ -91,7 +92,7 @@ function MatchView({ data }: { data: RecordData }) {
     <HistoricalEvaluation data={data} original={original} />
     {(snapshots.length > 1 || snapshots.length > 0 && !selected) && <div className="filters standalone">
       <Select title="Gösterilen maç önü tahmini" value={selected?.record ?? ''} all={!selected ? 'Kayıt seçin' : undefined}
-        options={snapshots.map(row => [string(row.record), `${dateTime(row.created_at)}${row.record === original.record ? ' · İlk model tahmini' : ''}`])} onChange={setCurrent} />
+        options={snapshots.map(row => [string(row.record), `${dateTime(row.created_at)}${row.record === original.record ? ' · İlk model tahmini' : ''}${reported.includes(row.record) ? ' · Telegram raporu' : ''}`])} onChange={setCurrent} />
     </div>}
     {selected ? <>
       <Panel title="Kayıtlı model tahmini">
@@ -114,7 +115,7 @@ function MatchView({ data }: { data: RecordData }) {
   </div>
 }
 
-export function FootballPage({ detail, close }: PageProps) {
+export function FootballPage({ detail, close, forecast }: PageProps & { forecast?: string }) {
   const [period, setPeriod] = useState('today')
   const filters = useFilters(`fixtures:${period}`, { direction: period === 'today' ? 'asc' : 'desc' })
   const remote = useRemote<Page & { competitions: RecordData }>(endpoint(`${football}/fixtures`, { ...filters.values, view: period }), 20_000)
@@ -151,7 +152,7 @@ export function FootballPage({ detail, close }: PageProps) {
       <button className="btn" onClick={filters.reset}>Filtreleri temizle</button>
     </div></details><RemoteContent remote={remote}>{data => <div className="fixtures-grid"><Table rows={data.items} rowKey={rowId} columns={columns} onSort={filters.sort}
       sort={String(filters.values.sort)} direction={String(filters.values.direction)} /><Pagination page={data} change={value => filters.set('page', value)} /></div>}</RemoteContent></Panel>
-    {detail && <Drawer title="Maç ayrıntısı" overline="Futbol araştırması" close={close}><RemoteContent remote={detailRemote}>{data => <MatchView key={detail} data={data} />}</RemoteContent></Drawer>}
+    {detail && <Drawer title="Maç ayrıntısı" overline="Futbol araştırması" close={close}><RemoteContent remote={detailRemote}>{data => <MatchView key={`${detail}:${forecast}`} data={data} initialForecast={forecast} />}</RemoteContent></Drawer>}
   </>
 }
 

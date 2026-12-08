@@ -7,6 +7,7 @@ import { Badge, DateFields, Drawer, Empty, Facts, LinkRow, Live, PageTitle, Pagi
 import { dateTime, localDay, num, percent, short } from './format'
 import { factorExplanation, factorSearchTerms, label } from './labels'
 import type { PageProps } from './corePages'
+import { MetricHelp, missingReason, researchName, VerdictBadge } from './footballForecasts'
 
 const football = '/football'
 const href = (page: string, detail: unknown) => `#${page}?detail=${encodeURIComponent(string(detail, ''))}`
@@ -264,6 +265,43 @@ function setPeriod(value: string): [string, string] {
   } as Record<string, [string, string]>)[value] ?? ['', '']
 }
 
+function SettlementMetrics({ entries, league = false }: { entries: RecordData[]; league?: boolean }) {
+  const count = entries.some(row => row.operation === 'count')
+  const columns: Column<RecordData>[] = [
+    { key: 'model', title: 'Model sürümü', cell: row => <>{string(row.version)}<small className="cell-sub">{row.lane === 'reference' ? 'Referans' : short(row.model, 28)}</small></> },
+    ...(league ? [{ key: 'company', title: 'Organizasyon', cell: (row: RecordData) => label(row.competition) }] : []),
+    { key: 'n', title: 'Ölçülen / bekleyen / eksik', cell: row => `${num(row.count)} / ${num(row.pending)} / ${num(row.unavailable)}` },
+    ...(count ? [
+      { key: 'mae', title: 'Mutlak hata', numeric: true, cell: (row: RecordData) => num(row.mae, 3) },
+      { key: 'rmse', title: <MetricHelp text="Kareli hataların ortalamasının karekökü, büyük hatalara daha fazla ağırlık verir.">Kareli hata kökü</MetricHelp>, numeric: true, cell: (row: RecordData) => num(row.rmse, 3) },
+      { key: 'bias', title: 'Ortalama fark', numeric: true, cell: (row: RecordData) => num(row.bias, 3) },
+      { key: 'interval', title: 'Gerçekleşen / hedef kapsama', cell: (row: RecordData) => `${percent(row.interval_coverage, true)} / ${percent(row.interval_nominal, true)}` },
+      { key: 'width', title: 'Ort. aralık genişliği', numeric: true, cell: (row: RecordData) => num(row.interval_width, 2) },
+    ] : [
+      { key: 'hits', title: 'Doğru / yanlış', cell: (row: RecordData) => `${num(row.correct)} / ${num(row.incorrect)}` },
+      { key: 'accuracy', title: 'Doğruluk', numeric: true, cell: (row: RecordData) => percent(row.accuracy, true) },
+      { key: 'brier', title: 'Brier', numeric: true, cell: (row: RecordData) => num(row.brier, 4) },
+      { key: 'calibration', title: 'Kalibrasyon hatası', numeric: true, cell: (row: RecordData) => percent(row.ece, true) },
+    ]),
+    { key: 'loss', title: 'Log kaybı', numeric: true, cell: row => num(row.log_loss, 4) },
+  ]
+  return <Table rows={entries} columns={columns} rowKey={row => `${row.model}:${row.competition ?? ''}`} />
+}
+
+function CountComparison({ entries }: { entries: RecordData[] }) {
+  const comparison = (value: unknown) => {
+    const row = object(value)
+    return numeric(row.mae) !== undefined ? `Mutlak hata ${num(row.mae, 3)} · Log kaybı ${num(row.log_loss, 3)}`
+      : `${percent(row.accuracy, true)} doğru · Log kaybı ${num(row.log_loss, 3)}`
+  }
+  return <Table rows={entries} rowKey={row => string(row.model)} columns={[
+    { key: 'model', title: 'Araştırma modeli', cell: row => string(row.version) },
+    { key: 'fixtures', title: 'Aynı maç sayısı', numeric: true, cell: row => num(row.fixtures) },
+    { key: 'adaptive', title: 'Araştırma ölçümü', cell: row => comparison(row.adaptive) },
+    { key: 'reference', title: 'Referans ölçümü', cell: row => comparison(row.reference) },
+  ]} />
+}
+
 export function PerformancePage({ initialView, initialCategory }: { initialView?: string; initialCategory?: string }) {
   const [tab, setTab] = useState(initialView === 'categories' ? 'categories' : 'performance')
   const filters = useFilters('performance', { start: localDay(6), end: localDay(), category: initialCategory ?? 'result' })
@@ -275,36 +313,53 @@ export function PerformancePage({ initialView, initialCategory }: { initialView?
     ?? models.data?.items.find(row => row.version === 'multi-factor-adaptive-v4' && row.has_history)
   const historic = useRemote<RecordData>(tab === 'performance' && source ? endpoint(`${football}/models/${encodeURIComponent(string(source.key))}`) : undefined, 60_000)
   const model = String(filters.values.model ?? '')
+  const report = filters.values.report
+  const eventNames = [...new Set([...(categories.data ?? []).map(item => string(item.id)),
+    ...(Array.isArray(ledger.data?.events) ? ledger.data.events.map(item => string(item)) : [])])]
+  const reports = rows(ledger.data?.reports).map(row => [string(row.id),
+    `${dateTime(row.forecast_at)} · ${Array.isArray(row.fixtures) ? row.fixtures.length : '—'} maç`] as [string, string])
   return <><PageTitle title="Performans" detail="Olay bazında geçmiş ve maç öncesi model sonuçları" actions={<Live asOf={ledger.asOf ?? categories.asOf} stale={Boolean(ledger.error ?? categories.error)} refresh={() => { ledger.refresh(); categories.refresh(); historic.refresh() }} />} />
     <Tabs active={tab} change={setTab} name="Araştırma görünümü" items={[[ 'performance', 'Performans'], ['categories', 'Kategori araştırmaları']]} />
     {tab === 'categories' ? <RemoteContent remote={categories}>{items => <Categories items={items} />}</RemoteContent> : <div className="dashboard-stack">
-      <div className="filters standalone wrap"><Select title="Dönem" value={period} options={[[ 'today', 'Bugün'], ['yesterday', 'Dün'], ['week', 'Son 7 gün'],
+      <div className="filters standalone wrap"><Select title="Telegram raporu" all="Tüm kayıtlar" value={report} options={reports} onChange={value => filters.set('report', value)} />
+        <Select title="Görünüm" value={filters.values.population ?? 'fixtures'} options={[[ 'fixtures', 'Bağımsız maçlar'], ['snapshots', 'Tahmin kayıtları']]} onChange={value => filters.set('population', value)} />
+        {!report && <><Select title="Dönem" value={period} options={[[ 'today', 'Bugün'], ['yesterday', 'Dün'], ['week', 'Son 7 gün'],
         ['month', 'Son 30 gün'], ['current', 'Bu ay'], ['custom', 'Özel dönem'], ['all', 'Tüm zamanlar']]} onChange={value => {
           changePeriod(value)
           const [start, end] = setPeriod(value); filters.set('start', start); filters.set('end', end)
-        }} /><DateFields values={filters.values} set={(key, value) => { changePeriod('custom'); filters.set(key, value) }} />
+        }} /><DateFields values={filters.values} set={(key, value) => { changePeriod('custom'); filters.set(key, value) }} /></>}
         <Select title="Organizasyon" all="Tümü" value={filters.values.competition} options={options(['eng_pl', 'esp_ll', 'ita_sa', 'deu_bl', 'fra_l1', 'nld_ed', 'prt_pl', 'tur_sl', 'uefa_cl', 'uefa_el'])} onChange={value => filters.set('competition', value)} />
         <Select title="Model" all="Tümü" value={model} options={modelOptions(models.data?.items ?? [])} onChange={value => filters.set('model', value)} />
-        <Select title="Olay" value={filters.values.category} options={options((categories.data ?? []).map(item => string(item.id)))} onChange={value => filters.set('category', value)} />
+        <Select title="Olay" value={filters.values.category} options={eventNames.map(key => [key, researchName(key)])} onChange={value => filters.set('category', value)} />
       </div>
       <RemoteContent remote={ledger}>{data => {
         const states = object(data.states), totals = rows(data.totals), breakdown = rows(data.breakdown)
-        const trends = rows(data.timeline).filter(item => item.model === (model || 'reference')).flatMap(item => {
-          const n = numeric(item.accuracy)
-          return n === undefined ? [] : [{ value: n * 100, label: string(item.day).slice(5) }]
+        const series = rows(data.timeline)
+        const tracked = model || string(series.find(item => item.model === 'reference')?.model ?? series.find(item => numeric(item.count))?.model)
+        const count = totals.some(row => row.operation === 'count')
+        const trends = series.filter(item => item.model === tracked).flatMap(item => {
+          const n = numeric(count ? item.mae : item.accuracy)
+          return n === undefined ? [] : [{ value: count ? n : n * 100, label: string(item.day).slice(5) }]
         })
+        const snapshotPage = recordPage(object(data.snapshots))
+        const chosen = object(data.selected_report)
         return <><div className="stat-grid">
-          <Stat name="Dönemdeki maç" value={num(data.fixtures)} icon={<Layers3 size={20} />} detail={`${num(data.unavailable)} maçta değerlendirme yok`} />
-          <Stat name="Denetlenen araştırma" value={num(data.evaluated)} icon={<ListChecks size={20} />} color="violet" detail={`Kapsama ${percent(data.coverage, true)}`} />
-          <Stat name="Uzlaştırılan" value={num(states.settled ?? 0)} icon={<FlaskConical size={20} />} color="green" detail={`${num(states.pending ?? 0)} sonuç bekliyor`} />
-          <Stat name="Tahmin verilmedi" value={num(states.abstained ?? 0)} icon={<BrainCircuit size={20} />} color="amber" detail={label(data.category)} />
+          <Stat name="Seçili kapsamdaki maç" value={num(data.fixtures)} icon={<Layers3 size={20} />} />
+          <Stat name="Kategoride tahmini olan maç" value={num(data.evaluated)} icon={<ListChecks size={20} />} color="violet" />
+          <Stat name="Sonucu ölçülen maç" value={num(states.settled ?? 0)} icon={<FlaskConical size={20} />} color="green" />
+          <Stat name="Eksik veya bekleyen maç" value={num((numeric(states.pending) ?? 0) + (numeric(states.unavailable) ?? 0))} icon={<BrainCircuit size={20} />} color="amber" detail={`${num(states.pending ?? 0)} bekliyor · ${num(states.unavailable ?? 0)} değerlendirilemedi`} />
         </div>
-        <Panel title="İleriye dönük performans" subtitle={`${label(data.category)} · İlk doğrulanmış tahminler ve uzlaştırılan sonuçlar`}><MetricTable entries={totals} />
-          <div className="totals-strip">{totals.map(row => <span key={string(row.model)}>{row.model === 'reference' ? 'Referans' : short(row.model, 25)} · {num(row.correct)} doğru / {num(row.incorrect)} yanlış</span>)}</div>
-        </Panel>
-        <Panel title="Organizasyona göre performans"><MetricTable entries={breakdown} prospective /></Panel>
-        <Panel title="Doğruluk eğilimi" subtitle={model ? 'Seçilen modelin günlük doğruluk ölçümleri' : 'Referans modelin günlük doğruluk ölçümleri'}><div className="chart-pad"><LineChart points={trends} bounds={[0, 100]} name="Günlere göre doğruluk" /></div></Panel>
-        <Panel title="Sayım ve olay bazında araştırma sonuçları"><Structured value={{ eşikler: object(data.research).threshold_scores, sayımlar: object(data.research).count_scores, eşleştirilmiş: object(data.research).paired_goals }} /></Panel></>
+        {data.population === 'snapshots' && <Panel title="Tahmin kayıtları" subtitle={chosen.forecast_at ? `Telegram kaydı · ${dateTime(chosen.forecast_at, 'precise')}` : researchName(string(data.category))}><Table rows={snapshotPage.items} rowKey={rowId} columns={[
+          { key: 'match', title: 'Maç', cell: row => <LinkRow href={`${href('football', row.fixture)}&forecast=${encodeURIComponent(string(row.forecast))}`}>{Array.isArray(row.teams) ? row.teams.join(' – ') : 'Maç kaydı'}</LinkRow> },
+          { key: 'version', title: 'Model ve tahmin zamanı', cell: row => <>{string(row.version)}<small className="cell-sub">{dateTime(row.forecast_at, 'precise')}</small></> },
+          { key: 'status', title: 'Değerlendirme', cell: row => row.state === 'settled' ? <><Badge value="settled" /> <VerdictBadge value={row.correct} /></> : <><Badge value={row.state} /><small className="cell-sub">{missingReason(row.reason)}</small></> },
+          { key: 'values', title: 'Beklenti / gerçekleşen', cell: row => row.operation === 'count' ? `${num(row.expected,2)} / ${num(row.observed)}` : percent(row.actual_probability, true) },
+          { key: 'loss', title: 'Hata', numeric: true, cell: row => num(row.absolute_error ?? row.log_loss, 3) },
+        ]} /><Pagination page={snapshotPage} change={value => filters.set('page', value)} /></Panel>}
+        <Panel title="İleriye dönük performans" subtitle={`${researchName(string(data.category))} · Model ve maç başına tek kayıt`}><SettlementMetrics entries={totals} /></Panel>
+        <Panel title="Aynı maçlarda referans ve araştırma modeli"><CountComparison entries={rows(data.paired)} /></Panel>
+        <Panel title="Organizasyona göre performans"><SettlementMetrics entries={breakdown} league /></Panel>
+        <Panel title={count ? 'Mutlak hata eğilimi' : 'Doğruluk eğilimi'}><div className="chart-pad"><LineChart points={trends} bounds={count ? undefined : [0, 100]} name={count ? 'Günlere göre hata' : 'Günlere göre doğruluk'} /></div></Panel></>
       }}</RemoteContent>
       <Panel title="Tarihsel model kıyası" subtitle="İlk geniş modelin sabit tarihsel kıyas örneklemi"><RemoteContent remote={historic}>{data => <MetricTable entries={eventScores(object(data.historical)[String(filters.values.category)])} />}</RemoteContent></Panel>
     </div>}

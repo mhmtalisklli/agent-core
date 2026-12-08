@@ -97,18 +97,33 @@ def test_registered_factor_is_time_scoped_and_review_uses_methods_only(service):
 def test_earlier_legacy_audit_corrects_the_settlement_link_once(service):
     from datetime import timedelta
     from types import SimpleNamespace
+    from uuid import UUID
 
+    from sqlalchemy import select
+
+    from agentcore.communication.models import (
+        AccountRow,
+        ConversationRow,
+        DeliveryRow,
+        MessageRow,
+        OperatorRow,
+    )
     from agentcore.domains.football.contracts import Fixture, MatchResult, SourceObservation, Team
+    from agentcore.domains.football.daily.count_lifecycle import CountForecast
+    from agentcore.domains.football.daily.evaluation import Settlement, current_evaluations
+    from agentcore.domains.football.daily.forecast_reports import available_reports
+    from agentcore.domains.football.daily.learning_feedback import latest_feedback
     from agentcore.domains.football.daily.math import categories
     from agentcore.domains.football.daily.outcomes import official_settlements, record_settlements
     from agentcore.domains.football.daily.service import DailyMatch, DailyRun
+    from agentcore.domains.football.pitch_bulk import outcome_retries, record
     from agentcore.domains.football.repositories import FootballRepository, identity
     from agentcore.domains.football.research.features import FeatureState
     from agentcore.domains.football.research.models import grid
     from agentcore.persistence.models import AttemptRow, RunRow
 
     repository = FootballRepository(service.sessions)
-    football = SimpleNamespace(repository=repository)
+    football = SimpleNamespace(repository=repository, enabled=("eng_pl",))
     now = datetime.now(UTC)
     kickoff = now - timedelta(hours=3)
     item = Fixture(
@@ -146,6 +161,9 @@ def test_earlier_legacy_audit_corrects_the_settlement_link_once(service):
             synthesis=[],
             probabilities=categories(grid(1.5, 1.0)),
             abstention=None,
+            count_forecasts=[
+                CountForecast(candidate="saved-count-v1", category="corners", mean=8, baseline=9)
+            ],
         )
         research = DailyRun(
             day=start.date(),
@@ -196,14 +214,218 @@ def test_earlier_legacy_audit_corrects_the_settlement_link_once(service):
         return key
 
     later = save(1, linked=True, valid=True)
+    with service.sessions.begin() as db:
+        account, owner, conversation, message = (uuid4() for _ in range(4))
+        delivery_run = UUID(later.removeprefix("daily-preview:"))
+        db.add_all(
+            [
+                AccountRow(id=account, provider="telegram", external_id=account.hex),
+                OperatorRow(
+                    id=owner, display_name="Test", capabilities=[], workflows=[], active=True
+                ),
+                RunRow(
+                    id=delivery_run,
+                    correlation_id=uuid4(),
+                    owner_id=owner,
+                    workflow_id="football_prospective_test",
+                    workflow_version="1",
+                    agent_definitions=[],
+                    status="succeeded",
+                    input={},
+                    output={"forecast_record": later},
+                    idempotency_key=later,
+                    created_at=kickoff - timedelta(hours=1),
+                    updated_at=kickoff - timedelta(minutes=58),
+                ),
+            ]
+        )
+        db.flush()
+        db.add(
+            ConversationRow(
+                id=conversation,
+                account_id=account,
+                operator_id=owner,
+                sender_id=owner.hex,
+                recipient_id=owner.hex,
+                created_at=kickoff - timedelta(hours=2),
+            )
+        )
+        db.flush()
+        queued = kickoff - timedelta(minutes=55)
+        delivered = queued + timedelta(seconds=4)
+        db.add(
+            MessageRow(
+                id=message,
+                account_id=account,
+                conversation_id=conversation,
+                correlation_id=uuid4(),
+                run_id=delivery_run,
+                direction="outbound",
+                status="sent",
+                dedup_key=message.hex,
+                external_delivery_id="verified-telegram-receipt",
+                content={"text": "Test raporu\nHome – Away"},
+                priority=10,
+                attempts=1,
+                retry_at=queued,
+                created_at=queued,
+            )
+        )
+        db.flush()
+        db.add(
+            DeliveryRow(
+                message_id=message,
+                number=1,
+                started_at=queued,
+                finished_at=delivered,
+                outcome="accepted",
+            )
+        )
+        pitch_id = f"m_{uuid4().hex[:6]}"
+        record(
+            db,
+            f"pitch-list:test:{pitch_id}",
+            "pitch_listing",
+            {
+                "competition": item.competition,
+                "season": item.season,
+                "fixtures": [],
+                "mapping": {pitch_id: {"status": "matched", "canonical": fixture}},
+            },
+            kickoff - timedelta(hours=2),
+        )
+        stats = {
+            "competition": item.competition,
+            "season": item.season,
+            "match": pitch_id,
+            "field": "stats",
+            "status": "observed",
+            "fixture_state": kickoff.isoformat(),
+            "data": {
+                "periods": [
+                    {
+                        "period": "All",
+                        "groups": [{"items": [{"key": "corners", "home": 6, "away": 5}]}],
+                    },
+                ]
+            },
+        }
+        record(db, f"stats:{pitch_id}", "pitch_detail", stats | {"phase": "pre_match"}, now)
+
     assert record_settlements(football, now)["production"] == 1
+    with service.sessions() as db:
+        pending = next(iter(current_evaluations(db, fixture=fixture, forecast=later)))
+        pending_key = pending.key
+        assert (
+            next(item for item in pending.data["evaluations"] if item["lane"] == "candidate")[
+                "reason"
+            ]
+            == "statistics_pending"
+        )
+        report = available_reports(db, fixture=fixture)[0]
+        assert (report.forecast, report.fixtures, report.delivered_at) == (
+            later,
+            [fixture],
+            delivered,
+        )
     save(3, linked=False, valid=False)
     earlier = save(2, linked=False, valid=True)
     assert record_settlements(football, now)["corrected_forecast_link"] == 1
     assert not any(record_settlements(football, now).values())
+    delayed = now + timedelta(minutes=10)
+    with service.sessions.begin() as db:
+        record(db, f"stats:{pitch_id}", "pitch_detail", stats | {"phase": "post_match"}, delayed)
+        record(
+            db,
+            f"stats:{pitch_id}",
+            "pitch_detail",
+            stats | {"phase": "post_match", "data": None, "status": "unavailable"},
+            delayed + timedelta(minutes=1),
+        )
+    checked = delayed + timedelta(minutes=2)
+    assert record_settlements(football, checked)["snapshots"] == 2
+    assert not any(record_settlements(football, checked).values())
     with service.sessions() as db:
         assert db.get(ResearchRow, f"settled-forecast:{fixture}").data["forecast"] == later
         assert official_settlements(db, now)[fixture].forecast == earlier
+        revisions = list(current_evaluations(db, fixture=fixture))
+        assert {row.data["forecast"] for row in revisions} == {earlier, later}
+        for row in revisions:
+            saved = Settlement.model_validate(row.data)
+            target = next(
+                value
+                for value in saved.evaluations
+                if value.lane == "candidate" and value.event == "corners"
+            )
+            assert (target.state, target.observed, target.expected, target.error) == (
+                "settled",
+                11,
+                8,
+                -3,
+            )
+        assert db.get(ResearchRow, pending_key).data["outcome"]["counts"] == {}
+        feedback = latest_feedback(db, checked)
+        group = next(
+            part
+            for part in feedback.data["groups"]
+            if part["event"] == "corners"
+            and part["model"] == "saved-count-v1"
+            and part["competition"] == item.competition
+        )
+        assert group["metrics"]["count"] == 1 and group["metrics"]["mae"] == 3
+        assert group["signals"] == []
+        assert (
+            db.scalars(
+                select(ResearchRow).where(ResearchRow.data["supersedes"].astext == pending_key)
+            )
+            .one()
+            .data["forecast"]
+            == later
+        )
+    work = ("eng_pl", item.season, pitch_id, kickoff.isoformat(), "finished")
+    retry = (*work[:4], "stats")
+    future = checked + timedelta(hours=2)
+    assert outcome_retries(football, [work], {pitch_id: fixture}, checked) == []
+    assert outcome_retries(football, [work], {pitch_id: fixture}, future) == [retry]
+    with service.sessions.begin() as db:
+        record(
+            db,
+            f"pitch-outcome-retry:{pitch_id}:stats",
+            "pitch_outcome_retry",
+            {"match": pitch_id, "field": "stats"},
+            future,
+        )
+    assert outcome_retries(football, [work], {pitch_id: fixture}, future) == []
+
+
+def test_persistent_errors_prioritize_existing_queue_without_exporting_metrics(service):
+    from sqlalchemy import select
+
+    from agentcore.domains.football.daily.learning_feedback import KIND as FEEDBACK_KIND
+    from agentcore.domains.football.daily.research_queue import enqueue_feedback
+
+    now = datetime.now(UTC)
+    dataset = f"factor-challenger:{uuid4().hex}"
+    key = f"feedback:{uuid4().hex}"
+    group = {
+        "model": dataset,
+        "event": "corners",
+        "family": "corners",
+        "competition": "eng_pl",
+        "lane": "count",
+        "signals": ["count_bias"],
+        "metrics": {"count": 24, "bias": 5.99123},
+    }
+    with service.sessions.begin() as db:
+        ResearchStore.put(db, key, FEEDBACK_KIND, {"groups": [group]}, now)
+        enqueue_feedback(db, now)
+        enqueue_feedback(db, now)
+        job = db.scalars(
+            select(ResearchRow).where(ResearchRow.data["feedback_record"].astext == key)
+        ).one()
+        assert job.data["priority"] == -1 and job.data["archive_record"] == dataset
+        assert job.data["fact"]["categories"] == ["corners"]
+        assert "5.99123" not in str(job.data["fact"]) and "eng_pl" not in str(job.data["fact"])
 
 
 @pytest.mark.anyio

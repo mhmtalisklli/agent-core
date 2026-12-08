@@ -1,45 +1,65 @@
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import Field
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import distinct_on
+from sqlalchemy.orm import Session
 
 from agentcore.dashboard.contracts import ZONE, Period
 from agentcore.dashboard.read import ReadStore, utc_range
 from agentcore.domains.football.contracts import Fixture
-from agentcore.domains.football.daily.math import score, targets
-from agentcore.domains.football.daily.outcomes import official_settlements
-from agentcore.domains.football.daily.service import DailyMatch, DailyRun, audited_matches
+from agentcore.domains.football.daily.evaluation import Settlement, current_evaluations
+from agentcore.domains.football.daily.evaluation_metrics import (
+    Sample,
+    independent,
+    metrics,
+    paired,
+    samples,
+)
+from agentcore.domains.football.daily.forecast_reports import (
+    KIND,
+    ForecastReport,
+    available_reports,
+)
 from agentcore.domains.football.dashboard.fixtures import Fixtures
 from agentcore.domains.football.dashboard.research import latest
 from agentcore.domains.football.repositories import ObservationRow
-from agentcore.domains.football.research.events import actual_goal_event
-from agentcore.domains.football.research.factor_performance import score_research
+from agentcore.domains.football.research.store import ResearchRow
+from agentcore.services.runs import NotFound
 
 
 class PerformanceQuery(Period):
     competition: str | None = Field(default=None, max_length=64)
     model: str | None = Field(default=None, max_length=160)
     category: str = Field(default="result", max_length=80)
+    population: Literal["fixtures", "snapshots"] = "fixtures"
+    report: str | None = Field(default=None, max_length=160)
+    page: int = Field(default=1, ge=1, le=10_000)
 
 
-def within(value: datetime, low: datetime | None, high: datetime | None) -> bool:
-    return (low is None or value >= low) and (high is None or value < high)
-
-
-def identity(match: DailyMatch) -> tuple[str, str]:
-    candidate = match.comparison.challenger if match.comparison else None
-    return (
-        (candidate.identity.version, f"factor-challenger:{candidate.identity.artifact}")
-        if candidate
-        else (match.model, "reference")
-    )
-
-
-def scores(rows: list[tuple[list[float], int]]) -> dict[str, Any] | None:
-    return score(rows).model_dump(mode="json") if rows else None
+def breakdown(
+    entries: list[Sample], *, days: bool = False, leagues: bool = False
+) -> list[dict[str, Any]]:
+    groups: dict[tuple[str, str], list[Sample]] = defaultdict(list)
+    for item in entries:
+        match = item.snapshot
+        day = (match.kickoff or match.forecast_at).astimezone(ZoneInfo(ZONE)).date().isoformat()
+        groups[item.model, day if days else match.competition if leagues else ""].append(item)
+    return [
+        {
+            "model": model,
+            "version": rows[0].evaluation.version,
+            "lane": rows[0].evaluation.lane,
+            "operation": rows[0].evaluation.operation,
+            "day": group if days else None,
+            "competition": group if leagues else None,
+            **metrics(rows),
+        }
+        for (model, group), rows in sorted(groups.items())
+    ]
 
 
 class Performance:
@@ -47,112 +67,109 @@ class Performance:
         self.store, self.fixtures = store, fixtures
 
     def report(self, opts: PerformanceQuery) -> dict[str, Any]:
-        now, (low, high) = datetime.now(UTC), utc_range(opts)
+        now = datetime.now(UTC)
+        start, end = utc_range(opts)
         with self.store.snapshot() as db:
-            settlement = official_settlements(db, now)
-            listed = [
-                (run, match)
-                for run, match in audited_matches(db, now)
-                if within(match.kickoff or run.start, low, high)
-                and (not opts.competition or match.competition == opts.competition)
-                and (not opts.model or opts.model == "reference" or opts.model in identity(match))
-            ]
-            rows = db.scalars(
-                select(ObservationRow)
-                .where(
-                    ObservationRow.identity.in_({match.fixture for _, match in listed}),
-                )
-                .distinct(ObservationRow.identity)
-                .order_by(ObservationRow.identity, ObservationRow.revision.desc())
+            selected = None
+            if opts.report:
+                saved = db.get(ResearchRow, opts.report)
+                if saved is None or saved.kind != KIND:
+                    raise NotFound("Forecast report not found")
+                selected = ForecastReport.model_validate(saved.data)
+            rows = current_evaluations(
+                db,
+                forecast=selected.forecast if selected else None,
+                start=None if selected else start,
+                end=None if selected else end,
+                competition=opts.competition,
             )
-            actual = {row.identity: Fixture.model_validate(row.payload) for row in rows}
+            allowed = set(selected.fixtures) if selected else None
+            records = [
+                Settlement.model_validate(row.data)
+                for row in rows
+                if allowed is None or row.data["fixture"] in allowed
+            ]
+            all_entries = samples(records, opts.category)
+            chosen = samples(records, opts.category, opts.model) if opts.model else all_entries
+            unique = independent(chosen)
+            paired_models = paired(all_entries)
+            if opts.model:
+                paired_models = [
+                    pair for pair in paired_models if opts.model in {pair["model"], pair["version"]}
+                ]
             archive = latest(db, "daily_performance")
-            last_report = archive.created_at if archive else None
-        first: dict[str, tuple[DailyRun, DailyMatch]] = {}
-        for run, match in listed:
-            saved = settlement.get(match.fixture)
-            if match.fixture not in first or saved and run.record_key == saved.forecast:
-                first[match.fixture] = run, match
-
-        grouped: dict[tuple[str, str, str], list[tuple[list[float], int]]] = defaultdict(list)
-        trend: dict[tuple[str, str], list[tuple[list[float], int]]] = defaultdict(list)
-        states: Counter[str] = Counter()
-        for key, (run, match) in first.items():
-            saved = settlement.get(key)
-            if not match.probabilities:
-                states["abstained"] += 1
-                continue
-            if not saved or saved.forecast != run.record_key:
-                states["pending"] += 1
-                continue
-            states["settled"] += 1
-            comparison = match.comparison
-            challenger = comparison.challenger if comparison else None
-            name = opts.category
-            reference_distribution = match.probabilities.get(name)
-            observed = targets(*saved.score).get(name)
-            if challenger and name in challenger.definitions:
-                observed = actual_goal_event(challenger.definitions[name], *saved.score)
-                if comparison:
-                    reference_distribution = comparison.reference.probabilities.get(name)
-            if observed is None:
-                continue
-            day = saved.kickoff.astimezone(ZoneInfo(ZONE)).date().isoformat()
-            if reference_distribution:
-                grouped["reference", match.competition, name].append(
-                    (reference_distribution, observed)
-                )
-                trend[day, "reference"].append((reference_distribution, observed))
-            if (
-                opts.model != "reference"
-                and challenger
-                and (distribution := challenger.probabilities.get(name))
-            ):
-                model_key = identity(match)[1]
-                grouped[model_key, match.competition, name].append((distribution, observed))
-                trend[day, model_key].append((distribution, observed))
-        series = [
-            {"day": key[0], "model": key[1], **(scores(values) or {})}
-            for key, values in sorted(trend.items())
-        ]
-        metrics = [
-            {
-                "model": model,
-                "competition": competition,
-                "category": category,
-                **(scores(values) or {}),
-            }
-            for (model, competition, category), values in sorted(grouped.items())
-        ]
-        number_by_model = defaultdict(list)
-        for (key, _, _), values in grouped.items():
-            number_by_model[key].extend(values)
-        totals = [
-            {
-                "model": key,
-                "correct": sum(max(range(len(p)), key=p.__getitem__) == y for p, y in values),
-                "incorrect": sum(max(range(len(p)), key=p.__getitem__) != y for p, y in values),
-                **(scores(values) or {}),
-            }
-            for key, values in sorted(number_by_model.items())
-        ]
-        research = (
-            score_research(self.fixtures.football, [match for _, match in listed], actual, now)
-            if listed
-            else {}
-        )
-        fixture_count = self.fixtures.canonical_total(opts, opts.competition)
+            reports = available_reports(db)
+            detail = (
+                self.snapshot_page(db, chosen, opts.page)
+                if opts.population == "snapshots"
+                else None
+            )
+        ranks = {"unavailable": 0, "pending": 1, "settled": 2}
+        states: dict[str, str] = {}
+        for row in unique:
+            state = row.evaluation.state
+            if ranks[state] >= ranks.get(states.get(row.snapshot.fixture, ""), -1):
+                states[row.snapshot.fixture] = state
+        if selected:
+            fixtures = (
+                len({row.fixture for row in records})
+                if opts.competition
+                else len(selected.fixtures)
+            )
+        else:
+            fixtures = self.fixtures.canonical_total(opts, opts.competition)
         return {
             "as_of": now,
-            "report_at": last_report,
+            "report_at": archive.created_at if archive else None,
             "category": opts.category,
-            "fixtures": fixture_count,
-            "evaluated": len(first),
-            "states": dict(states),
-            "unavailable": max(0, fixture_count - len(first)),
-            "coverage": len(first) / fixture_count if fixture_count else None,
-            "breakdown": metrics,
-            "totals": totals,
-            "timeline": series,
-            "research": research,
+            "population": opts.population,
+            "selected_report": selected,
+            "reports": reports,
+            "fixtures": fixtures,
+            "evaluated": len(states),
+            "states": dict(Counter(states.values())),
+            "unavailable": max(0, fixtures - len(states)),
+            "coverage": len(states) / fixtures if fixtures else None,
+            "totals": breakdown(unique),
+            "breakdown": breakdown(unique, leagues=True),
+            "timeline": breakdown(unique, days=True),
+            "paired": paired_models,
+            "snapshots": detail,
+            "events": sorted({entry.event for record in records for entry in record.evaluations}),
+        }
+
+    @staticmethod
+    def snapshot_page(db: Session, entries: list[Sample], page: int) -> dict[str, Any]:
+        size = 25
+        order = sorted(
+            entries,
+            key=lambda row: (row.snapshot.forecast_at, row.snapshot.fixture, row.model),
+            reverse=True,
+        )
+        visible = order[(page - 1) * size : page * size]
+        names = {
+            row.identity: (fixture.home.name, fixture.away.name)
+            for row in db.scalars(
+                select(ObservationRow)
+                .where(ObservationRow.identity.in_({item.snapshot.fixture for item in visible}))
+                .ext(distinct_on(ObservationRow.identity))
+                .order_by(ObservationRow.identity, ObservationRow.revision.desc())
+            )
+            for fixture in [Fixture.model_validate(row.payload)]
+        }
+        return {
+            "total": len(entries),
+            "page": page,
+            "size": size,
+            "items": [
+                {
+                    **row.evaluation.model_dump(mode="json"),
+                    "fixture": row.snapshot.fixture,
+                    "forecast": row.snapshot.forecast,
+                    "forecast_at": row.snapshot.forecast_at,
+                    "teams": names.get(row.snapshot.fixture),
+                    "model": row.model,
+                }
+                for row in visible
+            ],
         }
