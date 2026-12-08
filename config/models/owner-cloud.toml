@@ -12,8 +12,8 @@ model = "openai/gpt-oss-20b"
 revision = "unversioned"
 agents = ["cloud_evaluation"]
 capabilities = ["structured"]
-context_limit = 2048
-output_limit = 768
+context_limit = 4096
+output_limit = 896
 timeout_seconds = 12
 
 
@@ -25,6 +25,6 @@ model = "gemini-3.5-flash-lite"
 revision = "unversioned"
 agents = ["cloud_evaluation"]
 capabilities = ["structured"]
-context_limit = 2048
-output_limit = 768
+context_limit = 4096
+output_limit = 896
 timeout_seconds = 12

@@ -105,8 +105,8 @@ def test_audit_recomputes_and_rejects_late_or_manipulated_outputs():
     assert all(hidden not in message for hidden in ("12 gol", "24 gol", "eng_pl", item.model))
     concise = digest(run)
     assert "A – B" in concise
-    assert "Gol beklentisi" in concise
-    assert "İlk 11" in concise
+    assert "Veri güvenilir bir sonuç için yeterli değil." in concise
+    assert "İlk 11" not in concise and "Gol beklentisi" not in concise
     assert "Poisson" not in concise
     assert "07.12.2026 | 11:00 | A – B |" in concise
     assert "%" not in concise and "En az 3 gol" not in concise
@@ -157,7 +157,7 @@ def test_cloud_history_requires_separate_openfootball_provenance():
     observation = SourceObservation(
         provider="openfootball",
         source_id="public",
-        url="https://raw.githubusercontent.com/openfootball/archive/public.json",
+        url="https://raw.githubusercontent.com/openfootball/football.json/master/public.json",
         retrieved_at=now,
     )
     fixture = Fixture(
@@ -174,6 +174,13 @@ def test_cloud_history_requires_separate_openfootball_provenance():
     assert not public_source(
         fixture.model_copy(
             update={"source": observation.model_copy(update={"provider": "pitchapi"})}
+        )
+    )
+    assert not public_source(
+        fixture.model_copy(
+            update={
+                "field_sources": {"result": observation.model_copy(update={"provider": "pitchapi"})}
+            }
         )
     )
 

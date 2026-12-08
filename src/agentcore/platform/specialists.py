@@ -383,16 +383,40 @@ def model_router(settings: Settings, engine: Engine) -> ModelRouter | None:
         ):
             raise ValueError("Cloud evaluation candidate is not in the reviewed free catalog")
         routes = {**catalog.routes, "cloud_evaluation": tuple(item.id for item in candidates)}
+        models = catalog.models
         if settings.football_public_analysis:
+            reviewed = ModelCatalog.load(Path("config/models/platform-cloud.toml"))
+            candidates = tuple(
+                {
+                    item.id: item for item in (*candidates, *reviewed.for_agent("cloud_evaluation"))
+                }.values()
+            )
             candidates = tuple(
                 item.model_copy(update={"agents": item.agents | {"football_analysis"}})
                 for item in candidates
             )
-            routes["football_analysis"] = tuple(item.id for item in candidates)
+            fallback = next(
+                (item for item in catalog.for_agent("master") if item.provider == "ollama"), None
+            )
+            if fallback is not None:
+                fallback = fallback.model_copy(
+                    update={
+                        "id": "football_local",
+                        "agents": frozenset({"football_analysis"}),
+                        "output_limit": max(448, fallback.output_limit),
+                        "timeout_seconds": 28,
+                    }
+                )
+                models = (*models, fallback)
+            preferred = sorted(candidates, key=lambda item: item.id != settings.model_project_cloud)
+            routes["football_analysis"] = (
+                *tuple(item.id for item in preferred),
+                *((fallback.id,) if fallback else ()),
+            )
         catalog = ModelCatalog(
-            models=(*catalog.models, *candidates),
+            models=(*models, *candidates),
             routes=routes,
-            strategy="LOCAL_FIRST",
+            strategy="FREE_CLOUD_FIRST" if settings.football_public_analysis else "LOCAL_FIRST",
             external_policy="synthetic_and_approved_public"
             if settings.football_public_analysis
             else "synthetic_only",

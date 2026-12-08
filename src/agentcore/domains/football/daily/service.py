@@ -13,6 +13,12 @@ from sqlalchemy.orm import Session
 
 from agentcore.contracts import AgentContext, Contract, Payload, WorkflowRun
 from agentcore.domains.football.contracts import Fixture, FootballInput
+from agentcore.domains.football.daily.conclusions import (
+    POLICY,
+    Conclusion,
+    Validation,
+    select_conclusion,
+)
 from agentcore.domains.football.daily.count_lifecycle import CountForecast, available, forecasts
 from agentcore.domains.football.daily.evidence import (
     FACTOR_GROUPS,
@@ -33,10 +39,7 @@ from agentcore.domains.football.daily.math import (
     valid,
 )
 from agentcore.domains.football.daily.presentation import digest, message_pages, render
-from agentcore.domains.football.daily.public_review import (
-    review_local_context,
-    review_public_history,
-)
+from agentcore.domains.football.daily.reasoning import Case, Fact, investigate_run, study_batch
 from agentcore.domains.football.daily.scenarios import (
     ScenarioReview,
     build_reviews,
@@ -95,6 +98,7 @@ class DailyMatch(Contract):
     scenario: ScenarioReview | None = None
     count_forecasts: list[CountForecast] = Field(default_factory=list)
     factor_review: FixtureReview | None = None
+    conclusion: Conclusion | None = None
 
 
 class DailyRun(Contract):
@@ -109,7 +113,7 @@ class DailyRun(Contract):
     record_key: str | None = None
     limitations: list[str] = Field(default_factory=list)
     audit: dict[str, list[str]] = Field(default_factory=dict)
-    evidence_version: Literal[1, 2, 3, 4] = 1
+    evidence_version: Literal[1, 2, 3, 4, 5, 6] = 1
     preparation_required: bool = False
 
 
@@ -288,7 +292,6 @@ class DailyResearch:
         self.football = football
         self.research = research
         self.store = ResearchStore(research.repository.sessions)
-        self.public_review_model: str | None = None
 
     def saved_report(self, workflow: WorkflowRun, now: datetime) -> DailyRun | None:
         """Recover today's audited presentation for reports created before this renderer."""
@@ -545,6 +548,7 @@ class DailyResearch:
             squads = squad_snapshots(db, self.football.current, start)
             counts_models = available(db, start)
             challenger = freshest(db, start)
+            validation = Validation(db, start)
             rows = []
             counts = dict.fromkeys(grouped, 0)
             quarantine = {}
@@ -641,8 +645,7 @@ class DailyResearch:
                     flags = audit(prediction, start, end, now)
                     if flags:
                         quarantine[prediction.fixture] = flags
-                    else:
-                        rows.append(prediction)
+                    rows.append(prediction)
             reviews = build_reviews(
                 self.football,
                 grouped,
@@ -690,6 +693,10 @@ class DailyResearch:
                 else item
                 for item in rows
             ]
+            rows = [
+                match.model_copy(update={"conclusion": select_conclusion(match, validation)})
+                for match in rows
+            ]
             run = DailyRun(
                 day=day,
                 start=start,
@@ -701,7 +708,7 @@ class DailyResearch:
                 mode="prospective_test" if preview_key else "daily",
                 record_key=key,
                 limitations=limitations,
-                evidence_version=4,
+                evidence_version=6,
                 preparation_required=require_preparation,
             )
             kind = "daily_prospective_test" if preview_key else "daily_football"
@@ -762,6 +769,7 @@ class DailyResearch:
         with self.research.repository.sessions() as db:
             count_models = available(db, run.start)
             challenger = freshest(db, run.start) if run.evidence_version >= 3 else None
+            validation = Validation(db, run.start) if run.evidence_version >= 5 else None
         targets = [
             source for item in run.rows if (source := evidence.get(item.fixture)) is not None
         ]
@@ -845,11 +853,14 @@ class DailyResearch:
                     ):
                         flags.append("scenario_evidence_after_cutoff")
                         break
+            policy = POLICY if run.evidence_version >= 6 else "calibrated-category-selection-v1"
+            if validation and item.conclusion != select_conclusion(item, validation, policy):
+                flags.append("unreproducible_category_conclusion")
             if flags:
                 failures[item.fixture] = flags
         lines = [
             f"Denetlenen {len(run.rows)} · karantina {len(failures)}",
-            "Lisans ve veri aktarımı · mevcut yerel kaynaklar, harici çıkarım yok.",
+            "Sayısal tahmin ve sonuç seçimi · yerel, yeniden üretilebilir hesap ve denetim.",
         ]
         if failures:
             lines.append("Düzeltme · kaynak sürümü ve özellik kanıtını yeniden inceleyin.")
@@ -886,31 +897,14 @@ class DailyResearch:
                 with self.research.repository.sessions() as db:
                     owner = db.scalar(select(RunRow.owner_id).where(RunRow.id == context.run_id))
                 if owner:
-                    public_notes = (
-                        await review_public_history(
-                            publishable,
-                            self.research,
-                            self.research.router,
-                            self.public_review_model,
-                            owner,
-                            context.correlation_id,
-                        )
-                        if self.public_review_model
-                        else []
+                    public_notes = await investigate_run(
+                        publishable, self.research, owner, context.correlation_id
                     )
-                    if not public_notes:
-                        public_notes = await review_local_context(
-                            publishable,
-                            self.research,
-                            self.research.router,
-                            owner,
-                            context.correlation_id,
-                        )
                     if public_notes:
                         owner_lines.extend(
                             (
                                 "",
-                                "Kanıta dayalı maç bağlamı",
+                                "Sınanacak futbol hipotezleri",
                                 *public_notes,
                             )
                         )
@@ -918,7 +912,9 @@ class DailyResearch:
             return verified.model_copy(
                 update={
                     "lines": [*lines, *verified.lines],
-                    "owner_messages": message_pages(digest(publishable).splitlines()),
+                    "owner_messages": message_pages(
+                        digest(run.model_copy(update={"audit": failures})).splitlines()
+                    ),
                     "detail_messages": messages,
                     "status": "quarantined" if failures else "verified",
                 }
@@ -1076,6 +1072,44 @@ class DailyResearch:
                 "daily_performance",
                 payload,
                 now,
+            )
+            owner = db.scalar(select(RunRow.owner_id).where(RunRow.id == context.run_id))
+        misses = [item for item in settlements if item["actual_result"] != item["expected_result"]]
+        if self.research.router and owner and misses:
+            from hashlib import sha256
+
+            samples = misses[:3]
+            marker = sha256(
+                repr(
+                    [(item["fixture"], item["record_key"], item["goals"]) for item in samples]
+                ).encode()
+            ).hexdigest()
+            cases = [
+                Case(
+                    index,
+                    str(item["fixture"]),
+                    (
+                        Fact(
+                            {
+                                "actual_goals": item["goals"],
+                                "expected_goals": item["expected_goals"],
+                                "goal_residual": item["goal_residuals"],
+                                "half_time": item["half_time"],
+                            }
+                        ),
+                    ),
+                )
+                for index, item in enumerate(samples, 1)
+            ]
+            await study_batch(
+                self.research,
+                owner,
+                context.correlation_id,
+                f"outcome-review:{marker}",
+                now,
+                cases,
+                "outcomes",
+                public=False,
             )
         period_label = {
             "day": "Günlük",

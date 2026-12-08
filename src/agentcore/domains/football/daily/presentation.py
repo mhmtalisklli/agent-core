@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
-from agentcore.domains.football.daily.count_lifecycle import TITLES
+from agentcore.domains.football.daily.conclusions import recorded_event
 from agentcore.domains.football.daily.scenarios import render_scenarios
 
 if TYPE_CHECKING:
@@ -239,30 +239,10 @@ def digest(run: DailyRun) -> str:
         local = match.kickoff.astimezone(ISTANBUL) if match.kickoff else None
         day = local.date() if local else run.day
         clock = local.strftime("%H:%M") if local else "saat belirsiz"
-        if not match.probabilities:
-            finding = "Güvenli bir tahmin için yeterli veri yok."
-        else:
-            probabilities = match.probabilities["result"]
-            leader, runner, _ = sorted(range(3), key=probabilities.__getitem__, reverse=True)
-            if probabilities[leader] - probabilities[runner] < 0.05:
-                finding = "Dengeli maç, belirgin favori yok."
-            else:
-                side = ("Ev sahibi", "Beraberlik", "Deplasman ekibi")[leader]
-                edge = "az farkla önde" if probabilities[leader] < 0.5 else "önde"
-                finding = f"{side} {edge}."
-            goals = sum(i * p for i, p in enumerate(match.probabilities["total_goals"]))
-            finding += f" Gol beklentisi {decimal(goals, 1)}."
-            approved = [
-                f"{TITLES[count.category].lower()} {decimal(count.mean, 1)}"
-                for count in match.count_forecasts
-                if count.active and count.category in TITLES
-            ]
-            if approved:
-                finding += " Diğer beklentiler " + ", ".join(approved) + "."
-            if not any(
-                fact.factor == "starting_lineups" and fact.status == "verified"
-                for fact in match.factors
-            ):
-                finding += " İlk 11’ler belirsiz."
+        finding = "Veri güvenilir bir sonuç için yeterli değil."
+        if match.fixture not in run.audit and (event := recorded_event(match)):
+            finding = f"{event[0]} · Model olasılığı {percent(event[1])}"
+        elif match.kickoff is None:
+            finding = "Başlama saati doğrulanamadı."
         lines.append(f"{day:%d.%m.%Y} | {clock} | {home} – {away} | {finding}")
     return "\n".join(lines)

@@ -24,6 +24,7 @@ from agentcore.domains.football.daily.count_lifecycle import (
     vector,
 )
 from agentcore.domains.football.daily.math import score
+from agentcore.domains.football.daily.reasoning import Case, Fact, study_batch
 from agentcore.domains.football.daily.service import DailyInput, DailyReport
 from agentcore.domains.football.pitch_bulk import cached_listings, finished_detail, unique_links
 from agentcore.domains.football.repositories import identity
@@ -31,6 +32,7 @@ from agentcore.domains.football.research.features import replay
 from agentcore.domains.football.research.service import Request
 from agentcore.domains.football.research.store import ResearchRow, ResearchStore
 from agentcore.domains.football.research.validation import paired_week_interval
+from agentcore.persistence.models import RunRow
 
 if TYPE_CHECKING:
     from agentcore.domains.football.services import FootballService
@@ -313,32 +315,86 @@ async def advanced(
         db.execute(text("SELECT pg_advisory_xact_lock(913790442)"))
         register_multifactor(db, multifactor, datetime.now(UTC))
         if existing := db.get(ResearchRow, key):
-            register_candidates(db, rows, signature, datetime.now(UTC))
-            ready = evaluate_shadows(football, db, datetime.now(UTC))
-            return DailyReport.model_validate(existing.data["report"]).model_copy(
-                update={"promotion_ready": ready}
+            report = DailyReport.model_validate(existing.data["report"])
+        else:
+            results = {key: evaluate(value) for key, value in rows.items()}
+            report = DailyReport(
+                title="Bağımsız futbol sayım deneyleri",
+                lines=[
+                    "Geriye dönük deney · üretim modelleri korunuyor.",
+                    *summarize(results.items()),
+                ],
             )
-        results = {key: evaluate(value) for key, value in rows.items()}
-        report = DailyReport(
-            title="Bağımsız futbol sayım deneyleri",
-            lines=[
-                "Geriye dönük deney · üretim modelleri korunuyor.",
-                *summarize(results.items()),
-            ],
-        )
-        ResearchStore.put(
-            db,
-            key,
-            "advanced_count_evaluation",
-            {
-                "dataset": signature,
-                "version": VERSION,
-                "hypothesis": "dispersion_or_pregame_form_improves_count_likelihood",
-                "results": {k: v for k, v in results.items()},
-                "report": report.model_dump(mode="json"),
-            },
-            datetime.now(UTC),
-        )
+            ResearchStore.put(
+                db,
+                key,
+                "advanced_count_evaluation",
+                {
+                    "dataset": signature,
+                    "version": VERSION,
+                    "hypothesis": "dispersion_or_pregame_form_improves_count_likelihood",
+                    "results": {k: v for k, v in results.items()},
+                    "report": report.model_dump(mode="json"),
+                },
+                datetime.now(UTC),
+            )
         now = datetime.now(UTC)
         register_candidates(db, rows, signature, now)
-        return report.model_copy(update={"promotion_ready": evaluate_shadows(football, db, now)})
+        ready = evaluate_shadows(football, db, now)
+        owner = db.scalar(select(RunRow.owner_id).where(RunRow.id == context.run_id))
+        admission = db.get(ResearchRow, f"count-admission-v3:{signature}")
+        scoped = admission.data.get("assessments") if admission else None
+    if football.research.router and owner and isinstance(scoped, dict):
+        cases = []
+        for index, (group, targets, challenge) in enumerate(
+            (
+                ("corners", ("corners",), "team-specific dispersion and rest/form interactions"),
+                (
+                    "discipline",
+                    ("yellow_cards", "red_cards"),
+                    "rare positives and competition incentives",
+                ),
+                (
+                    "tempo",
+                    ("first_half_goals", "shots", "shots_on_target"),
+                    "tempo shifts and sample selection across competitions",
+                ),
+            ),
+            1,
+        ):
+            statuses = sorted(
+                {
+                    str(value.get("decision"))
+                    for name, value in scoped.items()
+                    if name.split(":")[-1] in targets and isinstance(value, dict)
+                }
+            )
+            # Share only our validation outcomes and methodology. Dataset counts,
+            # private match records and numerical provider-derived metrics stay local.
+            cases.append(
+                Case(
+                    index,
+                    group,
+                    (
+                        Fact(
+                            {
+                                "categories": list[JsonValue](targets),
+                                "application_gates": list[JsonValue](statuses),
+                                "validation": "chronological league comparison and calibration",
+                                "question": challenge,
+                            }
+                        ),
+                    ),
+                )
+            )
+        await study_batch(
+            football.research,
+            owner,
+            context.correlation_id,
+            f"count-ai-v2:{signature}",
+            datetime.now(UTC),
+            cases,
+            "validation",
+            public=True,
+        )
+    return report.model_copy(update={"promotion_ready": ready})

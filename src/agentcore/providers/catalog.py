@@ -52,8 +52,8 @@ class ModelCatalog(Contract):
         if len(by_id) != len(self.models):
             raise ValueError("Duplicate model IDs")
         for agent, identifiers in self.routes.items():
-            if not 1 <= len(identifiers) <= 2 or len(set(identifiers)) != len(identifiers):
-                raise ValueError("An agent needs one default and at most one distinct alternate")
+            if not 1 <= len(identifiers) <= 4 or len(set(identifiers)) != len(identifiers):
+                raise ValueError("An agent needs between one and four distinct models")
             for identifier in identifiers:
                 model = by_id.get(identifier)
                 if (

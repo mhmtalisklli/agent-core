@@ -149,6 +149,7 @@ priority = 40
 max_attempts = 2
 retry_seconds = 20
 notify_on_success = true
+max_duration_seconds = 190
 
 [[schedules]]
 id = "football_daily_verification"
@@ -187,6 +188,7 @@ id = "football_prospective_test"
 workflow = "football_prospective_test"
 manual_only = true
 notify_on_success = true
+max_duration_seconds = 190
 
 [[schedules]]
 id = "football_advanced_counts"

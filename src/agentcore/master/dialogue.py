@@ -3,7 +3,7 @@
 import asyncio
 import json
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Literal
 from uuid import UUID
@@ -80,9 +80,9 @@ class VerifiedRead:
 
 
 class Dialogue:
-    def __init__(self, router: ModelRouter, cloud_model: str | None = None) -> None:
+    def __init__(self, router: ModelRouter, cloud_enabled: bool = False) -> None:
         self.router = router
-        self.cloud_model = cloud_model
+        self.cloud_enabled = cloud_enabled
 
     async def run(
         self,
@@ -145,13 +145,21 @@ class Dialogue:
         try:
             async with asyncio.timeout(28):
                 turn: Turn | None = None
-                public_question = public_project_question(request) if self.cloud_model else None
+                public_question = public_project_question(request) if self.cloud_enabled else None
                 if public_question:
-                    # Only public research read descriptions and closed question tokens
-                    # leave the host. All results, previous turns and identifiers stay local.
+                    # Project vocabulary and static tool descriptions leave the host.
                     public_tools = {
                         name: catalog[name]
                         for name in (
+                            "health",
+                            "agents",
+                            "errors",
+                            "models",
+                            "quotas",
+                            "pending",
+                            "workflow_status",
+                            "activity",
+                            "scheduler",
                             "coverage",
                             "acquisition",
                             "match_research",
@@ -172,8 +180,7 @@ class Dialogue:
                             update={
                                 "data_class": DataClass.PUBLIC,
                                 "public_sharing_approved": True,
-                                "explicit_model": self.cloud_model,
-                                "native_read_plan": True,
+                                "prompt_version": "master-dialogue-plan-public-v2",
                                 "schema_": self.schema(list(public_tools), False),
                                 "messages": (
                                     ChatMessage(role="system", content=SYSTEM),
@@ -185,9 +192,8 @@ class Dialogue:
                             proposal = await self.router.interpret(
                                 operator,
                                 public_request,
-                                Turn.model_validate,
+                                lambda payload: self.public_turn(payload, public_tools),
                                 agent="football_analysis",
-                                single_attempt=True,
                             )
                             if proposal.calls and all(
                                 call.tool in public_tools for call in proposal.calls
@@ -250,6 +256,13 @@ class Dialogue:
         )
 
     @staticmethod
+    def public_turn(payload: Payload, tools: Collection[str]) -> Turn:
+        turn = Turn.model_validate(payload)
+        if not turn.calls or any(call.tool not in tools for call in turn.calls):
+            raise ValueError("Expected an authorized public read plan")
+        return turn
+
+    @staticmethod
     def schema(allowed: list[str], final: bool) -> Payload:
         call: Payload = {
             "type": "object",
@@ -258,7 +271,7 @@ class Dialogue:
                 "limit": {"type": "integer", "minimum": 1, "maximum": 8},
                 "reference": {"type": "string", "enum": ["latest", "recent"]},
             },
-            "required": ["tool"],
+            "required": ["tool", "limit", "reference"],
             "additionalProperties": False,
         }
         return {

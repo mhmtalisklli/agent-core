@@ -39,6 +39,8 @@ class CloudProvider:
     ) -> None:
         self.provider, self.key_file, self.transport = provider, key_file, transport
         self.quota: dict[str, int] = {}
+        self.inference_requests = 0
+        self.metadata_requests = 0
         self.failures = 0
         self.blocked_until = 0.0
 
@@ -74,6 +76,10 @@ class CloudProvider:
                 timeout=timeout,
                 transport=self.transport,
             ) as client:
+                if method == "POST":
+                    self.inference_requests += 1
+                else:
+                    self.metadata_requests += 1
                 response = await client.request(method, path, json=data)
                 for name in ("x-ratelimit-remaining-requests", "x-ratelimit-remaining-tokens"):
                     raw = response.headers.get(name, "")
@@ -237,6 +243,7 @@ class CloudProvider:
             body["tool_choice"] = {"type": "function", "function": {"name": "record_number"}}
         if self.provider == "groq" and request.model.startswith("openai/gpt-oss-"):
             body["reasoning_effort"] = "low"
+            body["reasoning_format"] = "hidden"
             if request.native_read_plan:
                 body.pop("response_format", None)
                 body["tools"] = [
@@ -256,6 +263,8 @@ class CloudProvider:
                 "require_parameters": True,
                 "max_price": {"prompt": 0, "completion": 0, "request": 0},
             }
+            if request.model == "nvidia/nemotron-3.5-super-vl:free" and request.schema_:
+                body["reasoning"] = {"enabled": False, "exclude": True}
         paths = {
             "openrouter": "/api/v1/chat/completions",
             "groq": "/openai/v1/chat/completions",
@@ -354,13 +363,17 @@ class CloudProvider:
                         }
                     )
             else:
-                content = (
-                    reply["candidates"][0]["content"]["parts"][0]["text"]
-                    if gemini
-                    else reply["output"]["message"]["content"][0]["text"]
-                    if bedrock
-                    else reply["choices"][0]["message"]["content"]
-                )
+                if gemini:
+                    parts = reply["candidates"][0]["content"]["parts"]
+                    content = "".join(
+                        p["text"] for p in parts if "text" in p and not p.get("thought")
+                    )
+                else:
+                    content = (
+                        reply["output"]["message"]["content"][0]["text"]
+                        if bedrock
+                        else reply["choices"][0]["message"]["content"]
+                    )
                 parsed = payload_schema.validate_python(
                     {"text": content} if request.schema_ is None else json.loads(content)
                 )

@@ -131,7 +131,7 @@ def test_cloud_uses_only_closed_project_words_and_no_history():
             return validate({"calls": [{"tool": "match_research"}]})
 
     router = SyntheticRouter()
-    dialogue = Dialogue(cast(ModelRouter, router), "groq_gpt_oss")
+    dialogue = Dialogue(cast(ModelRouter, router), True)
     history = [
         HistoryMessage(
             id=1,
@@ -154,7 +154,9 @@ def test_cloud_uses_only_closed_project_words_and_no_history():
     assert result is not None and result.text == "5 kayıt"
     [(request, agent)] = router.requests
     assert request.data_class is DataClass.PUBLIC and agent == "football_analysis"
-    assert request.native_read_plan and "unshared history" not in request.messages[1].content
-    assert not public_project_question("Bugün maç analizi Ali")
+    assert not request.explicit_model and not request.native_read_plan
+    assert "unshared history" not in request.messages[1].content
+    assert public_project_question("Bugün maç analizi Ali") == "bugün maç analizi"
+    assert not public_project_question("Bugün maç analizi parola")
     assert not public_project_question("Bugün maç analizi 12345")
     assert not public_project_question("Bugün maç analizi http://server.local")

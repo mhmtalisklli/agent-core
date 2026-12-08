@@ -149,7 +149,7 @@ implementation = "football_daily_verification"
 input_schema = "football.daily-input@1"
 output_schema = "football.daily-report@1"
 permissions = ["football:daily-audit"]
-policy = { timeout_seconds = 60, max_attempts = 1 }
+policy = { timeout_seconds = 120, max_attempts = 1 }
 
 [[agents]]
 id = "football_performance"

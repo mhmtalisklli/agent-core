@@ -13,5 +13,5 @@ revision = "unversioned"
 agents = ["cloud_evaluation"]
 capabilities = ["structured"]
 context_limit = 4096
-output_limit = 384
+output_limit = 896
 timeout_seconds = 12

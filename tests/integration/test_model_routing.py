@@ -96,6 +96,83 @@ def test_budget_and_concurrency_refuse_without_model_io(settings, service):
         router._slot.release()
 
 
+def test_eligible_research_rotates_across_providers_before_local_fallback(
+    settings, service, monkeypatch
+):
+    from agentcore.providers.base import DataClass, ProviderErrorCode
+
+    class Fake:
+        def __init__(self, provider, failure=None):
+            self.provider = provider
+            self.failure = failure
+
+        async def generate(self, request):
+            if self.provider != "mock":
+                assert request.externally_shareable
+            if self.failure:
+                raise ProviderError(self.failure)
+            return ProviderResponse(
+                content={"kind": "status"},
+                usage=ProviderUsage(
+                    provider=self.provider,
+                    model=request.model,
+                    model_version=request.model_version,
+                    prompt_version=request.prompt_version,
+                    api_cost_usd=0,
+                ),
+            )
+
+    local = catalog().models[0].model_copy(update={"agents": frozenset({"football_analysis"})})
+    cloud = [
+        local.model_copy(
+            update={"id": provider, "provider": provider, "model": f"sample-{provider}"}
+        )
+        for provider in ("groq", "gemini", "openrouter")
+    ]
+    configured = ModelCatalog(
+        strategy="FREE_CLOUD_FIRST",
+        external_policy="synthetic_and_approved_public",
+        models=(*cloud, local),
+        routes={"football_analysis": ("groq", "gemini", "openrouter", local.id)},
+    )
+    registry = ProviderRegistry()
+    registry.providers.update(
+        groq=Fake("groq", ProviderErrorCode.RATE_LIMITED),
+        gemini=Fake("gemini", ProviderErrorCode.UNAVAILABLE),
+        openrouter=Fake("openrouter"),
+        mock=Fake("mock"),
+    )
+    ample = settings.model_copy(
+        update={"model_daily_tokens": 100_000, "model_monthly_tokens": 500_000}
+    )
+    router = ModelRouter(ample, service.sessions, configured, registry)
+    monkeypatch.setattr(
+        router, "_boundaries", lambda now: (now + timedelta(days=1), now + timedelta(days=1))
+    )
+    public = request().model_copy(
+        update={"data_class": DataClass.PUBLIC, "public_sharing_approved": True}
+    )
+    trace = []
+    owner = uuid4()
+    assert (
+        asyncio.run(
+            router.interpret(
+                owner, public, Intent.model_validate, agent="football_analysis", trace=trace.append
+            )
+        ).kind
+        == "status"
+    )
+    assert [(item.provider, item.outcome) for item in trace] == [
+        ("groq", "rate_limited"),
+        ("gemini", "unavailable"),
+        ("openrouter", "validated"),
+    ]
+    assert trace[-1].fallback_from == "unavailable"
+    assert [model.provider for model in router.candidates("football_analysis", request())] == [
+        "mock"
+    ]
+
+
 def test_daily_reserve_protects_research_inside_existing_hard_cap(settings, service, monkeypatch):
     limits = settings.model_copy(update={"model_daily_tokens": 600, "model_monthly_tokens": 600})
     router = ModelRouter(limits, service.sessions, catalog(), ProviderRegistry())

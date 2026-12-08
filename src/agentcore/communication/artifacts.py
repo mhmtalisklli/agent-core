@@ -46,7 +46,9 @@ class ArtifactStore:
             and bool(owner_pages)
         )
         if readable and isinstance(owner_pages, list):
-            content = "\n\n".join(page for page in owner_pages if isinstance(page, str)).encode()
+            body = "\n\n".join(page for page in owner_pages if isinstance(page, str))
+            preserved, omitted, _ = body.partition("\nKanıta dayalı maç bağlamı\n")
+            content = preserved.encode()
         else:
             content = json.dumps(
                 {"run_id": str(run.id), "workflow": run.workflow_id, "output": run.output},
@@ -60,7 +62,15 @@ class ArtifactStore:
             id=uuid5(
                 NAMESPACE_URL,
                 f"agentcore:report:{owner_id}:{run_id}"
-                + (":detail-v1" if detailed and readable else ":owner-v1" if readable else ""),
+                + (
+                    ":detail-v2"
+                    if readable and omitted
+                    else ":detail-v1"
+                    if detailed and readable
+                    else ":owner-v1"
+                    if readable
+                    else ""
+                ),
             ),
             media_type="text/plain",
             display_name="futbol-arastirmasi.txt" if readable else f"agentcore-{run_id}.txt",

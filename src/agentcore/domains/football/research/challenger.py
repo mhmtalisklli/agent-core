@@ -372,6 +372,13 @@ def result_challenger(rows: Sequence[Example], fitted: Mapping[str, Fitted]) -> 
                 list(goal_threshold(b["total_goals"], minimum)),
             )
             observed[key] = int(sum(goals) >= minimum)
+        for index, side in enumerate(("home", "away")):
+            key = f"{side}_at_least_2_goals"
+            a[key], b[key] = (
+                list(goal_threshold(a[f"{side}_goals"], 2)),
+                list(goal_threshold(b[f"{side}_goals"], 2)),
+            )
+            observed[key] = int(goals[index] >= 2)
         for name, truth in observed.items():
             for key in (name, f"{row.fixture.competition}:{name}"):
                 pairs[key].append((a[name], b[name], truth, row.fixture.source_date))
@@ -475,7 +482,7 @@ def study(
             )
         ).one()
         signature = sha256(
-            f"{FEATURE_VERSION}:{MODEL_VERSION}:{dataset_sha(fixtures)}:{scope}".encode()
+            f"{FEATURE_VERSION}:{MODEL_VERSION}:side-goal-validation:{dataset_sha(fixtures)}:{scope}".encode()
         )
         for group in fixtures.values():
             for fixture in group:
@@ -513,10 +520,13 @@ def study(
                     if isinstance(old_coverage, dict)
                     and isinstance(prior := old_coverage.get(name, 0), int)
                 )
+                validated_outputs = metadata.get("joint_goals")
                 ready = (
                     (len(added) >= 24 and days >= 3 and leagues >= 2)
                     or removed >= 12
                     or enriched >= 4
+                    or not isinstance(validated_outputs, dict)
+                    or "home_at_least_2_goals" not in validated_outputs
                 )
                 ResearchStore.put(
                     db,

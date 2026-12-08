@@ -335,6 +335,69 @@ async def test_pitch_checkpoint_and_point_in_time_read(service):
     assert "canonical_finished" not in audit_scope["pitch"]
 
 
+def test_cloud_research_uses_a_single_eligible_club_without_exporting_restricted_scores(service):
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from agentcore.domains.football.contracts import Fixture, MatchResult, SourceObservation, Team
+    from agentcore.domains.football.daily.reasoning import public_cases
+    from agentcore.domains.football.repositories import FootballRepository
+    from agentcore.domains.football.research.service import Research
+
+    repository = FootballRepository(service.sessions)
+    cutoff = datetime.now(UTC)
+    token = uuid4().hex
+    club = Team(id=token, name=f"Synthetic club {token}")
+    opponent = f"Unshared opponent {uuid4().hex}"
+    original = SourceObservation(
+        provider="openfootball",
+        source_id="public-league",
+        url="https://raw.githubusercontent.com/openfootball/football.json/master/test.json",
+        retrieved_at=cutoff - timedelta(hours=1),
+    )
+    records = []
+    for index in range(4):
+        kickoff = cutoff - timedelta(days=index + 2)
+        records.append(
+            Fixture(
+                competition="eng_pl",
+                season="2025-26",
+                home=club,
+                away=Team(id=uuid4().hex, name=f"Past opponent {index}"),
+                status="finished",
+                source_date=kickoff.date(),
+                kickoff=kickoff,
+                source=original,
+                result=MatchResult(home=2 if index < 2 else 9, away=0),
+                field_sources={"result": original.model_copy(update={"provider": "pitchapi"})}
+                if index == 2
+                else {},
+                corroboration=(
+                    original.model_copy(update={"provider": "football_data"})
+                    if index == 3
+                    else None
+                ),
+            )
+        )
+    repository.ingest(records)
+    run = SimpleNamespace(
+        start=cutoff,
+        rows=[
+            SimpleNamespace(
+                fixture="restricted-fixture-key",
+                opposition=(club.name, opponent),
+                competition="uefa_cl",
+            )
+        ],
+    )
+    cases = public_cases(run, Research(repository, ("eng_pl", "uefa_cl")))
+    assert len(cases) == 1 and len(cases[0].facts) == 2
+    assert all(fact.evidence["scores_for_against"] == [[2, 0], [2, 0]] for fact in cases[0].facts)
+    assert club.name not in str(cases[0].packet()) and "restricted-fixture-key" not in str(
+        cases[0].packet()
+    )
+
+
 def test_daily_cutoff_is_repeatable_even_after_late_database_observation(service):
     from datetime import date, timedelta
     from pathlib import Path
@@ -431,7 +494,8 @@ async def test_daily_all_competitions_and_independent_audit(service):
         run = DailyRun.model_validate(db.get(ResearchRow, f"daily-v2:{day}").data)
         assert not any(snapshot.day == day for snapshot, _ in audited_matches(db, run.end))
     assert len(run.rows) == 10
-    assert run.evidence_version == 4
+    assert run.evidence_version == 6
+    assert all(row.conclusion and len(row.conclusion.assessments) >= 15 for row in run.rows)
     assert all(
         row.factor_review is not None
         and len(row.factor_review.factors) == len(FACTORS)
@@ -453,6 +517,7 @@ async def test_daily_all_competitions_and_independent_audit(service):
     )
     assert checked.status == "verified"
     assert checked.coverage == generated.coverage
+    assert sum(len(page.splitlines()) for page in checked.owner_messages) == 10
     with repository.sessions() as db:
         passed = {
             match.fixture for snapshot, match in audited_matches(db, run.end) if snapshot.day == day

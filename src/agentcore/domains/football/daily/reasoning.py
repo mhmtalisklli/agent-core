@@ -1,0 +1,458 @@
+"""Research over independently licensed facts and protected local evidence."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from collections import defaultdict
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Literal
+from uuid import UUID
+
+from pydantic import Field, JsonValue
+from sqlalchemy import select
+
+from agentcore.contracts import Contract, Payload
+from agentcore.domains.football.contracts import Fixture
+from agentcore.domains.football.daily.public_review import public_source
+from agentcore.domains.football.pitch_identity import normalized_club
+from agentcore.domains.football.repositories import ObservationRow, identity
+from agentcore.domains.football.research.features import label
+from agentcore.domains.football.research.store import ResearchRow
+from agentcore.providers.base import ChatMessage, DataClass, ProviderError, ProviderRequest
+from agentcore.providers.router import RoutedAttempt
+
+if TYPE_CHECKING:
+    from agentcore.domains.football.daily.service import DailyRun
+    from agentcore.domains.football.research.service import Research
+
+TOPICS = {
+    "prior_effort": "earlier_intensity_and_performance",
+    "rotation": "upcoming_difficulty_and_rotation",
+    "decisive_fixture": "upcoming_decisive_match_and_attack",
+    "qualified_rotation": "qualified_or_eliminated_and_lineup",
+    "draw_tactics": "draw_suffices_and_tactics",
+    "must_win": "must_win_and_shots",
+    "aggregate_pressure": "aggregate_deficit_and_pressure",
+    "goal_difference": "goal_difference_and_attack",
+    "discipline": "stakes_and_discipline",
+    "squad_depth": "squad_depth_and_workload",
+    "minutes": "previous_minutes_and_participation",
+    "opponent_strength": "relative_strength_and_effort",
+}
+TARGETS = (
+    "result",
+    "total_goals",
+    "first_half_goals",
+    "corners",
+    "yellow_cards",
+    "red_cards",
+    "shots",
+    "shots_on_target",
+)
+LOCAL_FIELDS = frozenset(
+    {
+        "previous_opponent_elo",
+        "next_opponent_elo",
+        "next_rest_hours",
+        "played_minutes14",
+        "prior_shot_activity",
+        "prior_aerial_duels",
+        "qualification_swing",
+        "aggregate_deficit",
+        "prior_extra_minutes",
+        "starter_minutes",
+        "next_rank_margin",
+    }
+)
+UNSUPPORTED_TEXT = re.compile(r"\d|%|https?://|@|\b(?:bahis|banko|kupon|stake|bet|odds)\b", re.I)
+CONDITIONAL = re.compile(r"Eğer [^,;.!?\n]{8,90}, [^,;.!?\n]{8,100}\.", re.I)
+POSSIBLE = re.compile(r"(?:olabilir|abilir|ebilir|olası)\.$", re.I)
+BATCH_SIZE = 3
+MAX_DAILY_BATCHES = 4
+
+
+class Hypothesis(Contract):
+    item: int
+    evidence: list[int] = Field(min_length=1, max_length=4)
+    interpretation: str = Field(min_length=16, max_length=200)
+    alternative: str = Field(min_length=16, max_length=180)
+    target: str
+    test: str
+
+
+class Analysis(Contract):
+    findings: list[Hypothesis] = Field(min_length=1, max_length=BATCH_SIZE)
+
+
+@dataclass(frozen=True)
+class Fact:
+    evidence: Payload
+    sources: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Case:
+    item: int
+    scope: str
+    facts: tuple[Fact, ...]
+
+    def packet(self) -> Payload:
+        return {
+            "item": self.item,
+            "facts": [{"id": index, **fact.evidence} for index, fact in enumerate(self.facts, 1)],
+        }
+
+
+def public_cases(run: DailyRun, research: Research) -> list[Case]:
+    """Match clubs locally and send only results from an independently licensed origin."""
+    clubs = {normalized_club(name) for row in run.rows for name in row.opposition}
+    if not clubs:
+        return []
+    history: dict[str, list[Fixture]] = defaultdict(list)
+    with research.repository.sessions() as db:
+        query = research.repository.current(
+            ObservationRow.provider == "openfootball",
+            ObservationRow.observed_at <= run.start,
+            ObservationRow.payload["status"].astext == "finished",
+            ObservationRow.payload["corroboration"].astext.is_(None),
+        ).order_by(ObservationRow.observed_at)
+        for row in db.scalars(query.execution_options(yield_per=200)):
+            fixture = Fixture.model_validate(row.payload)
+            if (
+                fixture.source_date >= run.start.date()
+                or not public_source(fixture)
+                or label(fixture) is None
+            ):
+                continue
+            for team in (fixture.home, fixture.away):
+                name = normalized_club(team.name)
+                if name in clubs:
+                    history[name].append(fixture)
+    result = []
+    for number, match in enumerate(run.rows, 1):
+        facts = []
+        for home, name in zip((True, False), match.opposition, strict=True):
+            club = normalized_club(name)
+            group = sorted(history.get(club, []), key=lambda row: (row.source_date, identity(row)))
+            venue = [f for f in group if normalized_club((f.home if home else f.away).name) == club]
+            for kind, fixtures in (("last_matches", group[-5:]), ("same_venue_role", venue[-6:])):
+                if len(fixtures) < 2:
+                    continue
+                scores: list[JsonValue] = []
+                for fixture in fixtures:
+                    goals = label(fixture)
+                    assert goals is not None
+                    scores.append(
+                        list[JsonValue](
+                            goals if normalized_club(fixture.home.name) == club else goals[::-1]
+                        )
+                    )
+                facts.append(
+                    Fact(
+                        {
+                            "side": "home" if home else "away",
+                            "sample": kind,
+                            "last_date": fixtures[-1].source_date.isoformat(),
+                            "scores_for_against": scores,
+                        },
+                        tuple(identity(item) for item in fixtures),
+                    )
+                )
+        if facts:
+            result.append(Case(number, match.fixture, tuple(facts)))
+    return result
+
+
+def local_cases(run: DailyRun) -> list[Case]:
+    cases = []
+    for number, match in enumerate(run.rows, 1):
+        review = match.factor_review
+        if not review:
+            continue
+        facts = []
+        for side in ("home", "away"):
+            values: Payload = {
+                key.removeprefix(f"{side}."): round(value.value, 1)
+                for key, value in review.vector.measures.items()
+                if key.startswith(f"{side}.")
+                and key.rsplit(".", 1)[-1] in LOCAL_FIELDS
+                and value.available_at <= run.start
+            }
+            if values:
+                facts.append(Fact({"side": side, "measured": values}))
+        if facts:
+            cases.append(Case(number, match.fixture, tuple(facts)))
+    return cases
+
+
+def schema() -> Payload:
+    properties: Payload = {
+        "item": {"type": "integer"},
+        "evidence": {"type": "array", "items": {"type": "integer"}},
+        "interpretation": {"type": "string"},
+        "alternative": {"type": "string"},
+        "target": {"type": "string", "enum": list[JsonValue](TARGETS)},
+        "test": {"type": "string", "enum": list[JsonValue](TOPICS)},
+    }
+    return {
+        "type": "object",
+        "properties": {
+            "findings": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": properties,
+                    "required": list[JsonValue](properties),
+                    "additionalProperties": False,
+                },
+            }
+        },
+        "required": ["findings"],
+        "additionalProperties": False,
+    }
+
+
+def validate(payload: Payload, cases: Sequence[Case]) -> Analysis:
+    result = Analysis.model_validate(payload)
+    available = {case.item: set(range(1, len(case.facts) + 1)) for case in cases}
+    if (
+        len(result.findings) != len(cases)
+        or {item.item for item in result.findings} != available.keys()
+    ):
+        raise ValueError("Every supplied case must have exactly one finding")
+    for item in result.findings:
+        if (
+            not set(item.evidence) <= available[item.item]
+            or item.target not in TARGETS
+            or item.test not in TOPICS
+            or item.interpretation == item.alternative
+            or UNSUPPORTED_TEXT.search(item.interpretation + " " + item.alternative)
+            or any(
+                not CONDITIONAL.fullmatch(note) or not POSSIBLE.search(note)
+                for note in (item.interpretation, item.alternative)
+            )
+        ):
+            raise ValueError(
+                "Finding references unknown evidence, an invalid test or unsupported detail"
+            )
+    return result
+
+
+Role = Literal["fixture", "independent", "restricted", "validation", "outcomes"]
+PURPOSE = {
+    "fixture": "Compare historical form, venue and scoring in the cases. Explain a tactical "
+    "or participation scenario as a hypothesis, and identify what could reverse it.",
+    "independent": "Act as an independent reviewer. Challenge noisy comparisons and identify a "
+    "competing explanation or a better comparable historical case.",
+    "restricted": "Use verified past minutes, previous and next opposition, rest and competition "
+    "constraints to compare a rotation or tactical scenario with an alternative.",
+    "validation": "Explain a plausible statistical weakness of each model group from the supplied "
+    "evaluation conditions, and specify a competing explanation and a historical test.",
+    "outcomes": "Investigate errors from original forecast and observed outcomes. Contrast a "
+    "model weakness with a different plausible explanation. Avoid claiming a cause.",
+}
+
+
+def experiment_support(
+    research: Research, cutoff: datetime, findings: Sequence[Hypothesis]
+) -> Payload:
+    with research.repository.sessions() as db:
+        record = db.scalar(
+            select(ResearchRow)
+            .where(ResearchRow.kind == "factor_challenger", ResearchRow.created_at <= cutoff)
+            .order_by(ResearchRow.created_at.desc())
+            .limit(1)
+        )
+    metrics = record.data.get("metrics") if record else None
+    counts = metrics.get("counts", {}) if isinstance(metrics, dict) else {}
+    result: Payload = {}
+    for item in findings:
+        category = counts.get(item.target, {}) if isinstance(counts, dict) else {}
+        effects = category.get("relationships", {}) if isinstance(category, dict) else {}
+        test = effects.get(TOPICS[item.test]) if isinstance(effects, dict) else None
+        result[str(item.item)] = {
+            "test": TOPICS[item.test],
+            "target": item.target,
+            "comparison_record": record.key if record else None,
+            "held_out": test if isinstance(test, dict) else {"status": "unsupported"},
+        }
+    return result
+
+
+async def study_batch(
+    research: Research,
+    owner: UUID,
+    correlation: UUID,
+    key: str,
+    cutoff: datetime,
+    cases: Sequence[Case],
+    role: Role,
+    *,
+    public: bool,
+    avoid_provider: str | None = None,
+) -> Payload:
+    router = research.router
+    if not router or not cases:
+        return {}
+    with research.repository.sessions() as db:
+        saved = db.get(ResearchRow, key)
+        if saved:
+            return saved.data
+    packet = [case.packet() for case in cases]
+    attempt_log: list[RoutedAttempt] = []
+    output = None
+    status = "completed"
+    try:
+        async with asyncio.timeout(26 if public else 31):
+            output = await router.interpret(
+                owner,
+                ProviderRequest(
+                    model="",
+                    model_version="",
+                    prompt_version=f"football-study-{role}-v2",
+                    correlation_id=correlation,
+                    context_limit=3800,
+                    output_limit=950 if public else 448,
+                    data_class=DataClass.PUBLIC if public else DataClass.INTERNAL,
+                    public_sharing_approved=public,
+                    budget_class="scheduled_research",
+                    schema_=schema(),
+                    messages=(
+                        ChatMessage(
+                            role="system",
+                            content=PURPOSE[role]
+                            + " Cite supplied fact ids, one finding per item. "
+                            "Both texts are short Turkish sentences starting with 'Eğer ', "
+                            "containing one comma, and ending in '-abilir.' or '-ebilir.'. "
+                            "Example: Eğer baskı tempo yaratırsa, savunma dengesi bozulabilir. "
+                            "Scores for and against are full-time only. Cite no unknown facts. "
+                            "Choose a target and a test. Test codes: "
+                            + json.dumps(TOPICS, separators=(",", ":")),
+                        ),
+                        ChatMessage(
+                            role="user",
+                            content=json.dumps(packet, separators=(",", ":"), ensure_ascii=False),
+                        ),
+                    ),
+                ),
+                lambda value: validate(value, cases),
+                agent="football_analysis",
+                trace=attempt_log.append,
+                avoid_provider=avoid_provider,
+            )
+    except ProviderError as error:
+        status = error.code
+    except TimeoutError:
+        status = "timeout"
+    result: Payload = {
+        "role": role,
+        "validation": "conditional_hypotheses_v2",
+        "status": status,
+        "cutoff": cutoff.isoformat(),
+        "public": public,
+        "cases": [
+            {
+                "fixture_or_scope": case.scope,
+                "packet": case.packet(),
+                "source_fixtures": [list[JsonValue](fact.sources) for fact in case.facts],
+            }
+            for case in cases
+        ],
+        "attempts": [row.model_dump(mode="json") for row in attempt_log],
+    }
+    if output:
+        result["analysis"] = output.model_dump(mode="json")
+        result["reproduction"] = experiment_support(research, cutoff, output.findings)
+    with research.repository.sessions.begin() as db:
+        research.store.put(db, key, "daily_ai_research", result, datetime.now(UTC))
+    return result
+
+
+async def investigate_run(
+    run: DailyRun, research: Research, owner: UUID, correlation: UUID
+) -> list[str]:
+    if not run.record_key or not research.router:
+        return []
+    public = await asyncio.to_thread(public_cases, run, research)
+    local = local_cases(run)
+    key = f"ai-research-v2:{run.record_key}"
+    covered: set[int] = set()
+    reports = []
+    first_provider = None
+    start = datetime.now(UTC)
+    for offset in range(0, min(len(public), BATCH_SIZE * MAX_DAILY_BATCHES), BATCH_SIZE):
+        if datetime.now(UTC) - start > timedelta(seconds=54):
+            break
+        batch = public[offset : offset + BATCH_SIZE]
+        report = await study_batch(
+            research,
+            owner,
+            correlation,
+            f"{key}:public:{offset}",
+            run.start,
+            batch,
+            "fixture",
+            public=True,
+        )
+        reports.append(report)
+        if isinstance(report.get("analysis"), dict):
+            covered.update(case.item for case in batch)
+            attempts = report.get("attempts", [])
+            if isinstance(attempts, list) and first_provider is None:
+                first_provider = next(
+                    (
+                        str(a["provider"])
+                        for a in attempts
+                        if isinstance(a, dict) and a.get("outcome") == "validated"
+                    ),
+                    first_provider,
+                )
+        elif report.get("status") in {"budget_exhausted", "busy", "timeout"}:
+            break
+    if (
+        public
+        and first_provider in {"gemini", "groq", "openrouter"}
+        and datetime.now(UTC) - start < timedelta(seconds=54)
+    ):
+        reports.append(
+            await study_batch(
+                research,
+                owner,
+                correlation,
+                f"{key}:independent",
+                run.start,
+                public[:2],
+                "independent",
+                public=True,
+                avoid_provider=first_provider,
+            )
+        )
+    if local and datetime.now(UTC) - start < timedelta(seconds=68):
+        chosen = sorted(local, key=lambda case: (case.item in covered, -len(case.facts)))[:1]
+        reports.append(
+            await study_batch(
+                research,
+                owner,
+                correlation,
+                f"{key}:local",
+                run.start,
+                chosen,
+                "restricted",
+                public=False,
+            )
+        )
+    lines = []
+    for report in reports:
+        if not isinstance(analysis := report.get("analysis"), dict):
+            continue
+        for item in Analysis.model_validate(analysis).findings:
+            names = " – ".join(run.rows[item.item - 1].opposition)
+            lines.append(
+                f"{names} · araştırma hipotezi. {item.interpretation}"
+                f" Alternatif açıklama. {item.alternative}"
+            )
+    return lines

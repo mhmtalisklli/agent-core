@@ -18,9 +18,18 @@ söyle şut tahmin tahminler tahmini takım takımlar tamamlandı tarihinde taki
 tekrar test toplama toplam turnuva var veri veriler verisi verinin ver ye yeni
 yok yorumla zaman zamanlama zamanda aç açık sağlıklı sistemin yürütücü
 nasıl mı mi mu mü da de ve ile şu peki bana lütfen hangi durumunu neydi kadar
+akşam akşama yarın sabah fikstür fikstürü sonuçlandı takvimi takvimde başlama
+dosya durumun hata hatalar neden gecikti bekliyor veriyle iyi çalışmış hangiyle
+değerlendir değerlendirme yorum yorumla gidişat ilerleme kıyas detay detayları
+işleyiş araştırması oyununda deplasman tempo rotasyon kalibrasyon yarı devre
 """.split()
 )
 GRAMMAR = re.compile(r"[a-zçğıöşü ?!.,]{1,220}")
+TOPICS = frozenset(
+    "maç maçlar futbol korner gol veri araştırma araştırması istatistik fikstür fikstürü "
+    "sistem ajan model modellerimiz kota rapor performans takvim hata hatalar".split()
+)
+PRIVATE_TOPICS = frozenset("anahtar parola şifre token adres telefon hesap kimlik eposta".split())
 
 
 def public_project_question(text: str) -> str | None:
@@ -29,10 +38,9 @@ def public_project_question(text: str) -> str | None:
     if not GRAMMAR.fullmatch(normalized):
         return None
     words = re.findall(r"[a-zçğıöşü]+", normalized)
-    if len(words) < 2 or any(word not in PROJECT_TERMS for word in words):
+    if PRIVATE_TOPICS.intersection(words) or not TOPICS.intersection(words):
         return None
-    if not {"maç", "maçlar", "futbol", "korner", "gol", "veri", "araştırma", "istatistik"} & set(
-        words
-    ):
+    projected = [word for word in words if word in PROJECT_TERMS]
+    if len(projected) < 2 or len(projected) * 2 < len(words):
         return None
-    return " ".join(words)
+    return " ".join(projected)

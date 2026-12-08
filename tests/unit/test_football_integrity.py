@@ -188,23 +188,22 @@ def test_points_bounds_preserve_ties_and_aggregate_is_oriented_to_second_leg():
 def test_digest_pages_include_every_fixture_without_probabilities():
     matches = [
         SimpleNamespace(
+            fixture=str(i),
             kickoff=AT + timedelta(minutes=i),
             opposition=(f"Home {i}", f"Away {i}"),
-            probabilities={"result": [0.5, 0.25, 0.25], "total_goals": [0.05, 0.3, 0.65]},
-            count_forecasts=[
-                SimpleNamespace(active=True, category="corners", mean=8.5),
-                SimpleNamespace(active=False, category="yellow_cards", mean=4.5),
-            ],
-            factors=[],
+            conclusion=SimpleNamespace(
+                selected="corners", event="Toplam korner 9,5 Üst", probability=0.72
+            ),
         )
         for i in range(72)
     ]
-    run = SimpleNamespace(rows=matches, day=AT.date())
+    run = SimpleNamespace(rows=matches, day=AT.date(), audit={"4": ["source invalid"]})
     output = digest(run)
     pages = message_pages(output.splitlines())
     assert len(pages) > 1 and all(len(page) <= 3800 for page in pages)
     assert sum(len(page.splitlines()) for page in pages) == 72
     assert len(set(output.splitlines())) == 72
-    assert "%" not in output and "Home 71" in pages[-1]
-    assert "Gol beklentisi 1,6" in output and "toplam korner 8,5" in output
-    assert "sarı kart" not in output
+    assert "Home 71" in pages[-1]
+    assert output.count("Toplam korner 9,5 Üst · Model olasılığı %72,0") == 71
+    assert "Home 4 – Away 4 | Veri güvenilir bir sonuç için yeterli değil." in output
+    assert "Gol beklentisi" not in output
