@@ -20,6 +20,80 @@ def test_research_is_append_only_across_instances(service):
         assert db.get(ResearchRow, key).data == {"revision": 1}
 
 
+def test_registered_factor_is_time_scoped_and_review_uses_methods_only(service):
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from sqlalchemy import select
+
+    from agentcore.domains.football.daily.reasoning import (
+        Case,
+        Fact,
+        diagnostic,
+        experiment_support,
+    )
+    from agentcore.domains.football.daily.research_queue import enqueue_discovery
+    from agentcore.domains.football.research.factor_discovery import validated_factors
+    from agentcore.domains.football.research.factor_registry import DiscoveredFactor
+
+    when = datetime.now(UTC)
+    key = f"factor-discovery:{uuid4().hex}"
+    candidate = DiscoveredFactor(
+        operation="conditional",
+        left=f"home.shots_{uuid4().hex}",
+        right="away.xg",
+        threshold=0.839,
+        competitions=("eng_pl",),
+        targets=("corners",),
+    )
+    alternative = DiscoveredFactor(operation="nonlinear", left="home.shots", right="home.shots")
+    decision = {
+        "calculation": candidate.model_dump(mode="json"),
+        "decision": "supported",
+        "coefficient": 0.423,
+    }
+    evidence = {
+        "run": key,
+        "registered": [candidate.model_dump(mode="json")],
+        "evaluated": {f"corners:{candidate.identifier}": decision},
+        "screened": {
+            f"corners:{alternative.identifier}": {
+                "calculation": alternative.model_dump(mode="json"),
+                "status": "screened_only",
+            },
+        },
+    }
+    with service.sessions.begin() as db:
+        ResearchStore.put(db, key, "factor_discovery", evidence, when)
+        enqueue_discovery(db, evidence, when)
+        enqueue_discovery(db, evidence, when)
+        assert candidate not in validated_factors(db, when - timedelta(microseconds=1))
+        assert candidate in validated_factors(db, when)
+        job = db.scalars(
+            select(ResearchRow).where(ResearchRow.data["archive_record"].astext == key)
+        ).one()
+        fact = job.data["fact"]
+    first = f"discovery_{candidate.identifier}"
+    second = f"discovery_{alternative.identifier}"
+    assert fact["tests"][first]["calculation"] == {
+        "operation": "conditional",
+        "left": candidate.left,
+        "right": "away.xg",
+    }
+    findings = diagnostic(
+        {"test": first, "alternative_test": second}, Case(1, "corners", (Fact(fact),))
+    ).findings
+    assert (
+        experiment_support(
+            SimpleNamespace(repository=SimpleNamespace(sessions=service.sessions)),
+            when,
+            findings,
+            comparison_record=key,
+        )["1"]["test"]
+        == decision
+    )
+
+
 def test_earlier_legacy_audit_corrects_the_settlement_link_once(service):
     from datetime import timedelta
     from types import SimpleNamespace
@@ -455,6 +529,10 @@ async def test_daily_all_competitions_and_independent_audit(service):
     )
     from agentcore.domains.football.providers import team
     from agentcore.domains.football.repositories import FootballRepository
+    from agentcore.domains.football.research.challenger import ResearchModels
+    from agentcore.domains.football.research.events import Registry
+    from agentcore.domains.football.research.factor_engine import ADAPTIVE_FEATURE_VERSION
+    from agentcore.domains.football.research.factor_models import ADAPTIVE_MODEL_VERSION, Fitted
     from agentcore.domains.football.services import FootballService
 
     repository = FootballRepository(service.sessions)
@@ -487,6 +565,45 @@ async def test_daily_all_competitions_and_independent_audit(service):
                 )
             )
     repository.ingest(rows)
+    bundles = {
+        name: Fitted(
+            category=name,
+            names=("home.venue_goals", "home.elo"),
+            centers=(1.0, 0.0),
+            scales=(1.0, 1.0),
+            weights=(0.25, 0.15),
+            missing=(0.0, 0.0),
+            intercept=0.0,
+            league_offsets={},
+            penalty=0.3,
+            complete_features=True,
+        )
+        for name in ("home_goals", "away_goals")
+    }
+    trained = ResearchModels(
+        dataset=uuid4().hex,
+        trained_at=start - timedelta(hours=1),
+        models=bundles,
+        references={},
+        version=ADAPTIVE_MODEL_VERSION,
+        registry=Registry.load(),
+        data_cutoff=start - timedelta(hours=2),
+        feature_schema=ADAPTIVE_FEATURE_VERSION,
+    )
+    with repository.sessions.begin() as db:
+        ResearchStore.put(
+            db,
+            f"factor-challenger:{trained.dataset}",
+            "factor_challenger",
+            {
+                "models": trained.model_dump(mode="json"),
+                "metrics": {
+                    "model_version": ADAPTIVE_MODEL_VERSION,
+                    "feature_version": ADAPTIVE_FEATURE_VERSION,
+                },
+            },
+            trained.trained_at,
+        )
     request = DailyInput(day=day)
     generated = football.daily_research.run(request, start + timedelta(minutes=5))
     assert generated.coverage == dict.fromkeys(football.enabled, 1)
@@ -494,7 +611,7 @@ async def test_daily_all_competitions_and_independent_audit(service):
         run = DailyRun.model_validate(db.get(ResearchRow, f"daily-v2:{day}").data)
         assert not any(snapshot.day == day for snapshot, _ in audited_matches(db, run.end))
     assert len(run.rows) == 10
-    assert run.evidence_version == 7
+    assert run.evidence_version == 8
     assert all(row.conclusion and len(row.conclusion.assessments) >= 15 for row in run.rows)
     assert all(
         row.factor_review is not None
@@ -510,6 +627,9 @@ async def test_daily_all_competitions_and_independent_audit(service):
         row.comparison
         and row.comparison.reference.training_cutoff == start
         and row.comparison.reference.probabilities["result"] == row.probabilities["result"]
+        and row.comparison.challenger is not None
+        and row.comparison.challenger.identity.artifact == trained.dataset
+        and row.comparison.challenger.probabilities["result"] != row.probabilities["result"]
         for row in run.rows
     )
     checked = await football.daily_research.verify(
@@ -524,6 +644,7 @@ async def test_daily_all_competitions_and_independent_audit(service):
     assert checked.status == "verified"
     assert checked.coverage == generated.coverage
     assert sum(len(page.splitlines()) for page in checked.owner_messages) == 10
+    assert all("Deneysel" in line for page in checked.owner_messages for line in page.splitlines())
     with repository.sessions() as db:
         passed = {
             match.fixture for snapshot, match in audited_matches(db, run.end) if snapshot.day == day

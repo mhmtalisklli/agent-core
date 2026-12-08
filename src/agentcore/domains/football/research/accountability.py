@@ -10,6 +10,7 @@ from agentcore.contracts import Contract
 from agentcore.domains.football.daily.evidence import Finding
 from agentcore.domains.football.daily.math import GOAL_THRESHOLDS, expected_goals, goal_threshold
 from agentcore.domains.football.daily.math import categories as goal_categories
+from agentcore.domains.football.research.adaptive_evaluation import HALF_MODELS
 from agentcore.domains.football.research.challenger import ResearchModels
 from agentcore.domains.football.research.events import (
     REFERENCE,
@@ -17,10 +18,18 @@ from agentcore.domains.football.research.events import (
     Registry,
     goal_forecast,
 )
-from agentcore.domains.football.research.factor_engine import FactorVector
-from agentcore.domains.football.research.factor_models import MODEL_VERSION, TARGET_GROUP
+from agentcore.domains.football.research.factor_engine import ADAPTIVE_FEATURE_VERSION, FactorVector
+from agentcore.domains.football.research.factor_models import (
+    ADAPTIVE_MODEL_VERSION,
+    MODEL_VERSION,
+    TARGET_GROUP,
+)
+from agentcore.domains.football.research.factor_registry import (
+    RULES,
+    factor_columns,
+    factor_entries,
+)
 from agentcore.domains.football.research.features import Feature
-from agentcore.domains.football.research.inventory import FACTORS
 from agentcore.domains.football.research.models import grid, rates
 
 type State = Literal[
@@ -35,92 +44,6 @@ type State = Literal[
     "not_applicable",
 ]
 
-FEATURE_KEYS = {
-    "venue_attack_defence": ("goals", "conceded"),
-    "competition_strength": ("points_per_match",),
-    "relative_team_strength": ("elo", "opponent_form"),
-    "form_window_and_decay": ("form3", "form12"),
-    "longitudinal_consistency": ("stability",),
-    "first_and_second_half": ("half_one", "half_two"),
-    "rest_and_congestion": ("rest",),
-    "competition_stakes": ("behind_leader", "remaining"),
-    "standings_and_rivalry": ("points_per_match", "behind_leader"),
-    "starting_lineup_and_rotation": ("rotation", "continuity"),
-    "probable_lineups": ("continuity",),
-    "formation_matchups": ("formation_stability",),
-    "manager": ("coach_continuity", "coach_change", "coach_formations"),
-    "width_and_crossing": (
-        "crosses",
-        "interaction_crosses_clearances",
-        "interaction_crosses_blocks",
-    ),
-    "defensive_clearances": ("clearances", "interaction_crosses_clearances"),
-    "possession": (
-        "possession",
-        "interaction_strength_possession",
-        "interaction_possession_defence",
-    ),
-    "shots": ("shots", "shots_allowed", "interaction_volume_quality"),
-    "shots_on_target": ("on_target",),
-    "xg_and_xga": ("xg", "xga", "shot_quality"),
-    "goalkeeping": ("saves",),
-    "blocked_shots": ("blocked_shots", "defensive_blocks"),
-    "box_activity": ("box_touches", "shot_box_share"),
-    "key_passes_and_passing_direction": ("advanced_passes", "passes"),
-    "dribbles_and_aerial_duels": ("dribbles", "aerials"),
-    "set_piece_chance_quality": ("set_xg", "interaction_set_pieces_aerial"),
-    "defensive_actions": ("interceptions", "tackles"),
-    "fouls_and_discipline": ("fouls", "ref_fouls"),
-    "yellow_cards": ("yellows",),
-    "red_cards": ("reds", "post_red_shots"),
-    "total_and_team_corners": ("corners", "corners_allowed"),
-    "score_state_and_penalties": (
-        "late_leading_shots",
-        "late_trailing_shots",
-        "late_level_shots",
-        "post_goal_shots",
-    ),
-    "substitutions": ("substitutions", "post_sub_shots"),
-    "player_minutes_and_contributions": ("player_xg90", "player_xa90", "starter_minutes"),
-    "squad_depth": ("continuity", "rotation"),
-    "referee": ("ref_yellows", "ref_fouls"),
-    "physical_workload": ("distance",),
-    "replacement_and_lineup_effects": ("player_xg90", "continuity"),
-    "previous_fixture_difficulty": ("previous_opponent_elo", "previous_elo_gap"),
-    "historical_match_intensity": (
-        "prior_shot_activity",
-        "prior_aerial_duels",
-        "interaction_intensity_rest",
-    ),
-    "cumulative_player_workload": (
-        "played_minutes7",
-        "played_minutes14",
-        "played_minutes30",
-        "matches7",
-        "matches14",
-        "matches30",
-        "interaction_workload_rotation",
-    ),
-    "extra_time_workload": ("extra_time_minutes",),
-    "next_fixture_difficulty": (
-        "next_opponent_elo",
-        "next_elo_gap",
-        "interaction_upcoming_rotation",
-    ),
-    "next_fixture_importance": ("next_rank_margin", "next_rest_hours"),
-    "future_fixture_congestion": ("upcoming_matches7", "upcoming_higher_rated"),
-    "cross_competition_schedule": ("past_cross_competition7", "cross_competition_next"),
-    "qualification_and_relegation": (
-        "points_max",
-        "qualification_margin",
-        "championship_margin",
-        "qualification_swing",
-        "relegation_swing",
-        "interaction_incentive_shots",
-        "interaction_incentive_fouls",
-    ),
-    "aggregate_and_goal_difference": ("aggregate_deficit", "table_goal_difference"),
-}
 OBSERVED = {
     "venue": "venue",
     "referee": "referee",
@@ -140,21 +63,6 @@ GOAL_CATEGORIES = (
 )
 PRODUCTION_INPUTS = ("venue_attack_defence", "competition_strength")
 SQUAD_GAPS = {"injuries_suspensions_and_intl_duty", "replacement_and_lineup_effects"}
-RULES = {
-    "injuries_suspensions_and_intl_duty": "Dated eligibility and full disciplinary data required.",
-    "internal_news_manager_changes": "No approved machine-readable source with issue times.",
-    "pressing_style_and_line_height": "Pressure or tracking coverage is insufficient.",
-    "weather_travel_surface_altitude": "Venue coordinates and issue-time forecasts are missing.",
-    "historical_market_comparison": "No approved and free timestamped archive.",
-    "possession_and_pressure_over_time": "The momentum series needs a validated pressure mapping.",
-    "referee": "Dated referee assignment required before applying referee history.",
-    "replacement_and_lineup_effects": "A player absence effect requires a controlled comparison.",
-    "travel_workload": "No verified venue coordinates and itinerary observations.",
-    "qualification_and_relegation": "Certainty requires verified rules and complete fixtures.",
-    "aggregate_and_goal_difference": "Requires a linked prior leg or a complete points table.",
-    "next_fixture_difficulty": "Requires a confirmed kickoff and pre-cutoff opponent rating.",
-    "next_fixture_importance": "Requires a known next kickoff and complete standings.",
-}
 
 
 class FactorReview(Contract):
@@ -178,6 +86,10 @@ class CategoryReview(Contract):
     reference_mean: float | None = None
     dispersion: float = 0.0
     validation: Literal["research_preview", "production_baseline", "abstention"] = "abstention"
+    thresholds_at_least: dict[str, float] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+    )
 
 
 class FixtureReview(Contract):
@@ -188,6 +100,10 @@ class FixtureReview(Contract):
     joint_goals: dict[str, list[float]] = {}
     reconciled_means: dict[str, float] = Field(
         default_factory=dict, exclude_if=lambda value: not value
+    )
+    period_probabilities: dict[str, dict[str, list[float]]] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
     )
 
 
@@ -215,20 +131,24 @@ def assess(
     research: ResearchModels | None,
     kickoff: datetime | None,
 ) -> FixtureReview:
+    from agentcore.domains.football.daily.advanced import tail_probability
+
     facts = {
         finding.factor: finding
         for finding in findings
         if finding.status == "verified" and finding.source
     }
     measured = vector.inputs()
+    adaptive = vector.version == ADAPTIVE_FEATURE_VERSION
+    discovered = research.discovered_factors if adaptive and research else ()
     keys = {
         name: tuple(key for key in measured if key.rsplit(".", 1)[-1] in metrics)
-        for name, metrics in FEATURE_KEYS.items()
+        for name, metrics in factor_columns(adaptive, discovered).items()
     }
     scenarios = any(vector.scenarios)
     factors = {}
     category_types = {}
-    for name, source, _, _, description, categories in FACTORS:
+    for name, source, _, _, description, categories in factor_entries(discovered):
         reference = facts.get(OBSERVED.get(name, ""))
         available = keys.get(name, ())
         state: State = "missing_under_investigation"
@@ -274,6 +194,11 @@ def assess(
             not in {"home_shots", "away_shots", "home_shots_on_target", "away_shots_on_target"}
         }
     )
+    if adaptive:
+        count_targets = {
+            **count_targets,
+            **{target: "halves" for pair in HALF_MODELS.values() for target in pair},
+        }
     for category in dict.fromkeys((*GOAL_CATEGORIES, *count_targets, "player_performance")):
         fit = (
             research.models.get(category)
@@ -295,7 +220,9 @@ def assess(
                 ref = bases.get(feature.competition, bases["*"])
             model = fit.predict(measured, feature.competition, ref)
             for name, fact in factors.items():
-                if states[name] != "not_applicable" and set(fit.names) & set(fact.feature_keys):
+                if (adaptive or states[name] != "not_applicable") and set(fit.names) & set(
+                    fact.feature_keys
+                ):
                     states[name] = "experimental"
         production = probabilities and category in GOAL_CATEGORIES
         categories_out[category] = CategoryReview(
@@ -304,7 +231,8 @@ def assess(
             experiment_features=tuple(
                 name
                 for name, weight in zip(fit.names, fit.weights, strict=True)
-                if name in measured and (research is None or research.registry is None or weight)
+                if name in measured
+                and (adaptive or research is None or research.registry is None or weight)
             )
             if fit
             else (),
@@ -328,6 +256,12 @@ def assess(
             else "production_baseline"
             if production
             else "abstention",
+            thresholds_at_least={
+                str(level): tail_probability(model, fit.dispersion, level)
+                for level in research.registry.thresholds.get(category, ())
+            }
+            if adaptive and fit and research and research.registry and model is not None
+            else {},
         )
     joint = {}
     home_mean = categories_out["home_goals"].research_mean
@@ -377,6 +311,13 @@ def assess(
         coherent["corners"] = total
         coherent["home_corners"] = total * home_corners / (home_corners + away_corners)
         coherent["away_corners"] = total - coherent["home_corners"]
+    periods = {}
+    if adaptive:
+        for period, (home_key, away_key) in HALF_MODELS.items():
+            h = categories_out[home_key].research_mean
+            a = categories_out[away_key].research_mean
+            if h is not None and a is not None:
+                periods[period] = goal_categories(grid(min(4.5, h), min(4.5, a)))
     return FixtureReview(
         vector=vector,
         factors=factors,
@@ -384,6 +325,7 @@ def assess(
         dataset=research.dataset if research else None,
         joint_goals=joint,
         reconciled_means=coherent,
+        period_probabilities=periods,
     )
 
 
@@ -423,6 +365,7 @@ def compare_fixture(
             status="approved" if approved else "shadow" if shadow else "research",
             artifact_record=f"factor-challenger:{research.dataset}",
             rho=research.rho,
+            validated_count_calibration=research.version == ADAPTIVE_MODEL_VERSION,
             inputs={name: item.experiment_features for name, item in categories.items()},
             missing={name: item.experiment_missing_indicators for name, item in categories.items()},
         )

@@ -193,12 +193,13 @@ def test_daily_reserve_protects_research_inside_existing_hard_cap(settings, serv
 
 def test_verified_cloud_capacity_above_old_default_and_after_reset(settings, service):
     router = ModelRouter(settings, service.sessions, catalog(), ProviderRegistry())
+    owner = uuid4()
+    # The quota observation is model-scoped and may survive a previous local test run.
     model = (
         catalog()
         .for_agent("master")[0]
-        .model_copy(update={"provider": "groq", "model": "openai/gpt-oss-20b"})
+        .model_copy(update={"provider": "groq", "model": f"quota-test-{owner.hex}"})
     )
-    owner = uuid4()
     for _ in range(13):
         router._reserve(owner, request(), model, False, background=True)
     now = datetime.now(UTC)

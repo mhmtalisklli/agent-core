@@ -308,8 +308,11 @@ async def advanced(
     request: DailyInput,
 ) -> DailyReport:
     context.require("football:experiment")
-    from agentcore.domains.football.daily.research_queue import drain, enqueue
-    from agentcore.domains.football.research.challenger import study
+    from agentcore.domains.football.daily.outcomes import ingest_recent_outcomes, record_settlements
+    from agentcore.domains.football.daily.research_queue import drain, enqueue, enqueue_discovery
+    from agentcore.domains.football.research.adaptive_study import adaptive_study, artifact
+    from agentcore.domains.football.research.challenger import EVENT_MODEL_VERSION, study
+    from agentcore.domains.football.research.factor_discovery import discover
 
     if request.research_only:
         with football.repository.sessions() as db:
@@ -320,8 +323,41 @@ async def advanced(
             lines=[f"Tamamlanan inceleme {result.get('completed', 0)}."],
         )
     cutoff = datetime.now(UTC)
+    if request.adaptive_only:
+
+        def update() -> tuple[Payload, Payload]:
+            ingest_recent_outcomes(football, cutoff)
+            record_settlements(football, datetime.now(UTC))
+            current = datetime.now(UTC)
+            groups = football.research.rows(Request(), current)
+            model = adaptive_study(football, groups, current)
+            discoveries = discover(football, groups, datetime.now(UTC)) if model else {}
+            if discoveries.get("registered"):
+                active = adaptive_study(football, groups, datetime.now(UTC))
+                model = active or model
+            return model, discoveries
+
+        model, discoveries = await to_thread(update)
+        if model:
+            with football.repository.sessions.begin() as db:
+                now = datetime.now(UTC)
+                enqueue(db, model, now)
+                enqueue_discovery(db, discoveries, now)
+        return DailyReport(
+            title="Tam faktörlü araştırma hazırlığı",
+            lines=[
+                "Araştırma sürümü ve veri yeterliliği denetlendi."
+                if model
+                else "Kronolojik eğitim için doğrulanmış örnekler yetersiz.",
+            ],
+        )
     fixtures = football.research.rows(Request(), cutoff)
-    multifactor = await to_thread(study, football, fixtures, cutoff)
+    with football.repository.sessions() as db:
+        prior = artifact(db, cutoff, EVENT_MODEL_VERSION)
+        baseline = prior.data if prior else None
+    multifactor = (
+        baseline if baseline is not None else await to_thread(study, football, fixtures, cutoff)
+    )
     rows = sample(football)
     signature = sha256(repr(rows).encode()).hexdigest()
     key = f"advanced-count:{VERSION}:{signature}"

@@ -11,7 +11,7 @@ from statistics import mean, pvariance
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
-from pydantic import AwareDatetime
+from pydantic import AwareDatetime, Field
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
@@ -39,6 +39,7 @@ from agentcore.domains.football.research.factor_models import (
     family,
     fit,
 )
+from agentcore.domains.football.research.factor_registry import DiscoveredFactor
 from agentcore.domains.football.research.features import label
 from agentcore.domains.football.research.goal_audit import dataset_sha
 from agentcore.domains.football.research.store import ResearchRow, ResearchStore
@@ -84,12 +85,17 @@ class ResearchModels(Contract):
     registry: Registry | None = None
     data_cutoff: AwareDatetime | None = None
     rho: float = 0.0
+    feature_schema: str = FEATURE_VERSION
+    discovered_factors: tuple[DiscoveredFactor, ...] = Field(
+        default=(),
+        exclude_if=lambda value: not value,
+    )
 
     def identity(self) -> ModelIdentity:
         return ModelIdentity(
             name="multi-factor-goal-grid",
             version=self.version,
-            feature_schema=FEATURE_VERSION,
+            feature_schema=self.feature_schema,
             artifact=self.dataset,
         )
 

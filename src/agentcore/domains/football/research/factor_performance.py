@@ -46,6 +46,7 @@ def score_research(
     details = match_evidence_many(football, settled, now, fields=("stats",))
     counts: dict[str, list[tuple[int, float, float, float]]] = defaultdict(list)
     goals: dict[str, list[tuple[list[float], int]]] = defaultdict(list)
+    thresholds: dict[str, list[tuple[list[float], int]]] = defaultdict(list)
     paired: dict[str, list[tuple[list[float], list[float], int]]] = defaultdict(list)
     waiting: Counter[str] = Counter()
     for (dataset, key), row in first.items():
@@ -79,6 +80,21 @@ def score_research(
         halves = half_totals(fixture, observed)
         if halves is not None:
             truth.update(first_half_goals=halves[0], second_half_goals=halves[1])
+            assert fixture.result is not None and fixture.result.half_time is not None
+            first_home, first_away = fixture.result.half_time
+            periods = {
+                "first_half": (first_home, first_away),
+                "second_half": (observed[0] - first_home, observed[1] - first_away),
+            }
+            for period, (home, away) in periods.items():
+                truth[f"{period}_home_goals"] = home
+                truth[f"{period}_away_goals"] = away
+                for name, distribution in review.period_probabilities.get(period, {}).items():
+                    outcome = targets(home, away).get(name)
+                    if outcome is not None:
+                        goals[f"{dataset}:{row.competition}:{period}:{name}"].append(
+                            (distribution, outcome)
+                        )
         for category, decision in review.categories.items():
             if (
                 decision.research_mean is not None
@@ -93,10 +109,17 @@ def score_research(
                         decision.dispersion,
                     )
                 )
+                for level, probability in decision.thresholds_at_least.items():
+                    thresholds[f"{dataset}:{row.competition}:{category}:{level}"].append(
+                        ([1 - probability, probability], int(truth[category] >= int(level)))
+                    )
     return {
         "eligible_fixture_models": len(first),
         "unsettled_by_dataset": dict(waiting),
         "goal_scores": {key: score(rows).model_dump(mode="json") for key, rows in goals.items()},
+        "threshold_scores": {
+            key: score(rows).model_dump(mode="json") for key, rows in thresholds.items()
+        },
         "paired_goals": {
             key: {
                 "reference": score([(ref, outcome) for ref, _, outcome in rows]).model_dump(

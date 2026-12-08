@@ -70,9 +70,10 @@ from agentcore.domains.football.research.accountability import (
     assess,
     compare_fixture,
 )
+from agentcore.domains.football.research.adaptive_study import current_adaptive
 from agentcore.domains.football.research.challenger import ResearchModels, freshest
 from agentcore.domains.football.research.events import FixtureComparison, Registry
-from agentcore.domains.football.research.factor_engine import live_vectors
+from agentcore.domains.football.research.factor_engine import ADAPTIVE_FEATURE_VERSION, live_vectors
 from agentcore.domains.football.research.factor_performance import score_research
 from agentcore.domains.football.research.features import Feature, FeatureState, label
 from agentcore.domains.football.research.models import grid, rates
@@ -91,6 +92,7 @@ class DailyInput(Contract):
     day: date | None = None
     period: Literal["day", "week", "month", "cumulative"] = "day"
     research_only: bool = False
+    adaptive_only: bool = False
 
 
 class DailyMatch(Contract):
@@ -126,7 +128,7 @@ class DailyRun(Contract):
     record_key: str | None = None
     limitations: list[str] = Field(default_factory=list)
     audit: dict[str, list[str]] = Field(default_factory=dict)
-    evidence_version: Literal[1, 2, 3, 4, 5, 6, 7] = 1
+    evidence_version: Literal[1, 2, 3, 4, 5, 6, 7, 8] = 1
     preparation_required: bool = False
     event_registry: Registry | None = Field(default=None, exclude_if=lambda item: item is None)
 
@@ -555,7 +557,11 @@ class DailyResearch:
         db: Session,
         cutoff: datetime,
         candidates: dict[str, list[tuple[str, Candidate, bool]]],
+        *,
+        primary: bool = False,
     ) -> ResearchModels | None:
+        if primary:
+            return current_adaptive(db, cutoff) or freshest(db, cutoff)
         goals = [
             (active, model.dataset)
             for _, model, active in candidates.get("all", ())
@@ -601,7 +607,7 @@ class DailyResearch:
             grouped = self.research.rows(Request(), start)
             squads = squad_snapshots(db, self.football.current, start)
             counts_models = available(db, start)
-            challenger = self.research_model(db, start, counts_models)
+            challenger = self.research_model(db, start, counts_models, primary=True)
             event_registry = (challenger.registry if challenger else None) or Registry.load()
             validation = Validation(db, start, event_registry)
             rows = []
@@ -630,7 +636,12 @@ class DailyResearch:
                 fields=("detail", "lineups"),
             )
             expanded = live_vectors(
-                self.football, grouped, [m for values in upcoming.values() for m in values], start
+                self.football,
+                grouped,
+                [m for values in upcoming.values() for m in values],
+                start,
+                adaptive=bool(challenger and challenger.feature_schema == ADAPTIVE_FEATURE_VERSION),
+                discovered=challenger.discovered_factors if challenger else (),
             )
             for league, fixtures in grouped.items():
                 if not upcoming[league]:
@@ -763,7 +774,7 @@ class DailyResearch:
                 mode="prospective_test" if preview_key else "daily",
                 record_key=key,
                 limitations=limitations,
-                evidence_version=7,
+                evidence_version=8,
                 preparation_required=require_preparation,
                 event_registry=event_registry,
             )
@@ -825,7 +836,7 @@ class DailyResearch:
         with self.research.repository.sessions() as db:
             count_models = available(db, run.start)
             challenger = (
-                self.research_model(db, run.start, count_models)
+                self.research_model(db, run.start, count_models, primary=run.evidence_version >= 8)
                 if run.evidence_version >= 7
                 else freshest(db, run.start)
                 if run.evidence_version >= 3
@@ -838,7 +849,14 @@ class DailyResearch:
             source for item in run.rows if (source := evidence.get(item.fixture)) is not None
         ]
         expanded = (
-            live_vectors(self.football, groups, targets, run.start)
+            live_vectors(
+                self.football,
+                groups,
+                targets,
+                run.start,
+                adaptive=bool(challenger and challenger.feature_schema == ADAPTIVE_FEATURE_VERSION),
+                discovered=challenger.discovered_factors if challenger else (),
+            )
             if run.evidence_version >= 3
             else {}
         )

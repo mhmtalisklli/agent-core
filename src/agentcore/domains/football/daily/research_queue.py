@@ -29,6 +29,7 @@ FOCUS = (
         "total_goals",
         "venue baseline versus factor model, and possible calibration drift",
     ),
+    ("drift", "total_goals", "changes across seasons, forms and manager regimes"),
 )
 
 
@@ -76,12 +77,67 @@ def enqueue(db: Session, archive: Payload, now: datetime) -> None:
                 "ready_at": now.isoformat(),
                 "cutoff": now.isoformat(),
                 "first_provider": None,
+                "archive_record": f"factor-challenger:{signature}",
                 "fact": {
                     "categories": [category],
                     "question": question,
                     "application_gates": list[JsonValue](reasons),
                     "tests": tests,
                     "verification": "chronological holdout, league transfer and count baseline",
+                },
+            },
+            now,
+        )
+
+
+def enqueue_discovery(db: Session, discovery: Payload, now: datetime) -> None:
+    record = discovery.get("run")
+    if not isinstance(record, str):
+        return
+    tests_by_target: dict[str, Payload] = {}
+    for group in ("evaluated", "screened"):
+        candidates = discovery.get(group)
+        if not isinstance(candidates, dict):
+            continue
+        for key, candidate in candidates.items():
+            if not isinstance(candidate, dict) or not isinstance(
+                spec := candidate.get("calculation"), dict
+            ):
+                continue
+            target, _, identifier = key.partition(":")
+            tests = tests_by_target.setdefault(target, {})
+            if group != "evaluated" and (
+                candidate.get("status") != "screened_only" or len(tests) >= 5
+            ):
+                continue
+            # The public review sees our calculation design alone. Estimated thresholds,
+            # provider data, fitted weights, scores and sample rows stay local.
+            tests[f"discovery_{identifier}"] = {
+                "calculation": {name: spec.get(name) for name in ("operation", "left", "right")},
+                "measured": group == "evaluated",
+            }
+    signature = record.removeprefix("factor-discovery:")
+    for target, tests in tests_by_target.items():
+        if len(tests) < 2:
+            continue
+        ResearchStore.put(
+            db,
+            f"football-research-job:discovery:{signature}:{target}",
+            KIND,
+            {
+                "state": "pending",
+                "priority": 5,
+                "attempt": 0,
+                "scope": target,
+                "ready_at": now.isoformat(),
+                "cutoff": now.isoformat(),
+                "first_provider": None,
+                "archive_record": record,
+                "fact": {
+                    "categories": [target],
+                    "question": "Which candidate should be investigated again as new data arrives?",
+                    "tests": tests,
+                    "verification": "training residuals, distinct validation and calibration",
                 },
             },
             now,
@@ -151,6 +207,7 @@ async def drain(research: Research, owner: UUID, correlation: UUID) -> Payload:
         assert isinstance(fact, dict) and cutoff is not None
         number = int(str(data["attempt"]))
         first = data.get("first_provider")
+        archive_record = data.get("archive_record")
         case = Case(1, str(data["scope"]), (Fact(fact),))
         role: Role = "independent" if isinstance(first, str) else "validation"
         result = await study_batch(
@@ -164,6 +221,7 @@ async def drain(research: Research, owner: UUID, correlation: UUID) -> Payload:
             public=True,
             background=True,
             avoid_provider=first if isinstance(first, str) else None,
+            comparison_record=archive_record if isinstance(archive_record, str) else None,
         )
         processed += 1
         attempts = result.get("attempts")

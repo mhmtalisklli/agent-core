@@ -42,6 +42,11 @@ TOPICS = {
     "squad_depth": "squad_depth_and_workload",
     "minutes": "previous_minutes_and_participation",
     "opponent_strength": "relative_strength_and_effort",
+    "crossing_defence": "crossing_and_defence",
+    "attacking_blocks": "attacking_pressure_and_blocks",
+    "referee_discipline": "refereeing_and_discipline",
+    "manager_rotation": "manager_and_rotation",
+    "drift": "seasonal_and_form_drift",
 }
 TARGETS = (
     "result",
@@ -232,6 +237,8 @@ def diagnostic_schema(case: Case) -> Payload:
 
 
 def diagnostic(payload: Payload, case: Case) -> Analysis:
+    from agentcore.domains.football.research.adaptive_study import TARGETS as ADAPTIVE_TARGETS
+
     fact = case.facts[0].evidence
     categories = fact.get("categories")
     catalog = fact.get("tests")
@@ -246,10 +253,12 @@ def diagnostic(payload: Payload, case: Case) -> Analysis:
         or first == second
         or first not in available
         or second not in available
-        or first not in TOPICS
-        or second not in TOPICS
+        or any(
+            key not in TOPICS and not re.fullmatch(r"discovery_[a-f0-9]{20}", key)
+            for key in (first, second)
+        )
         or not isinstance(target, str)
-        or target not in TARGETS
+        or target not in {*TARGETS, *ADAPTIVE_TARGETS}
     ):
         raise ValueError(
             "A diagnostic must select two distinct experiments from the supplied catalog"
@@ -262,8 +271,8 @@ def diagnostic(payload: Payload, case: Case) -> Analysis:
                 target=target,
                 test=first,
                 alternative_test=second,
-                interpretation=f"Önerilen deney · {TOPICS[first]}",
-                alternative=f"İkinci deney · {TOPICS[second]}",
+                interpretation=f"Önerilen deney · {TOPICS.get(first, first)}",
+                alternative=f"İkinci deney · {TOPICS.get(second, second)}",
             )
         ]
     )
@@ -315,30 +324,60 @@ PURPOSE = {
 
 
 def experiment_support(
-    research: Research, cutoff: datetime, findings: Sequence[Hypothesis]
+    research: Research,
+    cutoff: datetime,
+    findings: Sequence[Hypothesis],
+    *,
+    comparison_record: str | None = None,
 ) -> Payload:
     with research.repository.sessions() as db:
-        record = db.scalar(
-            select(ResearchRow)
-            .where(ResearchRow.kind == "factor_challenger", ResearchRow.created_at <= cutoff)
-            .order_by(ResearchRow.created_at.desc())
-            .limit(1)
+        record = (
+            db.get(ResearchRow, comparison_record)
+            if comparison_record
+            else db.scalar(
+                select(ResearchRow)
+                .where(ResearchRow.kind == "factor_challenger", ResearchRow.created_at <= cutoff)
+                .order_by(ResearchRow.created_at.desc())
+                .limit(1)
+            )
         )
+        if record and (
+            record.kind not in {"factor_challenger", "factor_discovery"}
+            or record.created_at > cutoff
+        ):
+            record = None
+    if record and record.kind == "factor_discovery":
+        results: Payload = {}
+        for kind in ("screened", "evaluated"):
+            if isinstance(catalog := record.data.get(kind), dict):
+                results.update(catalog)
+        return {
+            str(item.item): {
+                "comparison_record": record.key,
+                "target": item.target,
+                "test": results.get(f"{item.target}:{item.test.removeprefix('discovery_')}"),
+                "alternative_test": results.get(
+                    f"{item.target}:{(item.alternative_test or '').removeprefix('discovery_')}"
+                ),
+            }
+            for item in findings
+        }
     metrics = record.data.get("metrics") if record else None
     counts = metrics.get("counts", {}) if isinstance(metrics, dict) else {}
     result: Payload = {}
     for item in findings:
         category = counts.get(item.target, {}) if isinstance(counts, dict) else {}
         effects = category.get("relationships", {}) if isinstance(category, dict) else {}
-        test = effects.get(TOPICS[item.test]) if isinstance(effects, dict) else None
+        topic = TOPICS.get(item.test, item.test)
+        test = effects.get(topic) if isinstance(effects, dict) else None
         proof: Payload = {
-            "test": TOPICS[item.test],
+            "test": topic,
             "target": item.target,
             "comparison_record": record.key if record else None,
             "held_out": test if isinstance(test, dict) else {"status": "unsupported"},
         }
         if item.alternative_test:
-            second = TOPICS[item.alternative_test]
+            second = TOPICS.get(item.alternative_test, item.alternative_test)
             alternative = effects.get(second) if isinstance(effects, dict) else None
             proof["alternative_test"] = second
             proof["alternative_held_out"] = (
@@ -360,6 +399,7 @@ async def study_batch(
     public: bool,
     avoid_provider: str | None = None,
     background: bool = False,
+    comparison_record: str | None = None,
 ) -> Payload:
     router = research.router
     if not router or not cases:
@@ -443,7 +483,12 @@ async def study_batch(
     }
     if output:
         result["analysis"] = output.model_dump(mode="json")
-        result["reproduction"] = experiment_support(research, cutoff, output.findings)
+        result["reproduction"] = experiment_support(
+            research,
+            cutoff,
+            output.findings,
+            comparison_record=comparison_record,
+        )
     with research.repository.sessions.begin() as db:
         research.store.put(db, key, "daily_ai_research", result, datetime.now(UTC))
     return result

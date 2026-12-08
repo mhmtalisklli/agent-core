@@ -197,7 +197,9 @@ def test_digest_pages_include_every_fixture_without_probabilities():
         )
         for i in range(72)
     ]
-    run = SimpleNamespace(rows=matches, day=AT.date(), audit={"4": ["source invalid"]})
+    run = SimpleNamespace(
+        rows=matches, day=AT.date(), evidence_version=7, audit={"4": ["source invalid"]}
+    )
     output = digest(run)
     pages = message_pages(output.splitlines())
     assert len(pages) > 1 and all(len(page) <= 3800 for page in pages)

@@ -3,6 +3,7 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from math import exp, log
+from typing import Literal
 
 import numpy as np
 from numpy.typing import NDArray
@@ -12,6 +13,7 @@ from agentcore.contracts import Contract
 from agentcore.domains.football.research.factor_engine import STAT_FAMILIES
 
 MODEL_VERSION = "multi-factor-ridge-glm-v2"
+ADAPTIVE_MODEL_VERSION = "multi-factor-adaptive-v4"
 type Array = NDArray[np.float64]
 
 GROUPS = {
@@ -92,6 +94,20 @@ class Point:
     reference: float
 
 
+class Stump(Contract):
+    column: str
+    threshold: float
+    lower: float
+    upper: float
+    absent: float
+
+    def effect(self, values: Mapping[str, float]) -> float:
+        value = values.get(self.column)
+        return (
+            self.absent if value is None else self.lower if value <= self.threshold else self.upper
+        )
+
+
 class Fitted(Contract):
     category: str
     names: tuple[str, ...]
@@ -103,21 +119,39 @@ class Fitted(Contract):
     league_offsets: dict[str, float]
     penalty: float
     dispersion: float = Field(default=0, ge=0, allow_inf_nan=False)
+    complete_features: bool = Field(default=False, exclude_if=lambda value: not value)
+    time_policy: Literal["uniform", "decay_120", "window_365"] = Field(
+        default="uniform",
+        exclude_if=lambda value: value == "uniform",
+    )
+    league_slopes: dict[str, tuple[float, ...]] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+    )
+    stumps: tuple[Stump, ...] = Field(default=(), exclude_if=lambda value: not value)
+    boost_share: float = Field(default=0, ge=0, le=1, exclude_if=lambda value: not value)
+    calibration_offset: float = Field(default=0, exclude_if=lambda value: not value)
 
     def predict(self, values: Mapping[str, float], league: str, reference: float) -> float:
-        effect = self.intercept + self.league_offsets.get(league, 0)
-        for name, center, scale, slope, missing in zip(
-            self.names,
-            self.centers,
-            self.scales,
-            self.weights,
-            self.missing,
-            strict=True,
+        effect = self.intercept + self.league_offsets.get(league, 0) + self.calibration_offset
+        deviations = self.league_slopes.get(league)
+        for index, (name, center, scale, slope, missing) in enumerate(
+            zip(
+                self.names,
+                self.centers,
+                self.scales,
+                self.weights,
+                self.missing,
+                strict=True,
+            )
         ):
             value = values.get(name)
+            if deviations:
+                slope += deviations[index]
             effect += (
                 missing if value is None else slope * max(-5, min(5, (value - center) / scale))
             )
+        effect += self.boost_share * sum(stump.effect(values) for stump in self.stumps)
         return exp(min(5, max(-5, log(reference) + effect)))
 
 
@@ -130,6 +164,8 @@ def fit(
     excluded_columns: frozenset[str] = frozenset(),
     partial_pool: bool = True,
     dispersion: float = 0.0,
+    complete_features: bool = False,
+    importance: Array | None = None,
 ) -> Fitted:
     samples = len(points)
     # Eligibility is measured on training rows. A value may be absent on later fixtures.
@@ -137,7 +173,9 @@ def fit(
         key
         for row in points
         for key in row.values
-        if applicable(key, category) and family(key) not in excluded and key not in excluded_columns
+        if (complete_features or applicable(key, category))
+        and family(key) not in excluded
+        and key not in excluded_columns
     }
     columns = []
     names = []
@@ -148,11 +186,13 @@ def fit(
         raw = np.array([row.values.get(key, np.nan) for row in points], dtype=np.float64)
         absent = np.isnan(raw)
         valid = raw[~absent]
-        if valid.size < max(20, samples // 10):
+        minimum = 16 if complete_features else max(20, samples // 10)
+        if valid.size < minimum:
             continue
         avg, scale = float(np.mean(valid)), float(np.std(valid))
-        if scale < 1e-8:
+        if scale < 1e-8 and (not complete_features or not absent.any()):
             continue
+        scale = max(scale, 1e-8)
         names.append(key)
         centers.append(avg)
         scales.append(scale)
@@ -176,6 +216,8 @@ def fit(
     target = np.array([row.target for row in points], dtype=np.float64)
     offset = np.log(np.array([row.reference for row in points], dtype=np.float64))
     regularization: Array = np.full(weights.size, penalty, dtype=np.float64)
+    observation_weights = importance if importance is not None else np.ones(samples)
+    normalizer = float(observation_weights.sum())
     regularization[0] = 1e-6
     if leagues:
         # Shared slopes and regularized per-league deviations from a pooled intercept.
@@ -191,15 +233,22 @@ def fit(
             if dispersion > 1e-8
             else mu - target * signal
         )
-        return float(np.mean(trial) + np.dot(regularization, parameters**2) / 2)
+        return float(
+            np.dot(observation_weights, trial) / normalizer
+            + np.dot(regularization, parameters**2) / 2
+        )
 
     for _ in range(22):
         prediction = np.exp(offset + matrix @ weights)
         variance_factor = 1 + dispersion * prediction
         error = (prediction - target) / variance_factor
         curvature = prediction * (1 + dispersion * target) / variance_factor**2
-        gradient = (matrix.T @ error) / samples + regularization * weights
-        hessian = (matrix.T @ (curvature[:, None] * matrix)) / samples + np.diag(regularization)
+        gradient = (
+            matrix.T @ (observation_weights * error)
+        ) / normalizer + regularization * weights
+        hessian = (
+            matrix.T @ ((observation_weights * curvature)[:, None] * matrix)
+        ) / normalizer + np.diag(regularization)
         step = np.linalg.solve(hessian, gradient)
         if float(np.max(np.abs(step))) < 1e-7:
             break
@@ -225,4 +274,5 @@ def fit(
         },
         penalty=penalty,
         dispersion=dispersion,
+        complete_features=complete_features,
     )

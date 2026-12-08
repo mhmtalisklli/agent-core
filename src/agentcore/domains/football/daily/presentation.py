@@ -6,7 +6,11 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
-from agentcore.domains.football.daily.conclusions import recorded_event
+from agentcore.domains.football.daily.conclusions import (
+    RESULT_CODES,
+    recorded_event,
+    threshold_codes,
+)
 from agentcore.domains.football.daily.scenarios import render_scenarios
 
 if TYPE_CHECKING:
@@ -130,7 +134,12 @@ def render(
             else "saat doğrulanamadı"
         )
         lines.extend(("", f"{home} – {away} · {league} · {kickoff}"))
-        p = match.probabilities
+        candidate = match.comparison.challenger if match.comparison else None
+        p = (
+            (candidate.probabilities if candidate else {})
+            if run.evidence_version >= 8
+            else match.probabilities
+        )
         if p:
             win, draw, loss = p["result"]
             expected = [
@@ -138,10 +147,16 @@ def render(
                 for key in ("home_goals", "away_goals")
             ]
             goals = "–".join(decimal(value) for value in expected)
+            heading = "Deneysel · " if run.evidence_version >= 8 else ""
             lines.append(
-                f"Ev {percent(win)} · Beraberlik {percent(draw)} · Dep. {percent(loss)}"
+                f"{heading}Ev {percent(win)} · Beraberlik {percent(draw)} · Dep. {percent(loss)}"
                 f" · Beklenen gol {goals}"
             )
+            if run.evidence_version >= 8 and match.probabilities:
+                a, b, c = match.probabilities["result"]
+                lines.append(
+                    f"Referans · Ev {percent(a)} · Beraberlik {percent(b)} · Dep. {percent(c)}"
+                )
             lines.append(context_line(match))
         else:
             reasons = {
@@ -152,6 +167,8 @@ def render(
                 "cup_regulation_unreviewed": "organizasyon aşaması için yöntem doğrulanmadı",
             }
             reason = reasons.get(match.abstention or "", "başlama bilgisi doğrulanamadı")
+            if run.evidence_version >= 8 and match.abstention is None:
+                reason = "maç öncesi çok faktörlü model kaydı yok"
             lines.append(f"Olasılık yayımlanmadı: {reason}.")
         if match.contributions:
             by_field = {
@@ -198,6 +215,15 @@ def render(
                 )
         if results:
             lines.append("Gerçek skor: " + results.get(match.fixture, "henüz doğrulanmadı"))
+    if run.evidence_version >= 8:
+        lines.extend(
+            (
+                "",
+                "İlk satırdaki olasılıklar deneysel araştırmaya aittir. "
+                "Maç sonrası bağımsız performans takibi sürüyor.",
+            )
+        )
+        return lines
     lines.extend(
         (
             "",
@@ -240,7 +266,22 @@ def digest(run: DailyRun) -> str:
         day = local.date() if local else run.day
         clock = local.strftime("%H:%M") if local else "saat belirsiz"
         finding = "Veri güvenilir bir sonuç için yeterli değil."
-        if match.fixture not in run.audit and (event := recorded_event(match)):
+        if match.fixture not in run.audit and run.evidence_version >= 8:
+            candidate = match.comparison.challenger if match.comparison else None
+            if candidate:
+                chances = candidate.probabilities["result"]
+                index = max(range(len(chances)), key=chances.__getitem__)
+                finding = f"Deneysel · {RESULT_CODES[index]} {percent(chances[index])}"
+                goal_line = candidate.probabilities.get("at_least_3_goals")
+                if goal_line and len(goal_line) == 2:
+                    side = int(goal_line[1] >= goal_line[0])
+                    goal_event = threshold_codes("MS", 3)[side]
+                    finding += f" · {goal_event} {percent(goal_line[side])}"
+                if chances[index] < 0.50:
+                    finding += " · maç sonucu belirsiz"
+            elif match.kickoff is not None:
+                finding = "Deneysel tahmin için kanıt yetersiz."
+        elif match.fixture not in run.audit and (event := recorded_event(match)):
             finding = f"{event[0]} · Model olasılığı {percent(event[1])}"
         elif match.kickoff is None:
             finding = "Başlama saati doğrulanamadı."

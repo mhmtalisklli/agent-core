@@ -200,8 +200,10 @@ notify_on_success = false
 [[schedules]]
 id = "football_advanced_readiness"
 workflow = "football_advanced_counts"
-cron = "55 8,17 * * *"
+cron = "18,48 0-6,9-23 * * *"
+input = { adaptive_only = true }
 max_duration_seconds = 300
+priority = 10
 notify_on_success = false
 
 [[schedules]]

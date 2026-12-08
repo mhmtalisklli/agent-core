@@ -131,7 +131,9 @@ class GoalForecast(Contract):
     identity: ModelIdentity
     training_cutoff: AwareDatetime
     status: Literal["reference", "research", "shadow", "approved"]
-    calibration: Literal["venue-poisson", "training-only-dixon-coles"]
+    calibration: Literal[
+        "venue-poisson", "training-only-dixon-coles", "validation-count-and-dixon-coles"
+    ]
     artifact_record: str | None
     registry: str
     definitions: dict[str, Definition]
@@ -159,13 +161,20 @@ def goal_forecast(
     rho: float = 0,
     inputs: dict[str, tuple[str, ...]] | None = None,
     missing: dict[str, tuple[str, ...]] | None = None,
+    validated_count_calibration: bool = False,
 ) -> GoalForecast:
     definitions = registry.goals()
     return GoalForecast(
         identity=identity,
         training_cutoff=training_cutoff,
         status=status,
-        calibration="venue-poisson" if status == "reference" else "training-only-dixon-coles",
+        calibration=(
+            "venue-poisson"
+            if status == "reference"
+            else "validation-count-and-dixon-coles"
+            if validated_count_calibration
+            else "training-only-dixon-coles"
+        ),
         artifact_record=artifact_record,
         registry=registry.fingerprint(),
         definitions=definitions,
