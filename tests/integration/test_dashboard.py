@@ -25,6 +25,10 @@ from agentcore.domains.football.research.features import FeatureState
 from agentcore.domains.football.research.goal_audit import loss
 from agentcore.domains.football.research.models import grid
 from agentcore.domains.football.research.store import ResearchStore
+from agentcore.domains.football.research.unified_lifecycle import PROSPECT
+from agentcore.domains.football.research.unified_model import VERSION
+from agentcore.domains.football.research.unified_study import ARTIFACT
+from agentcore.domains.football.statpal_store import preserve
 from agentcore.local.dashboard import app_for
 from agentcore.platform.schedule import Schedule
 from agentcore.platform.scheduler import Scheduler
@@ -32,6 +36,107 @@ from agentcore.platform.scheduler import Scheduler
 pytestmark = pytest.mark.postgres
 URL = "http://127.0.0.1:8000"
 CLIENT = {"X-AgentCore-Client": "dashboard"}
+
+
+def test_dashboard_shows_latest_eligible_joint_forecast_without_trial_evidence(settings, service):
+    now = datetime.now(UTC)
+    kickoff = now + timedelta(hours=3)
+    stamp = uuid4().hex[:10]
+    fixture = Fixture(
+        competition="eng_pl",
+        season="2026-27",
+        home=Team(id=f"joint-home-{stamp}", name=f"Joint home {stamp}"),
+        away=Team(id=f"joint-away-{stamp}", name="Joint away"),
+        source_date=kickoff.date(),
+        kickoff=kickoff,
+        status="scheduled",
+        source=SourceObservation(
+            provider="synthetic", source_id=stamp, url="", retrieved_at=now - timedelta(minutes=30)
+        ),
+    )
+    FootballRepository(service.sessions).ingest([fixture])
+    key, artifact = identity(fixture), uuid4().hex
+    expiry = now + timedelta(days=1)
+    with service.sessions.begin() as db:
+        preserve(
+            db,
+            artifact,
+            artifact,
+            ARTIFACT,
+            None,
+            now - timedelta(hours=1),
+            expiry,
+            {
+                "report": {
+                    "metrics": [
+                        {
+                            "arm": "joint_statpal",
+                            "target": "result",
+                            "competition": "all",
+                            "samples": 45,
+                            "log_loss": 1.02,
+                        },
+                    ]
+                }
+            },
+        )
+        for when, retain_until, start, probs in (
+            (now - timedelta(minutes=6), expiry, kickoff, [0.4, 0.3, 0.3]),
+            (now - timedelta(minutes=5), expiry, kickoff, [0.6, 0.2, 0.2]),
+            (now - timedelta(minutes=4), now - timedelta(seconds=1), kickoff, [0.8, 0.1, 0.1]),
+            (now - timedelta(minutes=3), expiry, kickoff + timedelta(hours=1), [0.2, 0.2, 0.6]),
+        ):
+            preserve(
+                db,
+                uuid4().hex,
+                artifact,
+                PROSPECT,
+                fixture.competition,
+                when,
+                retain_until,
+                {
+                    "forecast": VERSION,
+                    "fixture": key,
+                    "kickoff": start.isoformat(),
+                    "cutoff": when.isoformat(),
+                    "private_sample": "withdrawn details",
+                    "probabilities": {
+                        "joint_statpal": {"result": probs, "corners": [0.0, 0.3, 0.7]}
+                    },
+                },
+            )
+
+    engine = reader(settings)
+    try:
+        app = app_for(
+            settings.model_copy(update={"football_enabled": True}),
+            service,
+            None,
+            lambda: {"execution_ready": True},
+            ReadStore(engine),
+            Path("frontend/dist"),
+        )
+        with TestClient(app, base_url=URL, client=("127.0.0.1", 50123)) as client:
+            result = client.get(
+                "/api/control/football/fixtures", headers=CLIENT, params={"view": "all", "q": stamp}
+            )
+            assert result.status_code == 200
+            row = result.json()["items"][0]
+            assert row["id"] == key
+            assert row["unified"]["probabilities"] == [0.6, 0.2, 0.2]
+            detail = client.get(f"/api/control/football/fixtures/{key}", headers=CLIENT)
+            assert detail.status_code == 200
+            assert "withdrawn details" not in detail.text
+            actual = detail.json()["unified"]
+            assert actual["upcoming"] is True
+            measurements = actual["measurements"]
+            outcomes = {item["event"]: item for item in measurements["outputs"]}
+            assert outcomes["result"]["status"] == "shadow"
+            assert outcomes["result"]["history"]["samples"] == 45
+            assert outcomes["corners"]["expected"] == pytest.approx(1.7)
+            assert measurements["missing"]["shots"] == "category_not_recorded"
+    finally:
+        engine.dispose()
 
 
 def test_loopback_control_reuses_owner_scope_and_service_transitions(settings, service):

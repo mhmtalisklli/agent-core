@@ -19,6 +19,7 @@ from agentcore.domains.football.dashboard.forecasts import (
     goal_mean,
 )
 from agentcore.domains.football.dashboard.research_results import Measurements, ResultReader
+from agentcore.domains.football.dashboard.unified import latest as latest_unified
 from agentcore.domains.football.repositories import ObservationRow
 from agentcore.domains.football.research.features import label
 from agentcore.domains.football.research.store import ResearchRow
@@ -288,6 +289,7 @@ class Fixtures:
             "research": "researched_at",
         }.get(opts.sort, "kickoff")
         order = "ASC" if opts.direction == "asc" else "DESC"
+        now = datetime.now(UTC)
         with self.store.snapshot() as db:
             results = (
                 db.execute(
@@ -318,6 +320,21 @@ class Fixtures:
                 if opts.offset
                 else 0
             )
+            unified = (
+                latest_unified(
+                    db,
+                    {
+                        item["id"]: item["kickoff"]
+                        for item in results
+                        if item["kickoff"]
+                        and item["kickoff"] > now
+                        and item["status"] in {"scheduled", "listed"}
+                    },
+                    now,
+                )
+                if not (opts.model or opts.category)
+                else {}
+            )
         items = []
         for row in results:
             item = dict(row)
@@ -329,6 +346,8 @@ class Fixtures:
             item["result_evaluation"] = (
                 evaluate_result(row["probabilities"], (actual[0], actual[1])) if actual else None
             )
+            candidate = unified.get(row["id"])
+            item["unified"] = candidate.preview() if candidate else None
             items.append(item)
         return {
             "items": items,
@@ -379,6 +398,20 @@ class Fixtures:
             if row is None:
                 raise NotFound("Fixture not found")
             fixture = Fixture.model_validate(row.payload)
+            candidate = latest_unified(db, {key: fixture.kickoff}, now).get(key)
+            unified = (
+                {
+                    "created_at": candidate.created_at,
+                    "cutoff": candidate.cutoff,
+                    "version": candidate.version,
+                    "upcoming": fixture.kickoff is not None
+                    and fixture.kickoff > now
+                    and fixture.status in {"scheduled", "listed"},
+                    "measurements": candidate.measurements(db, now).model_dump(mode="json"),
+                }
+                if candidate
+                else None
+            )
             reports = available_reports(db, key)
             confirmed = {run.record_key: match for run, match in audited_matches(db, now, key)}
             outcome = db.scalar(
@@ -473,6 +506,7 @@ class Fixtures:
             "competition_name": self.competitions.get(fixture.competition),
             "original": original,
             "display_record": displayed["record"] if displayed else None,
+            "unified": unified,
             "snapshots": stored,
             "reported_snapshots": sorted({item.forecast for item in reports}),
             "settled": safe_json(official.model_dump(mode="json")) if official else None,

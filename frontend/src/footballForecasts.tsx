@@ -9,7 +9,7 @@ const titles: Record<string, string> = {
   total_goals: 'Toplam gol', home_goals: 'Ev sahibi golleri', away_goals: 'Deplasman golleri',
   both_score: 'İki takımın da gol atması', scoreline: 'Kesin skor dağılımı',
   corners: 'Toplam korner', yellow_cards: 'Sarı kart', red_cards: 'Kırmızı kart',
-  shots: 'Toplam şut', shots_on_target: 'Toplam isabetli şut',
+  shots: 'Toplam şut', shots_on_target: 'Toplam isabetli şut', fouls: 'Toplam faul',
 }
 
 function thresholdLevel(event: string) {
@@ -68,26 +68,32 @@ function recordedChance(value: unknown) {
 }
 
 export function FixtureForecast({ row }: { row: RecordData }) {
-  if (!row.record) return <span className="muted-text">Tahmin kaydı yok</span>
-  const values = Array.isArray(row.probabilities) ? row.probabilities : []
-  const expected = numeric(row.expected_home_goals) !== undefined && numeric(row.expected_away_goals) !== undefined
-  const counts = object(row.count_preview)
-  const highlights = [ ['corners', 'Korner'], ['yellow_cards', 'Sarı kart'], ['red_cards', 'Kırmızı kart'] ]
+  const unified = object(row.unified)
+  const experimental = Boolean(unified.researched_at)
+  const forecast = experimental ? unified : row
+  if (!row.record && !experimental) return <span className="muted-text">Tahmin kaydı yok</span>
+  const values = Array.isArray(forecast.probabilities) ? forecast.probabilities : []
+  const expected = numeric(forecast.expected_home_goals) !== undefined && numeric(forecast.expected_away_goals) !== undefined
+  const counts = object(forecast.count_preview)
+  const highlights = [
+    ['corners', 'Korner'], ['yellow_cards', 'Sarı kart'], ['red_cards', 'Kırmızı kart'],
+    ['shots', 'Şut'], ['shots_on_target', 'İsabetli şut'],
+  ]
     .filter(([key]) => numeric(counts[key]) !== undefined)
   return <div className="fixture-forecast">
     {values.length === 3 && <div className="fixture-chances" aria-label="Kayıtlı maç sonucu olasılıkları">
       {outcomes.map((name, index) => <span key={name}>{name} <b>{recordedChance(values[index])}</b></span>)}
     </div>}
-    {(expected || numeric(row.both_score) !== undefined) && <div className="fixture-forecast-summary">
-      {expected && <span>Beklenen gol <b>{num(row.expected_home_goals, 2)} – {num(row.expected_away_goals, 2)}</b></span>}
-      {numeric(row.both_score) !== undefined && <span>Karşılıklı gol <b>{recordedChance(row.both_score)}</b></span>}
+    {(expected || numeric(forecast.both_score) !== undefined) && <div className="fixture-forecast-summary">
+      {expected && <span>Beklenen gol <b>{num(forecast.expected_home_goals, 2)} – {num(forecast.expected_away_goals, 2)}</b></span>}
+      {numeric(forecast.both_score) !== undefined && <span>Karşılıklı gol <b>{recordedChance(forecast.both_score)}</b></span>}
     </div>}
-    {highlights.length > 0 && <div className="fixture-forecast-summary" aria-label="Deneysel korner ve kart ortalamaları">
+    {highlights.length > 0 && <div className="fixture-forecast-summary" aria-label="Beklenen sayılar">
       {highlights.map(([key, title]) => <span key={key}>{title} <b>{num(counts[key], 2)}</b></span>)}
     </div>}
     {!values.length && !highlights.length && <span className="fixture-finding">{missingReason(row.abstention)}</span>}
-    <div className="fixture-model"><ModelStatus value={values.length ? row.model_status : highlights.length ? 'research' : 'unavailable'} />
-      <span title={dateTime(row.researched_at, 'precise')}>{values.length ? string(row.model) : ''}</span>
+    <div className="fixture-model"><ModelStatus value={experimental ? 'research' : values.length ? row.model_status : highlights.length ? 'research' : 'unavailable'} />
+      <span title={dateTime(forecast.researched_at, 'precise')}>{experimental ? 'Birleşik model + StatPal' : values.length ? string(row.model) : ''}</span>
       {values.length === 3 && Math.max(...values) < 0.5 && <span title="Üç sonuçtan hiçbiri yüzde elliye ulaşmıyor.">Maç sonucu belirsiz</span>}</div>
   </div>
 }
@@ -230,7 +236,7 @@ function DistributionTable({ result }: { result: ResearchResult }) {
   const indices = result.probabilities.map((_, index) => index)
   const ranked = [...indices].sort((left, right) => result.probabilities[right] - result.probabilities[left])
   const chosen = result.definition.operation === 'scoreline' ? ranked.slice(0, 6)
-    : result.tail_from !== null ? ranked.slice(0, 6).sort((left, right) => left - right) : indices.slice(0, 6)
+    : result.definition.operation === 'count' ? ranked.filter(index => result.probabilities[index] > 0).slice(0, 6).sort((left, right) => left - right) : indices.slice(0, 6)
   const rest = indices.filter(index => !chosen.includes(index))
   const table = (items: number[]) => <Table rows={items} rowKey={String} columns={[
     { key: 'event', title: 'Sonuç', cell: index => binName(result, index) },

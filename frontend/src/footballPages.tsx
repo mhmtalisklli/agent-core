@@ -7,7 +7,7 @@ import { dateTime, num, scoreline, short } from './format'
 import { Badge } from './components'
 import { label } from './labels'
 import type { PageProps } from './corePages'
-import { FixtureForecast, FootballDisclosure, ForecastSections, HistoricalEvaluation, missingReason, modelName, researchName, VerdictBadge, type ResearchMeasurements } from './footballForecasts'
+import { FixtureForecast, FootballDisclosure, ForecastSections, HistoricalEvaluation, missingReason, modelName, ModelStatus, researchName, VerdictBadge, type ResearchMeasurements } from './footballForecasts'
 
 const football = '/football'
 const href = (page: string, detail: unknown) => `#${page}?detail=${encodeURIComponent(string(detail, ''))}`
@@ -61,14 +61,21 @@ function SnapshotEvidence({ record }: { record: RecordData }) {
   </div>
 }
 
-function MatchView({ data, initialForecast }: { data: RecordData; initialForecast?: string }) {
+type MatchDetails = RecordData & {
+  unified?: { created_at: string; cutoff: string; version: string; upcoming: boolean; measurements: ResearchMeasurements } | null
+}
+
+function MatchView({ data, initialForecast }: { data: MatchDetails; initialForecast?: string }) {
   const fixture = object(data.fixture), home = object(fixture.home), away = object(fixture.away)
   const snapshots = rows(data.snapshots)
-  const [current, setCurrent] = useState(initialForecast ?? '')
+  const [current, setCurrent] = useState(initialForecast ?? (data.unified?.upcoming ? 'unified' : ''))
   const original = object(data.original)
   const actual = object(data.settled)
-  const selected = snapshots.find(row => row.record === current) ?? snapshots.find(row => row.record === data.display_record)
   const reported = Array.isArray(data.reported_snapshots) ? data.reported_snapshots : []
+  const unified = current === 'unified' ? data.unified : null
+  const selected = unified ? undefined : snapshots.find(row => row.record === current) ?? snapshots.find(row => row.record === data.display_record)
+  const forecastOptions: [string, string][] = snapshots.map(row => [string(row.record), `${dateTime(row.created_at)}${row.record === original.record ? ' · İlk model tahmini' : ''}${reported.includes(row.record) ? ' · Telegram raporu' : ''}`])
+  if (data.unified) forecastOptions.unshift(['unified', `${dateTime(data.unified.created_at)} · Birleşik model + StatPal (deneysel)`])
   const measurements = useRemote<ResearchMeasurements>(selected ? endpoint(`${football}/fixtures/${encodeURIComponent(string(data.id))}/research/${encodeURIComponent(string(selected.record))}`) : undefined, 25_000)
   const measured = measurements.data?.outputs.find(output => output.event === 'result')
   const final = actual.score ?? object(fixture.result).regulation ?? fixture.result
@@ -90,11 +97,20 @@ function MatchView({ data, initialForecast }: { data: RecordData; initialForecas
       ['Sonuç doğrulama', <EvaluationStatus value={actual.forecast ? 'settled' : snapshots.length ? 'pending' : 'unavailable'} />],
       ['Sezon', string(fixture.season)], ['İlk model tahmini', dateTime(actual.forecast_at ?? original.created_at, 'precise')]]} />
     <HistoricalEvaluation data={data} original={original} />
-    {(snapshots.length > 1 || snapshots.length > 0 && !selected) && <div className="filters standalone">
-      <Select title="Gösterilen maç önü tahmini" value={selected?.record ?? ''} all={!selected ? 'Kayıt seçin' : undefined}
-        options={snapshots.map(row => [string(row.record), `${dateTime(row.created_at)}${row.record === original.record ? ' · İlk model tahmini' : ''}${reported.includes(row.record) ? ' · Telegram raporu' : ''}`])} onChange={setCurrent} />
+    {forecastOptions.length > 1 && <div className="filters standalone">
+      <Select title="Gösterilen maç önü tahmini" value={unified ? 'unified' : selected?.record ?? ''}
+        all={!unified && !selected ? 'Kayıt seçin' : undefined} options={forecastOptions} onChange={setCurrent} />
     </div>}
-    {selected ? <>
+    {unified ? <>
+      <Panel title="Birleşik model + StatPal">
+        <Facts items={[
+          ['Durum', <ModelStatus value="research" />], ['Sürüm', unified.version],
+          ['Kaydedildi', dateTime(unified.created_at, 'precise')],
+          ['Tahminde kullanılan son veri zamanı', dateTime(unified.cutoff, 'precise')],
+        ]} />
+      </Panel>
+      <ForecastSections key={unified.created_at} data={unified.measurements} observed={observed} />
+    </> : selected ? <>
       <Panel title="Kayıtlı model tahmini">
         <Facts items={[
           ['Model', measured?.version ?? modelName(object(selected.adaptive ?? selected.baseline))], ['Kaydedildi', dateTime(selected.created_at, 'precise')],
@@ -121,7 +137,7 @@ export function FootballPage({ detail, close, forecast }: PageProps & { forecast
   const remote = useRemote<Page & { competitions: RecordData }>(endpoint(`${football}/fixtures`, { ...filters.values, view: period }), 20_000)
   const categories = useRemote<RecordData[]>(endpoint(`${football}/categories`), 60_000)
   const models = useRemote<Page>(endpoint(`${football}/models`, { size: 100 }), 45_000)
-  const detailRemote = useRemote<RecordData>(detail ? endpoint(`${football}/fixtures/${encodeURIComponent(detail)}`) : undefined, 40_000)
+  const detailRemote = useRemote<MatchDetails>(detail ? endpoint(`${football}/fixtures/${encodeURIComponent(detail)}`) : undefined, 40_000)
   const columns: Column<RecordData>[] = [
     { key: 'kickoff', title: 'Başlama · TSİ', sortable: true, cell: row => <><b>{row.kickoff ? dateTime(row.kickoff, 'time') : 'Saat eksik'}</b>
       <small className="cell-sub">{dateTime(row.kickoff ?? row.source_date, 'date')}</small></> },

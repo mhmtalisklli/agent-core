@@ -1,6 +1,6 @@
 """Scheduled local trial training, prospective shadowing and independent settlement."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -92,6 +92,9 @@ def capture(
     trial: Trial,
     cutoff: datetime,
     artifact: StatPalObservationRow,
+    *,
+    fixture_ids: Collection[str] | None = None,
+    revision: bool = False,
 ) -> Payload:
     sessions = football.repository.sessions
     plain = JointModel.model_validate(artifact.payload["joint"])
@@ -101,7 +104,8 @@ def capture(
     upcoming = {
         key: item
         for key, item in all_fixtures.items()
-        if item.kickoff
+        if (fixture_ids is None or key in fixture_ids)
+        and item.kickoff
         and cutoff < item.kickoff <= cutoff + timedelta(hours=24)
         and item.status in ("scheduled", "listed")
         and item.result is None
@@ -222,7 +226,9 @@ def capture(
             "effective_evidence": effective,
         }
         payload = PAYLOAD_ADAPTER.validate_python(preview)
-        forecasts.append((effective, item, payload))
+        # An explicitly requested re-evaluation retains its own decision timestamp.
+        key = digest([effective, cutoff.isoformat()]) if revision else effective
+        forecasts.append((key, item, payload))
     now = datetime.now(UTC)
     stored = []
     with sessions.begin() as db:
