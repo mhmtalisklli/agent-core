@@ -65,6 +65,7 @@ class Trial(Contract):
     automated_access: bool = False
     local_storage: bool = False
     training: bool = False
+    training_existing_archive: bool = False
     raw_retention: Literal["unverified", "during_trial", "ongoing"] = "unverified"
     retain_derived_features: bool = False
     retain_derived_models: bool = False
@@ -87,6 +88,10 @@ class Trial(Contract):
             raise ValueError("Authorization for request charges requires a local end date")
         if self.training and not self.local_storage:
             raise ValueError("Training requires local storage rights")
+        if self.training_existing_archive and (
+            not self.training or self.raw_retention != "during_trial"
+        ):
+            raise ValueError("Existing archive training requires training rights for this trial")
         return self
 
     def end_at(self) -> datetime:

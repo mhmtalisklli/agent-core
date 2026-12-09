@@ -5,9 +5,10 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 from pydantic import JsonValue
-from sqlalchemy import select
+from sqlalchemy import case, select
 
 from agentcore.contracts import Payload
+from agentcore.domains.football.contracts import Fixture
 from agentcore.domains.football.daily.advanced import labels
 from agentcore.domains.football.pitch_bulk import match_evidence_many
 from agentcore.domains.football.repositories import identity
@@ -18,6 +19,7 @@ from agentcore.domains.football.research.temporal_counts import THRESHOLDS, VERS
 from agentcore.domains.football.statpal_access import Trial
 from agentcore.domains.football.statpal_catalog import items
 from agentcore.domains.football.statpal_evidence import MatchEvidence, comparable_totals
+from agentcore.domains.football.statpal_scope import season_year
 from agentcore.domains.football.statpal_store import StatPalObservationRow, preserve, retained
 from agentcore.providers.efficiency import digest, single_flight
 
@@ -27,6 +29,8 @@ if TYPE_CHECKING:
 ARCHIVE_REPORT = "football_temporal_archive"
 STATPAL_REPORT = "temporal_experiment"
 MIN_NEW_BATCHES = 30
+MATCHED_MODE = "matched_statpal_regulation_only"
+TRIAL_ARCHIVE_MODE = "verified_current_trial_statpal_archive"
 
 
 def targets(
@@ -101,23 +105,46 @@ def training_matches(
     )
 
 
+def verified_targets(match: MatchEvidence, fixture: Fixture, cutoff: datetime) -> dict[str, int]:
+    result = label(fixture)
+    if (
+        result is None
+        or match.regulation_score != result
+        or match.day != fixture.source_date
+        or match.competition != fixture.competition
+        or season_year(match.season) != season_year(fixture.season)
+        or match.available_at > cutoff
+    ):
+        return {}
+    half = match.half_time
+    if fixture.result and fixture.result.half_time not in (None, half):
+        half = None
+    return targets(result, half, comparable_totals(match.details))
+
+
 def licensed_experiment(football: "FootballService", trial: Trial, now: datetime) -> None:
     if not trial.training or trial.admission(now) != "ready":
         return
     sessions = football.repository.sessions
     storage = StatPalObservationRow
-    conditions = (
-        storage.scope == "stats",
-        storage.payload["training_allowed"].astext == "true",
-        retained(now),
+    mode = TRIAL_ARCHIVE_MODE if trial.training_existing_archive else MATCHED_MODE
+    eligibility = (
+        (storage.scope.in_(("stats", "fixtures")), storage.retain_until == trial.end_at())
+        if trial.training_existing_archive
+        else (storage.scope == "stats", storage.payload["training_allowed"].astext == "true")
     )
+    conditions = (*eligibility, storage.retrieved_at <= now, retained(now))
     with single_flight(sessions, digest("statpal-temporal-experiment")) as held:
         if not held:
             return
         with sessions() as db:
             latest = db.scalar(
                 select(storage)
-                .where(storage.scope == STATPAL_REPORT, retained(now))
+                .where(
+                    storage.scope == STATPAL_REPORT,
+                    storage.payload["mode"].astext == mode,
+                    retained(now),
+                )
                 .order_by(storage.retrieved_at.desc(), storage.key)
                 .limit(1)
             )
@@ -131,28 +158,37 @@ def licensed_experiment(football: "FootballService", trial: Trial, now: datetime
                 for payload, expires in db.execute(
                     select(storage.payload, storage.retain_until)
                     .where(*conditions)
-                    .order_by(storage.retrieved_at.desc(), storage.key)
+                    .order_by(
+                        case((storage.scope == "stats", 0), else_=1),
+                        storage.retrieved_at.desc(),
+                        storage.key,
+                    )
                 )
             ]
         matches, expires = training_matches(batches)
+        seasons = football.statpal_seasons
+        fixtures = {
+            key: fixture
+            for group in football.research.rows(Request(), now).values()
+            for fixture in group
+            if seasons.contains(fixture.season)
+            and seasons.first_day <= fixture.source_date < now.date()
+            and (key := identity(fixture)) in matches
+        }
         report = study(
             (
-                Count(key, match.competition, match.season, match.day, target, value)
-                for key, match in matches.items()
-                if (
-                    match.season
-                    and football.statpal_seasons.contains(match.season)
-                    and match.day < now.date()
-                    and match.regulation_score is not None
-                )
-                for target, value in targets(
-                    match.regulation_score, match.half_time, comparable_totals(match.details)
-                ).items()
+                Count(key, fixture.competition, fixture.season, fixture.source_date, target, value)
+                for key, fixture in fixtures.items()
+                for target, value in verified_targets(matches[key], fixture, now).items()
             ),
-            mode="matched_statpal_regulation_only",
+            mode=mode,
+        )
+        report["source_batches"] = len(batches)
+        report["batches_admitted_under_current_archive_grant"] = sum(
+            payload.get("training_allowed") is not True for payload, _ in batches
         )
         if not trial.retain_derived_features:
             expires = min(expires or trial.end_at(), trial.end_at())
-        key = digest([VERSION, report["dataset"], expires.isoformat() if expires else None])
+        key = digest([mode, VERSION, report["dataset"], expires.isoformat() if expires else None])
         with sessions.begin() as db:
             preserve(db, key, key, STATPAL_REPORT, None, now, expires, report)

@@ -12,9 +12,15 @@ import pytest
 from pydantic import SecretStr
 from sqlalchemy import delete, event, select
 
+from agentcore.domains.football.contracts import Fixture, MatchResult, SourceObservation, Team
 from agentcore.domains.football.daily.specialists import statpal_lineup_context
 from agentcore.domains.football.providers import ProviderFault
-from agentcore.domains.football.repositories import FootballRepository, UsageRow
+from agentcore.domains.football.repositories import (
+    FootballRepository,
+    ObservationRow,
+    UsageRow,
+    identity,
+)
 from agentcore.domains.football.research.store import ResearchRow, ResearchStore
 from agentcore.domains.football.services import FootballService
 from agentcore.domains.football.statpal_access import Response, StatPalClient, Trial, key_binding
@@ -22,6 +28,7 @@ from agentcore.domains.football.statpal_acquisition import Work, acquire, previo
 from agentcore.domains.football.statpal_catalog import Catalog, League
 from agentcore.domains.football.statpal_lifecycle import notice, status
 from agentcore.domains.football.statpal_store import StatPalObservationRow, expire, preserve
+from agentcore.domains.football.statpal_temporal import STATPAL_REPORT, licensed_experiment
 from agentcore.platform.models import PlatformEventRow
 
 pytestmark = pytest.mark.postgres
@@ -53,6 +60,113 @@ def verified(now, **changes):
         "raw_retention": "during_trial",
     }
     return Trial.model_validate(data | changes)
+
+
+@pytest.mark.usefixtures("isolated_statpal")
+def test_statpal_reuses_authorized_trial_archive_and_incorporates_new_batches(service, monkeypatch):
+    football = FootballService(
+        FootballRepository(service.sessions), Path("config/football/catalog.toml")
+    )
+    monkeypatch.setattr("agentcore.domains.football.statpal_temporal.MIN_NEW_BATCHES", 1)
+    fixtures = []
+
+    def keep(number, scope, *, when, expires, trained, score=(1, 0), available=None):
+        day = datetime(2021, 9, number, 20, tzinfo=UTC)
+        fixture = Fixture(
+            competition="eng_pl",
+            season="2021-22",
+            home=Team(id=f"statpal-trial-{number}", name=f"StatPal test home {number}"),
+            away=Team(id="statpal-trial-away", name="StatPal test away"),
+            source_date=day.date(),
+            kickoff=day,
+            status="finished",
+            result=MatchResult(home=1, away=0),
+            source=SourceObservation(
+                provider="synthetic", source_id=str(number), url="", retrieved_at=when
+            ),
+        )
+        football.repository.ingest([fixture])
+        key = identity(fixture)
+        fixtures.append(key)
+        match = {
+            "provider_match": str(number),
+            "competition": "eng_pl",
+            "season": "2021-2022",
+            "provider_stage": None,
+            "day": day.date().isoformat(),
+            "provider_clock": None,
+            "provider_status": "FT",
+            "home": fixture.home.name,
+            "away": fixture.away.name,
+            "team_ids": [None, None],
+            "regulation_score": list(score),
+            "half_time": None,
+            "source_updated_at": None,
+            "retrieved_at": when.isoformat(),
+            "available_at": (available or when).isoformat(),
+            "phase": "post_match",
+            "mapping": {"state": "matched", "canonical": key, "reason": "synthetic"},
+            "details": {},
+        }
+        with service.sessions.begin() as db:
+            preserve(
+                db,
+                key,
+                key,
+                scope,
+                "eng_pl",
+                when,
+                expires,
+                {
+                    "matches": [match],
+                    "training_allowed": trained,
+                },
+            )
+        return key
+
+    def reports():
+        with service.sessions() as db:
+            return list(
+                db.scalars(
+                    select(StatPalObservationRow)
+                    .where(StatPalObservationRow.scope == STATPAL_REPORT)
+                    .order_by(StatPalObservationRow.retrieved_at)
+                )
+            )
+
+    try:
+        # Ingestion records the actual arrival; the replay cutoff uses the same live clock.
+        instant = datetime.now(UTC) + timedelta(seconds=2)
+        with pytest.raises(ValueError, match="Existing archive training requires training rights"):
+            verified(instant, training_existing_archive=True)
+        trial = verified(instant, training=True, training_existing_archive=True)
+        before = instant - timedelta(minutes=2)
+        old = keep(1, "fixtures", when=before, expires=trial.end_at(), trained=False)
+        keep(2, "stats", when=before, expires=trial.end_at() + timedelta(days=1), trained=False)
+        keep(3, "stats", when=before, expires=trial.end_at(), trained=False, score=(2, 0))
+        keep(
+            4,
+            "stats",
+            when=before,
+            expires=trial.end_at(),
+            trained=False,
+            available=instant + timedelta(days=1),
+        )
+        licensed_experiment(football, verified(instant, training=True), instant)
+        assert reports() == []
+        licensed_experiment(football, trial, instant)
+        assert [row.payload["fixtures"] for row in reports()] == [1]
+        assert reports()[0].retain_until == trial.end_at()
+
+        later = instant + timedelta(minutes=1)
+        keep(5, "stats", when=later, expires=trial.end_at(), trained=True)
+        licensed_experiment(football, trial, later)
+        assert [row.payload["fixtures"] for row in reports()] == [1, 2]
+        with service.sessions() as db:
+            assert db.get(StatPalObservationRow, old).payload["training_allowed"] is False
+    finally:
+        with service.sessions.begin() as db:
+            db.execute(delete(ObservationRow).where(ObservationRow.identity.in_(fixtures)))
 
 
 @pytest.mark.usefixtures("isolated_statpal")

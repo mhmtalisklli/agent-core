@@ -107,3 +107,9 @@ addresses or credentials. The local CLI binds the evidence to the protected cred
 .venv/bin/python -m agentcore.local.cli football statpal record-trial /absolute/path/verified-terms.json
 .venv/bin/python -m agentcore.local.cli football statpal status
 ```
+
+Set `training_existing_archive` when the recorded training authorization explicitly includes
+observations already retained under the active trial. This opt-in requires `training` and trial-only
+raw retention. The scheduled experiment groups previous and newly acquired trial batches after
+verifying canonical regulation results. The acquisition-time permission flags remain intact.
+The opt-in leaves the acquisition deadline, quota and production promotion rules in place.
