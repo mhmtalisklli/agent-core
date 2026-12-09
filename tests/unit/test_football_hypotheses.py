@@ -1,7 +1,15 @@
 from datetime import date, timedelta
 
+import pytest
+
 from agentcore.domains.football.daily.scenarios import shot_map_xg
 from agentcore.domains.football.research.hypotheses import minute_states
+from agentcore.domains.football.research.shot_tempo import (
+    CENTERED,
+    MEAN_SHIFT,
+    UNCENTERED,
+    compare_tempo,
+)
 from agentcore.domains.football.research.validation import paired_week_interval
 
 
@@ -23,6 +31,17 @@ def test_paired_interval_needs_independent_calendar_blocks():
     assert paired_week_interval([(today, -0.1)] * 100) is None
     result = paired_week_interval([(today + timedelta(weeks=i), -0.1) for i in range(9)])
     assert result is not None and result[1] < 0
+
+
+def test_shot_tempo_holds_the_mean_fixed_in_both_dispersion_comparisons():
+    training = [7, 16, 24, 38, 45] * 10
+    measured, centered, uncentered = compare_tempo(24.0, training, [18, 23, 35], 25)
+    assert centered > 0 and uncentered > 0
+    assert measured[CENTERED][0] == pytest.approx([6, 1, -11])
+    assert measured[UNCENTERED][0] == pytest.approx(measured[MEAN_SHIFT][0])
+    assert measured[UNCENTERED][1] != pytest.approx(measured[MEAN_SHIFT][1])
+    assert all(0 < p < 1 for p in measured[CENTERED][2])
+    assert compare_tempo(24.0, training, [70, 100, 120], 25)[1:] == (centered, uncentered)
 
 
 def test_xg_uses_native_regulation_halves_and_excludes_extra_time():

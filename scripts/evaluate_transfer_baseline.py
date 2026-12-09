@@ -28,6 +28,7 @@ from agentcore.domains.football.daily.reasoning import (
     Fact,
     study_batch,
 )
+from agentcore.domains.football.research.store import ResearchStore
 from agentcore.local.cli import local_settings
 from agentcore.local.control import private_open, replace_private
 from agentcore.local.service import database_for, football_for
@@ -35,7 +36,7 @@ from agentcore.master.dialogue import Dialogue, ReadTool
 from agentcore.persistence.models import ModelCallRow
 from agentcore.platform.events import EventKind, record
 from agentcore.platform.specialists import model_router
-from agentcore.providers.premium_budget import TRANSFER_EXPERIMENT
+from agentcore.providers.premium_budget import CONTINUATION_EXPERIMENT, TRANSFER_EXPERIMENT
 
 
 class Example(Contract):
@@ -45,7 +46,10 @@ class Example(Contract):
     target: str | None = None
     text: str
     candidates: list[str] = Field(min_length=2)
-    expected: list[str] = Field(min_length=1)
+    expected: list[str]
+    expected_control: str | None = None
+    expected_pair: bool = True
+    unmeasured: list[str] = Field(default_factory=list)
 
 
 class Outcome(Contract):
@@ -60,6 +64,9 @@ class Outcome(Contract):
     input_tokens: int
     output_tokens: int
     observed_failures: list[str]
+    experiment_quality: bool | None = None
+    verified_pair: bool | None = None
+    factual_response: bool | None = None
 
 
 class Measurement(Contract):
@@ -84,12 +91,14 @@ TOOLS = {
 }
 
 
-def baseline_for(corpus: str, samples: list[Example], compare: bool) -> Measurement | None:
+def baseline_for(
+    corpus: str, samples: list[Example], compare: bool, path: Path = BASELINE
+) -> Measurement | None:
     if not compare:
-        if BASELINE.exists():
+        if path.exists():
             raise RuntimeError("A baseline is already frozen. Use --compare after the change.")
         return None
-    with private_open(BASELINE, os.O_RDONLY, "rb") as stream:
+    with private_open(path, os.O_RDONLY, "rb") as stream:
         baseline = Measurement.model_validate_json(stream.read(120_000))
     if baseline.summary.get("corpus_sha256") != corpus or [
         (row.id, row.dimension) for row in baseline.outcomes
@@ -98,11 +107,17 @@ def baseline_for(corpus: str, samples: list[Example], compare: bool) -> Measurem
     return baseline
 
 
-async def main(compare: bool) -> None:
-    source = Path("evaluations/task019-transfer-heldout-v1.json").read_bytes()
+async def main(compare: bool, continuation: bool = False) -> None:
+    suffix = "task019-2" if continuation else "task019"
+    baseline_path = Path(f".agentcore/{suffix}/transfer-baseline-v1.json")
+    source = Path(
+        "evaluations/task019-2-heldout-v1.json"
+        if continuation
+        else "evaluations/task019-transfer-heldout-v1.json"
+    ).read_bytes()
     frozen = sha256(source).hexdigest()
     samples = TypeAdapter(list[Example]).validate_json(source)
-    baseline = baseline_for(frozen, samples, compare)
+    baseline = baseline_for(frozen, samples, compare, baseline_path)
     phase = "comparison" if baseline else "baseline"
     production = local_settings()
     url = environ.get("AGENTCORE_TEST_DATABASE_URL")
@@ -139,11 +154,20 @@ async def main(compare: bool) -> None:
         start = monotonic()
         selected: list[str] = []
         valid = False
+        quality = paired = factual = None
         status = "no_verified_response"
         if item.kind == "tool":
+            evidence_text = {
+                name: f"Sentetik doğrulama kaydı {name} için ölçülen değer {30 + index}."
+                for index, name in enumerate(item.candidates)
+            }
             tools = {
                 name: ReadTool(
-                    TOOLS[name], Capability.STATUS, lambda call: f"Sentetik kayıt {call.tool}"
+                    TOOLS[name],
+                    Capability.STATUS,
+                    lambda call, evidence_text=evidence_text: (
+                        evidence_text[call.tool] if continuation else f"Sentetik kayıt {call.tool}"
+                    ),
                 )
                 for name in item.candidates
             }
@@ -153,33 +177,69 @@ async def main(compare: bool) -> None:
             if turn:
                 selected, valid = list(turn.calls), True
                 status = "validated"
+            if continuation and item.expected:
+                factual = bool(
+                    turn
+                    and set(turn.text.split("\n\n"))
+                    == {evidence_text[name] for name in item.expected}
+                )
         else:
             hypotheses = TOPICS | ERROR_METHODS
             evidence: Payload = {
                 "categories": [item.target],
                 "question": item.text,
                 "tests": {
-                    name: {"relationship": hypotheses[name], "measured": True}
+                    name: {
+                        "relationship": hypotheses[name],
+                        "measured": name not in item.unmeasured,
+                    }
                     for name in item.candidates
                 },
             }
             cutoff = datetime.now(UTC)
+            comparison_record = f"synthetic-count-study:{correlation.hex}" if continuation else None
+            if comparison_record:
+                with router.sessions.begin() as db:
+                    ResearchStore.put(
+                        db,
+                        comparison_record,
+                        "forecast_error_experiment",
+                        {
+                            "results": {
+                                name: {"n": 18, "log_loss": 2.0}
+                                for name in item.candidates
+                                if name not in item.unmeasured
+                            },
+                        },
+                        cutoff,
+                    )
             receipt = await study_batch(
                 football.research,
                 owner,
                 correlation,
-                f"task019-{phase}:{item.id}:{correlation.hex}:0",
+                f"{suffix}-{phase}:{item.id}:{correlation.hex}:0",
                 cutoff,
                 [Case(1, item.id, (Fact(evidence),))],
                 "validation",
                 public=True,
                 background=True,
+                comparison_record=comparison_record,
             )
             status = str(receipt.get("status", "no_verified_response"))
+            compared = receipt.get("compared_findings")
+            if continuation:
+                paired = type(compared) is int and compared > 0
+                quality = False
             if isinstance(analysis := receipt.get("analysis"), dict):
                 findings = analysis.get("findings")
                 if isinstance(findings, list) and findings and isinstance(findings[0], dict):
                     selected, valid = [str(findings[0]["test"])], True
+                    if continuation:
+                        quality = (
+                            selected == item.expected
+                            and findings[0].get("alternative_test") == item.expected_control
+                            and paired == item.expected_pair
+                        )
         elapsed = round((monotonic() - start) * 1000)
         with router.sessions() as db:
             usage = list(
@@ -198,6 +258,9 @@ async def main(compare: bool) -> None:
             input_tokens=sum(row.input_tokens or 0 for row in usage),
             output_tokens=sum(row.output_tokens or 0 for row in usage),
             observed_failures=[row.outcome for row in usage if row.outcome != "validated"],
+            experiment_quality=quality,
+            verified_pair=paired,
+            factual_response=factual,
         )
         outcomes.append(outcome)
         print(item.id, valid, outcome.matched_reference, elapsed, flush=True)
@@ -224,6 +287,32 @@ async def main(compare: bool) -> None:
         },
         "cost": "0 USD",
     }
+    if continuation:
+        useful = sum(item.experiment_quality is True for item in outcomes) + sum(
+            item.factual_response is True for item in outcomes
+        )
+        summary["research_quality"] = {
+            "cases": sum(item.kind == "research" for item in samples),
+            "matched_experiment_and_evidence": sum(
+                item.experiment_quality is True for item in outcomes
+            ),
+            "verified_pairs": sum(item.verified_pair is True for item in outcomes),
+        }
+        summary["tool_quality"] = {
+            "cases": sum(item.kind == "tool" for item in samples),
+            "selection": sum(
+                row.matched_reference
+                for case, row in zip(samples, outcomes, strict=True)
+                if case.kind == "tool"
+            ),
+            "factual_cases": sum(item.factual_response is not None for item in outcomes),
+            "factual_correct": sum(item.factual_response is True for item in outcomes),
+        }
+        summary["tokens_per_verified_result"] = (
+            round(sum(item.input_tokens + item.output_tokens for item in metered) / useful, 1)
+            if useful
+            else None
+        )
     if baseline:
         pairs = list(zip(baseline.outcomes, outcomes, strict=True))
         summary["paired_selection"] = {
@@ -237,9 +326,9 @@ async def main(compare: bool) -> None:
         }
     data = Measurement(summary=summary, outcomes=outcomes).model_dump_json(indent=2).encode()
     if baseline:
-        replace_private(BASELINE.with_name(f"transfer-comparison-{owner.hex}.json"), data)
+        replace_private(baseline_path.with_name(f"transfer-comparison-{owner.hex}.json"), data)
     else:
-        with private_open(BASELINE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, "wb") as stream:
+        with private_open(baseline_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, "wb") as stream:
             stream.write(data)
     production_db = database_for(production)
     with sessionmaker(production_db).begin() as db:
@@ -249,7 +338,11 @@ async def main(compare: bool) -> None:
             EventKind.PREMIUM,
             "local-evaluation",
             datetime.now(UTC),
-            {"entry": f"transfer_{phase}", "experiment": TRANSFER_EXPERIMENT, "summary": summary},
+            {
+                "entry": f"transfer_{phase}",
+                "experiment": CONTINUATION_EXPERIMENT if continuation else TRANSFER_EXPERIMENT,
+                "summary": summary,
+            },
         )
     print(json.dumps(summary, ensure_ascii=False), flush=True)
     production_db.dispose()
@@ -259,4 +352,8 @@ async def main(compare: bool) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compare", action="store_true", help="Compare with the frozen baseline")
-    asyncio.run(main(parser.parse_args().compare))
+    parser.add_argument(
+        "--continuation", action="store_true", help="Use the independent TASK-019.2 suite"
+    )
+    options = parser.parse_args()
+    asyncio.run(main(options.compare, options.continuation))

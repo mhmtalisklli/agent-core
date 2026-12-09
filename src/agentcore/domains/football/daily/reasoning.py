@@ -22,6 +22,12 @@ from agentcore.domains.football.daily.public_review import public_source
 from agentcore.domains.football.pitch_identity import normalized_club
 from agentcore.domains.football.repositories import ObservationRow, identity
 from agentcore.domains.football.research.features import label
+from agentcore.domains.football.research.shot_tempo import (
+    CENTERED,
+    MEAN_SHIFT,
+    REFERENCE,
+    UNCENTERED,
+)
 from agentcore.domains.football.research.store import ResearchRow
 from agentcore.providers.base import ChatMessage, DataClass, ProviderError, ProviderRequest
 from agentcore.providers.efficiency import decision, digest
@@ -57,8 +63,12 @@ ERROR_METHODS = {
     "shrunk_competition_nb": "same regularized rates with count overdispersion",
     "historical_context": "test added pre-match information against a count reference",
     "red_card_zero_mixture": "test excess zero events at a comparable count mean",
+    REFERENCE: "Poisson reference selected before the test using earlier validation",
+    MEAN_SHIFT: "Poisson with the same mean increase as the shared shot-tempo mixture",
+    CENTERED: "shot-count mixture with extra dispersion and unchanged mean",
+    UNCENTERED: "shot-count mixture with both extra dispersion and a higher mean",
 }
-DIAGNOSTIC_METHOD = "paired-diagnosis-v1"
+DIAGNOSTIC_METHOD = "paired-diagnosis-v2"
 REFERENCE_METHODS = {
     "pooled_poisson": "competition_poisson",
     "competition_poisson": "pooled_poisson",
@@ -66,6 +76,10 @@ REFERENCE_METHODS = {
     "shrunk_competition_nb": "shrunk_competition_poisson",
     "historical_context": "shrunk_competition_nb",
     "red_card_zero_mixture": "shrunk_competition_poisson",
+    CENTERED: REFERENCE,
+    UNCENTERED: MEAN_SHIFT,
+    MEAN_SHIFT: REFERENCE,
+    REFERENCE: "pooled_poisson",
 }
 
 TARGETS = (
@@ -545,10 +559,11 @@ async def study_batch(
         )
         perspective = "Independently " if role == "independent" else ""
         instructions = perspective + (
-            "select one test key that directly addresses the question. Use the described test "
-            "mechanism, not its name alone. Separate label and timing problems from model fit. "
-            "Prefer a measured test when equally relevant. A deterministic comparison is added "
-            "after selection. Return an object with the single field test."
+            "select one test that isolates the mechanism asked about. Compare the same fixtures, "
+            "label definitions, exposure and as-of cutoffs. Distinguish a shifted mean from "
+            "dispersion, missing observations from zeros, and incremental inputs from model fit. "
+            "Prefer measured evidence when equally relevant. Earlier fit and later held-out "
+            "evaluation are separate. Return a JSON object with the single test key."
         )
     else:
         wire = packet

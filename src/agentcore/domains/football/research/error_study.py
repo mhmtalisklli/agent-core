@@ -36,6 +36,16 @@ from agentcore.domains.football.research.challenger import league_references, po
 from agentcore.domains.football.research.events import Registry
 from agentcore.domains.football.research.factor_engine import Example, archive_examples
 from agentcore.domains.football.research.factor_models import Point, fit
+from agentcore.domains.football.research.shot_tempo import (
+    CENTERED,
+    MEAN_SHIFT,
+    REFERENCE,
+    UNCENTERED,
+    compare_tempo,
+)
+from agentcore.domains.football.research.shot_tempo import (
+    REVISION as TEMPO_REVISION,
+)
 from agentcore.domains.football.research.store import ResearchRow, ResearchStore
 from agentcore.domains.football.research.validation import (
     adjusted_week_sign_p,
@@ -246,6 +256,17 @@ def trial(
             measurements[name].extend(batch)
             if name == comparison:
                 validation_reference.extend(batch)
+        tempo_fit: Payload = {}
+        if category == "shots":
+            tempo, centered, uncentered = compare_tempo(
+                reference_rates[comparison], targets, labels, level
+            )
+            for name, (errors, losses, probabilities) in tempo.items():
+                measurements[name].extend(
+                    zip(dates, errors, losses, probabilities, labels, strict=True)
+                )
+            measurements[REFERENCE].extend(measurements[comparison][-len(test) :])
+            tempo_fit = {"centered_sigma": centered, "uncentered_sigma": uncentered}
         included.extend(test)
         windows_saved.append(
             {
@@ -260,6 +281,7 @@ def trial(
                 "partially_pooled_mean": shrink,
                 "validation_reference": comparison,
                 "validation_reference_log_loss": validation_loss,
+                **tempo_fit,
             }
         )
     if not measurements:
@@ -297,7 +319,7 @@ def trial(
         wins = mean(val for _, val in deltas) < 0 and comparison_delta < 0
         decision = (
             "reference"
-            if name == "pooled_poisson" or reference_methods == {name}
+            if name in {"pooled_poisson", REFERENCE} or reference_methods == {name}
             else "supported"
             if len(windows_saved) == 2
             and len(seasons) >= 2
@@ -330,6 +352,27 @@ def trial(
             "validation_reference_adjusted_p": comparison_p,
             "decision": decision,
         }
+    if category == "shots":
+        for name, control in (
+            (CENTERED, REFERENCE),
+            (UNCENTERED, MEAN_SHIFT),
+            (MEAN_SHIFT, REFERENCE),
+        ):
+            candidate = results[name]
+            assert isinstance(candidate, dict)
+            differences = [
+                (value[0], value[2] - reference_row[2])
+                for value, reference_row in zip(
+                    measurements[name], measurements[control], strict=True
+                )
+            ]
+            interval = paired_week_interval(differences)
+            candidate.update(
+                decision="historical_experiment",
+                mean_control=control,
+                mean_control_log_loss_delta=mean(value for _, value in differences),
+                mean_control_interval=list[JsonValue](interval) if interval else None,
+            )
     return {
         "status": "measured",
         "same_population": True,
@@ -338,7 +381,7 @@ def trial(
         "seasons": list[JsonValue](sorted(seasons)),
         "available_by_season": dict(availability),
         "threshold": level,
-        "reference_revision": REFERENCE_REVISION,
+        "reference_revision": TEMPO_REVISION if category == "shots" else REFERENCE_REVISION,
         "validation_reference_brier": comparison_brier,
         "results": results,
     }
@@ -603,7 +646,13 @@ def process_errors(
                 ]
                 for row in rows
             ]
-            method = STUDY_REVISION if category == "joint_goals" else REFERENCE_REVISION
+            method = (
+                STUDY_REVISION
+                if category == "joint_goals"
+                else TEMPO_REVISION
+                if category == "shots"
+                else REFERENCE_REVISION
+            )
             signature = fingerprint(
                 [method, league, category, level, registry.fingerprint(), shape]
             )
