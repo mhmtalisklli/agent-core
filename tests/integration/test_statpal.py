@@ -63,6 +63,86 @@ def verified(now, **changes):
 
 
 @pytest.mark.usefixtures("isolated_statpal")
+def test_unified_shadow_keeps_first_forecast_and_records_corrected_outcome(service):
+    from agentcore.domains.football.daily.math import targets
+    from agentcore.domains.football.research.unified_lifecycle import PROSPECT, SETTLEMENT, settle
+    from agentcore.domains.football.research.unified_model import VERSION
+
+    now = datetime.now(UTC)
+    trial = verified(now, training=True, training_existing_archive=True)
+    football = FootballService(
+        FootballRepository(service.sessions), Path("config/football/catalog.toml")
+    )
+    kickoff = now - timedelta(hours=4)
+    fixture = Fixture(
+        competition="eng_pl",
+        season="2025-26",
+        home=Team(id="unified-test-home", name="Unified test home"),
+        away=Team(id="unified-test-away", name="Unified test away"),
+        source_date=kickoff.date(),
+        kickoff=kickoff,
+        status="finished",
+        result=MatchResult(home=1, away=0),
+        source=SourceObservation(
+            provider="synthetic",
+            source_id="unified-test",
+            url="",
+            retrieved_at=now - timedelta(hours=1),
+        ),
+    )
+    key = identity(fixture)
+    artifact = {
+        "forecast": VERSION,
+        "fixture": key,
+        "kickoff": kickoff.isoformat(),
+        "probabilities": {
+            "joint": {"result": [0.4, 0.4, 0.2]},
+            "joint_statpal": {"result": [0.6, 0.25, 0.15]},
+        },
+    }
+    with service.sessions.begin() as db:
+        for identifier, minutes, expiry in (
+            ("expired-shadow", 60, now - timedelta(hours=1)),
+            ("first-shadow", 30, trial.end_at()),
+            ("later-shadow", 15, trial.end_at()),
+        ):
+            preserve(
+                db,
+                identifier,
+                "test",
+                PROSPECT,
+                fixture.competition,
+                kickoff - timedelta(minutes=minutes),
+                expiry,
+                artifact,
+            )
+    assert settle(football, {fixture.competition: [fixture]}, trial, now) == {
+        "settled_or_updated": 1,
+        "fixtures_with_outcome": 1,
+    }
+    assert settle(football, {fixture.competition: [fixture]}, trial, now)["settled_or_updated"] == 0
+    corrected = fixture.model_copy(update={"result": MatchResult(home=1, away=1)})
+    assert (
+        settle(football, {fixture.competition: [corrected]}, trial, now)["settled_or_updated"] == 1
+    )
+    with service.sessions() as db:
+        original = db.scalar(
+            select(StatPalObservationRow).where(StatPalObservationRow.scope == SETTLEMENT)
+        )
+        assert original.payload["forecast"] == "first-shadow"
+        assert original.payload["observed"]["result"] == targets(1, 0)["result"]
+        revisions = list(
+            db.scalars(
+                select(StatPalObservationRow).where(
+                    StatPalObservationRow.scope == "unified_outcome_revision"
+                )
+            )
+        )
+        assert len(revisions) == 2
+        assert {row.payload["observed"]["result"] for row in revisions} == {0, 1}
+
+
+@pytest.mark.usefixtures("isolated_statpal")
 def test_statpal_reuses_authorized_trial_archive_and_incorporates_new_batches(service, monkeypatch):
     football = FootballService(
         FootballRepository(service.sessions), Path("config/football/catalog.toml")

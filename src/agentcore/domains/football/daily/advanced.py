@@ -344,6 +344,7 @@ async def advanced(
     from agentcore.domains.football.research.error_study import open_tasks, process_errors
     from agentcore.domains.football.research.factor_discovery import discover
     from agentcore.domains.football.research.factor_engine import archive_examples
+    from agentcore.domains.football.research.unified_lifecycle import cycle as unified_cycle
 
     if request.research_only:
         with football.repository.sessions() as db:
@@ -356,7 +357,7 @@ async def advanced(
     cutoff = datetime.now(UTC)
     if request.adaptive_only:
 
-        def update() -> tuple[Payload, Payload, dict[str, int]]:
+        def update() -> tuple[Payload, Payload, dict[str, int], Payload]:
             ingest_recent_outcomes(football, cutoff)
             record_settlements(football, datetime.now(UTC))
             current = datetime.now(UTC)
@@ -369,9 +370,10 @@ async def advanced(
             )
             if discoveries.get("registered"):
                 model = adaptive_study(football, groups, datetime.now(UTC), archive=archive)
-            return model, discoveries, investigations
+            unified = unified_cycle(football, groups, current, archive=archive)
+            return model, discoveries, investigations, unified
 
-        model, discoveries, investigations = await to_thread(update)
+        model, discoveries, investigations, unified = await to_thread(update)
         if model:
             with football.repository.sessions.begin() as db:
                 now = datetime.now(UTC)
@@ -386,6 +388,7 @@ async def advanced(
                 "Araştırma sürümü ve veri yeterliliği denetlendi."
                 if model
                 else "Kronolojik eğitim için doğrulanmış örnekler yetersiz.",
+                f"Birleşik deneysel öğrenme · {unified.get('state', 'pending')}.",
             ],
         )
     fixtures = football.research.rows(Request(), cutoff)
