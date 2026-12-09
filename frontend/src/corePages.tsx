@@ -355,6 +355,43 @@ function Efficiency({ data, refresh }: { data: RecordData; refresh: () => void }
       <small>Daha önce sağlayıcıya ulaşan istekler sonradan faturalandırılabilir.</small>
       {Object.entries(object(premium.rejected)).map(([key, value]) => <small key={key} className="cell-sub">{label(key)} · {num(value)}</small>)}
     </Panel>
+    {Boolean(object(premium.transfer).plan) && (() => {
+      const transfer = object(premium.transfer), plan = object(transfer.plan)
+      const tracks = object(transfer.tracks), objectives = object(transfer.objectives)
+      const baseline = object(transfer.baseline)
+      const titles: Record<string, string> = { architecture: 'Mimari ve yöntem', statistics: 'İstatistik araştırması', independent: 'Bağımsız inceleme' }
+      return <Panel title="Tek seferlik bilgi aktarımı" subtitle={transfer.authorized ? 'Yerel operatör onayı kaydedildi' : 'Hazır · Etkinleştirme onayı bekleniyor'}>
+        <Facts items={[
+          ['Plan', short(plan.plan, 16)], ['Fiyat kontrolü', dateTime(plan.verified_at, 'precise')],
+          ['Korunan rezerv', cash(transfer.protected_reserve_usd)], ['Günlük üst sınır', cash(plan.daily_usd)],
+        ]} />
+        {Boolean(transfer.baseline) && <details><summary>Dondurulan yerel ölçüm</summary>
+          <Facts items={[
+            ['Gerçek yerel istek / vaka', `${num(baseline.physical_calls)} / ${num(baseline.cases)}`],
+            ['Yapılandırılmış yanıt / beklenen seçim', `${num(baseline.valid)} / ${num(baseline.grounded_selection)}`],
+            ['Giriş / çıkış tokenı', `${num(baseline.input_tokens)} / ${num(baseline.output_tokens)}`],
+            ['Ortanca süre', `${num(baseline.median_ms)} ms`],
+          ]} />
+        </details>}
+        <Table rows={rows(plan.planned_tracks)} rowKey={(row, i) => string(row.track, String(i))} columns={[
+          { key: 'track', title: 'Çalışma', cell: row => titles[string(row.track)] },
+          { key: 'model', title: 'Model ve sağlayıcı', cell: row => <>{string(row.model)}<small className="cell-sub">{string(row.provider)} · {string(row.revision)}</small></> },
+          { key: 'token', title: 'USD / milyon giriş ve çıkış', cell: row => `${cash(row.prompt_per_million)} / ${cash(row.completion_per_million)}` },
+          { key: 'estimate', title: 'İstek tahmini / çalışma tavanı', cell: row => `${cash(row.release_plan_estimate)} / ${cash(row.track_ceiling)}` },
+          { key: 'spend', title: 'Harcanan / ayrılan', cell: row => {
+            const track = object(tracks[string(row.track)])
+            return `${cash(track.spent_usd)} / ${cash(track.reserved_usd)}`
+          } },
+          { key: 'results', title: 'Amaç ve bulgular', cell: row => {
+            const track = object(tracks[string(row.track)]), findings = rows(track.recommendations)
+            return <details><summary>{findings.length ? `${num(findings.length)} öneri · Bağımsız inceleme bekliyor` : 'Amaç'}</summary>
+              <p>{string(objectives[string(row.track)])}</p>
+              {findings.map((finding, index) => <small className="cell-sub" key={index}>{string(finding.title)} · {label(finding.status)}</small>)}
+            </details>
+          } },
+        ]} />
+      </Panel>
+    })()}
     <Panel title="Kullanım dökümü"><Select title="Grupla" value={group} options={[[ 'model', 'Model'], ['agent', 'Ajan'], ['task', 'Araştırma görevi']]} onChange={setGroup} />
       <Table rows={rows(data.groups).filter(row => row.group === group)} rowKey={rowId} columns={[
         { key: 'name', title: 'Kapsam', cell: row => <>{group === 'task' ? label(row.purpose) : label(row.name)}<small className="cell-sub">{label(row.provider)}{group === 'task' && row.name !== row.purpose ? ` · ${short(row.name, 10)}` : ''}</small></> },

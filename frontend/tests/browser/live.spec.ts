@@ -210,3 +210,24 @@ test('learning and inference budget panels display persisted evidence without ac
   })
   expect(denied.status()).toBe(401)
 })
+
+
+test('the one-time transfer shows the reviewed prices and no paid authorization', async ({ page, request }) => {
+  const headers = { 'X-AgentCore-Client': 'dashboard' }
+  const response = await request.get('/api/control/efficiency', { headers })
+  expect(response.ok()).toBeTruthy()
+  const result = await response.json()
+  test.skip(!result.premium.transfer.plan, 'The local installation has no prepared transfer plan')
+  expect(result.premium.mode).toBe('FREE_ONLY')
+  expect(result.premium.transfer.authorized).toBe(false)
+  expect(result.premium.transfer.protected_reserve_usd).toBe('4')
+  expect(result.premium.reserved_usd).toBe('0')
+  await page.goto('/#usage')
+  await page.getByRole('tab', { name: 'Yapay zekâ verimliliği ve bütçe' }).click()
+  const plan = page.getByRole('heading', { name: 'Tek seferlik bilgi aktarımı' })
+  await expect(plan).toBeVisible()
+  await expect(page.getByText('Hazır · Etkinleştirme onayı bekleniyor')).toBeVisible()
+  for (const name of ['openai/gpt-6.2-astra', 'google/gemini-4-neon', 'anthropic/claude-opus-5.5']) {
+    await expect(page.getByRole('cell', { name: new RegExp(name) })).toBeVisible()
+  }
+})
