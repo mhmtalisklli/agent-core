@@ -23,6 +23,7 @@ from agentcore.domains.football.repositories import ObservationRow, identity
 from agentcore.domains.football.research.features import label
 from agentcore.domains.football.research.store import ResearchRow
 from agentcore.providers.base import ChatMessage, DataClass, ProviderError, ProviderRequest
+from agentcore.providers.efficiency import decision, digest
 from agentcore.providers.router import RoutedAttempt
 
 if TYPE_CHECKING:
@@ -48,6 +49,15 @@ TOPICS = {
     "manager_rotation": "manager_and_rotation",
     "drift": "seasonal_and_form_drift",
 }
+ERROR_METHODS = {
+    "pooled_poisson": "pooled count reference",
+    "competition_poisson": "competition-specific counts",
+    "shrunk_competition_poisson": "partial pooling",
+    "shrunk_competition_nb": "dispersion under partial pooling",
+    "historical_context": "prematch covariate controls",
+    "red_card_zero_mixture": "rare-event zero mixture",
+}
+
 TARGETS = (
     "result",
     "total_goals",
@@ -254,7 +264,9 @@ def diagnostic(payload: Payload, case: Case) -> Analysis:
         or first not in available
         or second not in available
         or any(
-            key not in TOPICS and not re.fullmatch(r"discovery_[a-f0-9]{20}", key)
+            key not in TOPICS
+            and key not in ERROR_METHODS
+            and not re.fullmatch(r"discovery_[a-f0-9]{20}", key)
             for key in (first, second)
         )
         or not isinstance(target, str)
@@ -342,10 +354,24 @@ def experiment_support(
             )
         )
         if record and (
-            record.kind not in {"factor_challenger", "factor_discovery"}
+            record.kind
+            not in {"factor_challenger", "factor_discovery", "forecast_error_experiment"}
             or record.created_at > cutoff
         ):
             record = None
+    if record and record.kind == "forecast_error_experiment":
+        measures = record.data.get("results")
+        return {
+            str(item.item): {
+                "comparison_record": record.key,
+                "target": item.target,
+                "test": measures.get(item.test) if isinstance(measures, dict) else None,
+                "alternative_test": measures.get(item.alternative_test or "")
+                if isinstance(measures, dict)
+                else None,
+            }
+            for item in findings
+        }
     if record and record.kind == "factor_discovery":
         results: Payload = {}
         for kind in ("screened", "evaluated"):
@@ -412,22 +438,61 @@ async def study_batch(
     attempt_log: list[RoutedAttempt] = []
     output = None
     status = "completed"
-    instructions = (
-        PURPOSE[role] + " Cite supplied fact ids, one finding per item. "
-        "Both texts are short Turkish sentences starting with 'Eğer ', "
-        "containing one comma, and ending in '-abilir.' or '-ebilir.'. "
-        "Example: Eğer baskı tempo yaratırsa, savunma dengesi bozulabilir. "
-        "Scores for and against are full-time only. Cite no unknown facts. "
-        "Choose a target and a test. Test codes: " + json.dumps(TOPICS, separators=(",", ":"))
-    )
+    wire: Payload | list[Payload]
+    category = ""
     if background:
-        instructions = (
-            PURPOSE[role]
-            + " Rank two distinct experiments using the supplied category, research question, "
-            "application gates and test catalog. Prioritize a measured test that addresses the "
-            "question. Select an alternative that could challenge the interpretation. "
-            "Return only the selected test keys; the local evaluator checks the findings."
+        evidence = cases[0].facts[0].evidence
+        tests = evidence.get("tests")
+        targets = evidence.get("categories")
+        category = str(targets[0]) if isinstance(targets, list) and targets else "unknown"
+        short_tests = (
+            {
+                key: (
+                    {
+                        name: value[name]
+                        for name in ("calculation", "relationship", "measured")
+                        if name in value
+                    }
+                    if isinstance(value, dict)
+                    else value
+                )
+                for key, value in tests.items()
+            }
+            if isinstance(tests, dict)
+            else tests
         )
+        wire = {
+            name: evidence[name]
+            for name in ("categories", "question", "application_gates")
+            if evidence.get(name)
+        }
+        wire["tests"] = (
+            {
+                key: {field: item for field, item in value.items()}
+                if isinstance(value, dict)
+                else value
+                for key, value in short_tests.items()
+            }
+            if isinstance(short_tests, dict)
+            else short_tests
+        )
+        instructions = (
+            "Pick two different test keys for the question. Prefer an already measured test "
+            "for the first; pick a test that could disprove its interpretation for the second."
+            if role != "independent"
+            else "Independently pick two different tests for the question. Prioritize tests "
+            "that can disprove the interpretation."
+        )
+    else:
+        wire = packet
+        instructions = (
+            PURPOSE[role] + " One finding per item, with its supplied fact ids. "
+            "Use two Turkish conditional sentences, 'Eğer …, …-abilir.' "
+            "Pick a target and test. Scores refer to full time."
+        )
+    output_schema = diagnostic_schema(cases[0]) if background else schema()
+    content = json.dumps(wire, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    source_digest = digest([wire, output_schema])
     try:
         async with asyncio.timeout(26 if public else 31):
             output = await router.interpret(
@@ -435,14 +500,21 @@ async def study_batch(
                 ProviderRequest(
                     model="",
                     model_version="",
-                    prompt_version=f"football-study-{role}-v{'4' if background else '2'}",
+                    prompt_version=f"football-study-{role}-v6-{category}"
+                    if background
+                    else f"football-study-{role}-v3",
+                    purpose=f"football_{role}_{category}"
+                    if background
+                    else f"football_{role}_synthesis",
+                    evidence_fingerprint=source_digest if public and background else None,
+                    research_task=digest(key.rsplit(":", 1)[0]) if background else digest(key),
                     correlation_id=correlation,
                     context_limit=3800,
-                    output_limit=384 if background else 950 if public else 448,
+                    output_limit=256 if background else 950 if public else 448,
                     data_class=DataClass.PUBLIC if public else DataClass.INTERNAL,
                     public_sharing_approved=public,
                     budget_class="background_research" if background else "scheduled_research",
-                    schema_=diagnostic_schema(cases[0]) if background else schema(),
+                    schema_=output_schema,
                     messages=(
                         ChatMessage(
                             role="system",
@@ -450,7 +522,7 @@ async def study_batch(
                         ),
                         ChatMessage(
                             role="user",
-                            content=json.dumps(packet, separators=(",", ":"), ensure_ascii=False),
+                            content=content,
                         ),
                     ),
                 ),
@@ -489,6 +561,25 @@ async def study_batch(
             output.findings,
             comparison_record=comparison_record,
         )
+    reproduced = result.get("reproduction")
+    provider = next((item.provider for item in attempt_log if item.outcome == "validated"), None)
+    if provider and isinstance(reproduced, dict):
+        resolved = sum(
+            any(
+                isinstance(detail := value.get(key), dict) and detail.get("status") != "unsupported"
+                for key in ("test", "alternative_test", "held_out")
+            )
+            for value in reproduced.values()
+            if isinstance(value, dict)
+        )
+        if resolved:
+            decision(
+                research.repository.sessions,
+                "research_experiment_linked",
+                role,
+                provider=provider,
+                extra={"resolved": resolved},
+            )
     with research.repository.sessions.begin() as db:
         research.store.put(db, key, "daily_ai_research", result, datetime.now(UTC))
     return result
@@ -529,7 +620,7 @@ async def investigate_run(
                     (
                         str(a["provider"])
                         for a in attempts
-                        if isinstance(a, dict) and a.get("outcome") == "validated"
+                        if isinstance(a, dict) and a.get("outcome") in {"validated", "cache_hit"}
                     ),
                     first_provider,
                 )

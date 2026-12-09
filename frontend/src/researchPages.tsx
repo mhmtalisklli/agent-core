@@ -302,12 +302,89 @@ function CountComparison({ entries }: { entries: RecordData[] }) {
   ]} />
 }
 
+const learningLabels: Record<string, string> = {
+  own_goals: 'Kendi kalesine goller',
+  shot_definition_and_team_total: 'Şut tanımı ve takım toplamları',
+  competition_partial_pooling: 'Organizasyonun kendi ortalaması',
+  opponent_adjusted_intensity: 'Rakibe göre hücum yoğunluğu',
+  score_state_pressure_and_player_participation: 'Skor durumu, baskı ve oyuncu katılımı',
+  count_dispersion: 'Sayım dağılımındaki değişkenlik',
+  regulation_disciplinary_counts: 'Normal sürede kart sayımı',
+  referee_team_and_player_discipline: 'Hakem, takım ve oyuncu disiplini',
+  rare_event_excess_zero: 'Nadir olaylarda sıfır sıklığı',
+  discipline_tail_calibration: 'Nadir kart sonuçlarının kalibrasyonu',
+  goal_distribution_and_team_strength: 'Gol dağılımı ve takım gücü',
+  recency: 'Yakın tarihli sonuçların etkisi',
+  pregame_form: 'Maç öncesi form',
+  last_audited_research_model: 'Son denetlenmiş günlük araştırma sürümü',
+  independent_prospective_evidence_and_review_required: 'Bağımsız maç öncesi ölçüm ve inceleme bekleniyor',
+  pooled_poisson: 'Ortak Poisson',
+  historical_context: 'Tarihsel bağlam',
+  competition_poisson: 'Organizasyona özel Poisson',
+  shrunk_competition_poisson: 'Kısmen ortak Poisson',
+  shrunk_competition_nb: 'Kısmen ortak negatif binom',
+  red_card_zero_mixture: 'Sıfır ağırlıklı kırmızı kart modeli',
+  reference: 'Referans',
+  rejected: 'Testte geride kaldı',
+  supported: 'Tarihsel test destekledi',
+  uncertain: 'Belirsiz',
+}
+
+function Learning({ data }: { data: RecordData }) {
+  const windowNames: Record<string, string> = { train: 'Eğitim', selection: 'Model seçimi',
+    calibration: 'Kalibrasyon', held_out: 'Tarihsel sınama', unseen_to_parent: 'Her iki model için yeni',
+    unseen_after_legacy: 'İlk kayıtta görülmemiş', wide_archive: 'Geniş arşiv' }
+  return <div className="dashboard-stack">
+    <Panel title="Gerçek tahmin hatalarından öğrenme"><Facts items={[
+      ['İncelenen tahmin kaydı', num(data.analyses)],
+      ['İncelemesi tamamlanan görev', num(data.completed)],
+      ['İnceleme bekleyen görev', num(data.pending)],
+    ]} /></Panel>
+    <Panel title="Eğitim geçmişi ve model seçimi"><Table rows={rows(data.models)} rowKey={rowId} columns={[
+      { key: 'version', title: 'Sürüm', cell: row => <>{string(row.version)}<small className="cell-sub">{dateTime(row.at)} · {short(row.id, 24)}</small></> },
+      { key: 'state', title: 'Kullanım', cell: row => <>{row.state === 'preferred' ? 'Tercih edilen' : 'Deneysel aday'}<small className="cell-sub">{learningLabels[string(row.reason)] ?? 'İnceleme kaydı yok'}</small></> },
+      { key: 'windows', title: 'Tarih aralıkları', cell: row => <>{Object.entries(object(row.windows)).map(([key, value]) => {
+        const window = object(value)
+        return <small className="cell-sub" key={key}>{windowNames[key] ?? label(key)} · {num(window.n)} maç{window.first ? ` · ${window.first} – ${window.last}` : ''}</small>
+      })}</> },
+      { key: 'latest', title: 'Eğitime giren son maç', cell: row => dateTime(row.latest_training_match) },
+      { key: 'result', title: 'Maç sonucu log kaybı', cell: row => {
+        const results = object(row.result_comparison)
+        return <>{num(object(results.multi_factor).log_loss, 4)}<small className="cell-sub">Aynı aralıkta önceki {num(object(results.parent_adaptive).log_loss, 4)}</small></>
+      } },
+      { key: 'prospective', title: 'Maç öncesi bağımsız izleme', cell: row => {
+        const updates = object(row.prospective)
+        return `${num(updates.settled ?? 0)} sonuçlandı · ${num(updates.pending ?? 0)} bekliyor`
+      } },
+      { key: 'changes', title: 'Model değişiklikleri', cell: row => <details><summary>Katsayı değişimleri</summary>{Object.entries(object(row.changes)).map(([key, value]) => {
+        const change = object(value)
+        return <small key={key} className="cell-sub">{researchName(key)} · En büyük ortak katsayı farkı {num(change.maximum_common_coefficient_change, 4)}</small>
+      })}</details> },
+    ]} /></Panel>
+    <Panel title="Tahmin, gerçekleşen sonuç ve araştırma deneyi"><Table rows={rows(data.jobs)} rowKey={rowId} columns={[
+      { key: 'teams', title: 'Maç', cell: row => <LinkRow href={`${href('football', row.fixture)}&forecast=${encodeURIComponent(string(row.forecast))}`}>{Array.isArray(row.teams) ? row.teams.join(' – ') : 'Maç kaydı'}<small className="cell-sub">{dateTime(row.kickoff)}</small></LinkRow> },
+      { key: 'category', title: 'İncelenen olay', cell: row => researchName(string(row.category)) },
+      { key: 'measurement', title: 'Tahmin / gerçekleşen / fark', cell: row => `${num(row.expected, 2)} / ${num(row.actual)} / ${num(row.signed_error, 2)}` },
+      { key: 'status', title: 'İnceleme', cell: row => <>{row.reviewed ? (row.experiment === 'measured' ? 'Tarihsel deney ölçüldü' : 'Tarihsel etiket yetersiz') : 'Bekliyor'}{row.significant && <small className="cell-sub">Özgün tahminde belirgin sapma</small>}</> },
+      { key: 'hypotheses', title: 'Hipotez ve bulgular', cell: row => <details><summary>Ayrıntılar</summary>
+        {(Array.isArray(row.hypotheses) ? row.hypotheses : []).map(value => <small className="cell-sub" key={string(value)}>{learningLabels[string(value)] ?? label(value)}</small>)}
+        {Object.entries(object(row.history)).map(([season, count]) => <small className="cell-sub" key={season}>{season} · {num(count)} etiketli maç</small>)}
+        {Object.entries(object(row.outcomes)).filter(([,value]) => object(value).log_loss != null).map(([key,value]) => {
+          const metric = object(value)
+          return <small className="cell-sub" key={key}>{learningLabels[key] ?? label(key)} · Log kayıp {num(metric.log_loss, 3)} · {learningLabels[string(metric.decision)] ?? 'Ölçüldü'}</small>
+        })}
+      </details> },
+    ]} /></Panel>
+  </div>
+}
+
 export function PerformancePage({ initialView, initialCategory }: { initialView?: string; initialCategory?: string }) {
-  const [tab, setTab] = useState(initialView === 'categories' ? 'categories' : 'performance')
+  const [tab, setTab] = useState(initialView === 'categories' || initialView === 'learning' ? initialView : 'performance')
   const filters = useFilters('performance', { start: localDay(6), end: localDay(), category: initialCategory ?? 'result' })
   const [period, changePeriod] = useState('week')
   const ledger = useRemote<RecordData>(tab === 'performance' ? endpoint(`${football}/performance`, filters.values) : undefined, 30_000)
   const categories = useRemote<RecordData[]>(endpoint(`${football}/categories`), 60_000)
+  const learning = useRemote<RecordData>(tab === 'learning' ? endpoint(`${football}/learning`) : undefined, 35_000)
   const models = useRemote<Page>(endpoint(`${football}/models`, { size: 100 }), 60_000)
   const source = models.data?.items.find(row => row.key === filters.values.model && row.has_history)
     ?? models.data?.items.find(row => row.version === 'multi-factor-adaptive-v4' && row.has_history)
@@ -318,9 +395,9 @@ export function PerformancePage({ initialView, initialCategory }: { initialView?
     ...(Array.isArray(ledger.data?.events) ? ledger.data.events.map(item => string(item)) : [])])]
   const reports = rows(ledger.data?.reports).map(row => [string(row.id),
     `${dateTime(row.forecast_at)} · ${Array.isArray(row.fixtures) ? row.fixtures.length : '—'} maç`] as [string, string])
-  return <><PageTitle title="Performans" detail="Olay bazında geçmiş ve maç öncesi model sonuçları" actions={<Live asOf={ledger.asOf ?? categories.asOf} stale={Boolean(ledger.error ?? categories.error)} refresh={() => { ledger.refresh(); categories.refresh(); historic.refresh() }} />} />
-    <Tabs active={tab} change={setTab} name="Araştırma görünümü" items={[[ 'performance', 'Performans'], ['categories', 'Kategori araştırmaları']]} />
-    {tab === 'categories' ? <RemoteContent remote={categories}>{items => <Categories items={items} />}</RemoteContent> : <div className="dashboard-stack">
+  return <><PageTitle title="Performans" detail="Olay bazında geçmiş ve maç öncesi model sonuçları" actions={<Live asOf={tab === 'learning' ? learning.asOf : ledger.asOf ?? categories.asOf} stale={Boolean(tab === 'learning' ? learning.error : ledger.error ?? categories.error)} refresh={() => { ledger.refresh(); categories.refresh(); historic.refresh(); learning.refresh() }} />} />
+    <Tabs active={tab} change={setTab} name="Araştırma görünümü" items={[[ 'performance', 'Performans'], ['categories', 'Kategori araştırmaları'], ['learning', 'Hata incelemesi ve eğitim']]} />
+    {tab === 'learning' ? <RemoteContent remote={learning}>{data => <Learning data={data} />}</RemoteContent> : tab === 'categories' ? <RemoteContent remote={categories}>{items => <Categories items={items} />}</RemoteContent> : <div className="dashboard-stack">
       <div className="filters standalone wrap"><Select title="Telegram raporu" all="Tüm kayıtlar" value={report} options={reports} onChange={value => filters.set('report', value)} />
         <Select title="Görünüm" value={filters.values.population ?? 'fixtures'} options={[[ 'fixtures', 'Bağımsız maçlar'], ['snapshots', 'Tahmin kayıtları']]} onChange={value => filters.set('population', value)} />
         {!report && <><Select title="Dönem" value={period} options={[[ 'today', 'Bugün'], ['yesterday', 'Dün'], ['week', 'Son 7 gün'],

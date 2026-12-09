@@ -336,11 +336,14 @@ async def advanced(
         drain,
         enqueue,
         enqueue_discovery,
+        enqueue_errors,
         enqueue_feedback,
     )
     from agentcore.domains.football.research.adaptive_study import adaptive_study, artifact
     from agentcore.domains.football.research.challenger import EVENT_MODEL_VERSION, study
+    from agentcore.domains.football.research.error_study import open_tasks, process_errors
     from agentcore.domains.football.research.factor_discovery import discover
+    from agentcore.domains.football.research.factor_engine import archive_examples
 
     if request.research_only:
         with football.repository.sessions() as db:
@@ -353,27 +356,32 @@ async def advanced(
     cutoff = datetime.now(UTC)
     if request.adaptive_only:
 
-        def update() -> tuple[Payload, Payload]:
+        def update() -> tuple[Payload, Payload, dict[str, int]]:
             ingest_recent_outcomes(football, cutoff)
             record_settlements(football, datetime.now(UTC))
             current = datetime.now(UTC)
             groups = football.research.rows(Request(), current)
-            model = adaptive_study(football, groups, current)
-            discoveries = discover(football, groups, datetime.now(UTC)) if model else {}
+            archive = list(archive_examples(football, groups, current, adaptive=True))
+            investigations = process_errors(football, groups, current, archive=archive)
+            model = adaptive_study(football, groups, current, archive=archive)
+            discoveries = (
+                discover(football, groups, datetime.now(UTC), archive=archive) if model else {}
+            )
             if discoveries.get("registered"):
-                active = adaptive_study(football, groups, datetime.now(UTC))
-                model = active or model
-            return model, discoveries
+                model = adaptive_study(football, groups, datetime.now(UTC), archive=archive)
+            return model, discoveries, investigations
 
-        model, discoveries = await to_thread(update)
+        model, discoveries, investigations = await to_thread(update)
         if model:
             with football.repository.sessions.begin() as db:
                 now = datetime.now(UTC)
+                enqueue_errors(db, now)
                 enqueue(db, model, now)
                 enqueue_discovery(db, discoveries, now)
                 enqueue_feedback(db, now)
         return DailyReport(
             title="Tam faktörlü araştırma hazırlığı",
+            coverage=investigations,
             lines=[
                 "Araştırma sürümü ve veri yeterliliği denetlendi."
                 if model
@@ -382,8 +390,11 @@ async def advanced(
         )
     fixtures = football.research.rows(Request(), cutoff)
     with football.repository.sessions() as db:
+        has_errors = bool(open_tasks(db, cutoff))
         prior = artifact(db, cutoff, EVENT_MODEL_VERSION)
         baseline = prior.data if prior else None
+    if has_errors:
+        await to_thread(process_errors, football, fixtures, cutoff)
     multifactor = (
         baseline if baseline is not None else await to_thread(study, football, fixtures, cutoff)
     )

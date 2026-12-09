@@ -13,6 +13,11 @@ from sqlalchemy.orm import Session
 
 from agentcore.contracts import AgentContext, Contract, Payload, WorkflowRun
 from agentcore.domains.football.contracts import Fixture, FootballInput
+from agentcore.domains.football.daily.adaptive_shadow import (
+    AdaptiveShadow,
+    candidate_at,
+    make_shadow,
+)
 from agentcore.domains.football.daily.conclusions import (
     POLICY,
     Conclusion,
@@ -45,7 +50,7 @@ from agentcore.domains.football.daily.math import (
     valid,
 )
 from agentcore.domains.football.daily.presentation import digest, message_pages, render
-from agentcore.domains.football.daily.reasoning import Case, Fact, investigate_run, study_batch
+from agentcore.domains.football.daily.reasoning import investigate_run
 from agentcore.domains.football.daily.scenarios import (
     ScenarioReview,
     build_reviews,
@@ -113,6 +118,9 @@ class DailyMatch(Contract):
     count_forecasts: list[CountForecast] = Field(default_factory=list)
     factor_review: FixtureReview | None = None
     conclusion: Conclusion | None = None
+    adaptive_shadow: AdaptiveShadow | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     comparison: FixtureComparison | None = Field(default=None, exclude_if=lambda item: item is None)
 
 
@@ -128,7 +136,7 @@ class DailyRun(Contract):
     record_key: str | None = None
     limitations: list[str] = Field(default_factory=list)
     audit: dict[str, list[str]] = Field(default_factory=dict)
-    evidence_version: Literal[1, 2, 3, 4, 5, 6, 7, 8] = 1
+    evidence_version: Literal[1, 2, 3, 4, 5, 6, 7, 8, 9] = 1
     preparation_required: bool = False
     event_registry: Registry | None = Field(default=None, exclude_if=lambda item: item is None)
 
@@ -612,6 +620,7 @@ class DailyResearch:
             squads = squad_snapshots(db, self.football.current, start)
             counts_models = available(db, start)
             challenger = self.research_model(db, start, counts_models, primary=True)
+            rolling_candidate = candidate_at(db, start, challenger)
             event_registry = (challenger.registry if challenger else None) or Registry.load()
             validation = Validation(db, start, event_registry)
             rows = []
@@ -767,6 +776,13 @@ class DailyResearch:
                 self.conclude(match, validation, event_registry, challenger, counts_models)
                 for match in rows
             ]
+            if rolling_candidate:
+                rows = [
+                    match.model_copy(
+                        update={"adaptive_shadow": make_shadow(match, rolling_candidate)}
+                    )
+                    for match in rows
+                ]
             run = DailyRun(
                 day=day,
                 start=start,
@@ -778,7 +794,7 @@ class DailyResearch:
                 mode="prospective_test" if preview_key else "daily",
                 record_key=key,
                 limitations=limitations,
-                evidence_version=8,
+                evidence_version=9,
                 preparation_required=require_preparation,
                 event_registry=event_registry,
             )
@@ -810,7 +826,7 @@ class DailyResearch:
                 lines=["Denetlenecek günlük kayıt yok."],
             )
         run = DailyRun.model_validate(saved[0])
-        if run.evidence_version < 4 and run.record_key:
+        if run.evidence_version < 9 and run.record_key:
             with self.research.repository.sessions() as db:
                 prior = db.scalar(
                     select(ResearchRow)
@@ -848,6 +864,9 @@ class DailyResearch:
             )
             validation = (
                 Validation(db, run.start, run.event_registry) if run.evidence_version >= 5 else None
+            )
+            rolling_candidate = (
+                candidate_at(db, run.start, challenger) if run.evidence_version >= 9 else None
             )
         targets = [
             source for item in run.rows if (source := evidence.get(item.fixture)) is not None
@@ -923,6 +942,10 @@ class DailyResearch:
                     item.kickoff,
                 ):
                     flags.append("unreproducible_multi_factor_evidence")
+            if run.evidence_version >= 9 and item.adaptive_shadow != make_shadow(
+                item, rolling_candidate
+            ):
+                flags.append("unreproducible_rolling_candidate")
             if item.scenario:
                 for team in item.scenario.teams:
                     past = [
@@ -1186,44 +1209,6 @@ class DailyResearch:
                 "daily_performance",
                 payload,
                 now,
-            )
-            owner = db.scalar(select(RunRow.owner_id).where(RunRow.id == context.run_id))
-        misses = [item for item in settlements if item["actual_result"] != item["expected_result"]]
-        if self.research.router and owner and misses:
-            from hashlib import sha256
-
-            samples = misses[:3]
-            marker = sha256(
-                repr(
-                    [(item["fixture"], item["record_key"], item["goals"]) for item in samples]
-                ).encode()
-            ).hexdigest()
-            cases = [
-                Case(
-                    index,
-                    str(item["fixture"]),
-                    (
-                        Fact(
-                            {
-                                "actual_goals": item["goals"],
-                                "expected_goals": item["expected_goals"],
-                                "goal_residual": item["goal_residuals"],
-                                "half_time": item["half_time"],
-                            }
-                        ),
-                    ),
-                )
-                for index, item in enumerate(samples, 1)
-            ]
-            await study_batch(
-                self.research,
-                owner,
-                context.correlation_id,
-                f"outcome-review:{marker}",
-                now,
-                cases,
-                "outcomes",
-                public=False,
             )
         period_label = {
             "day": "Günlük",

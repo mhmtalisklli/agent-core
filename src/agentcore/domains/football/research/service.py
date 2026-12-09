@@ -5,7 +5,6 @@ from hashlib import sha256
 from math import isfinite
 from time import monotonic
 from typing import Literal
-from uuid import uuid4
 
 from pydantic import AwareDatetime, Field, model_validator
 from sqlalchemy import select, text
@@ -19,7 +18,6 @@ from agentcore.domains.football.research.evaluation import Evaluation, evaluate
 from agentcore.domains.football.research.features import Feature, FeatureState, replay
 from agentcore.domains.football.research.models import MODEL_VERSION, grid, outcome, rates
 from agentcore.domains.football.research.store import ResearchRow, ResearchStore
-from agentcore.providers.base import ChatMessage, DataClass, ProviderError, ProviderRequest
 from agentcore.providers.router import ModelRouter
 
 
@@ -430,92 +428,21 @@ class Research:
         lines = list(report.lines)
         if request.explainer:
             context.require("football:public-analysis")
-            router = self.router
-            if router is None:
-                lines.append("İzinli kamusal açıklama rotası etkin değil.")
-            else:
-                items = self.rows(Request(competition=request.competition or "eng_pl"))
-                public = next(
-                    (
-                        item
-                        for fixtures in items.values()
-                        for item in fixtures
-                        if item.source.provider == "openfootball"
-                        and item.corroboration is None
-                        and item.result
-                        and item.source.url.startswith(
-                            "https://raw.githubusercontent.com/openfootball/"
-                        )
-                    ),
-                    None,
+            items = self.rows(Request(competition=request.competition or "eng_pl"))
+            public_count = sum(
+                item.source.provider == "openfootball"
+                and item.corroboration is None
+                and item.result is not None
+                for fixtures in items.values()
+                for item in fixtures
+            )
+            if public_count:
+                lines.append(
+                    f"Açık arşivde {public_count} tamamlanmış maç var. "
+                    "Sonuçlar kaynağın kapsadığı organizasyon ve sezonlarla sınırlı."
                 )
-                if public and public.result:
-                    choice = next(
-                        (
-                            m
-                            for m in router.catalog.for_agent("football_analysis")
-                            if m.provider == request.explainer
-                        ),
-                        None,
-                    )
-                    if choice:
-                        body = ProviderRequest(
-                            model=choice.model,
-                            model_version=choice.revision,
-                            explicit_model=choice.id,
-                            correlation_id=uuid4(),
-                            data_class=DataClass.PUBLIC,
-                            public_sharing_approved=True,
-                            prompt_version="public-football-explanation-v1",
-                            schema_={
-                                "type": "object",
-                                "properties": {
-                                    "theme": {
-                                        "type": "string",
-                                        "enum": ["single_result", "coverage"],
-                                    }
-                                },
-                                "required": ["theme"],
-                                "additionalProperties": False,
-                            },
-                            messages=(
-                                ChatMessage(
-                                    role="user",
-                                    content=(
-                                        "Choose one explanation theme for this public "
-                                        "CC0 football record. "
-                                        "Use single_result for limited evidence, "
-                                        "or coverage if source coverage is the central limitation. "
-                                        f"{public.source.url} · score "
-                                        f"{public.result.home}-{public.result.away}"
-                                    ),
-                                ),
-                            ),
-                        )
-                        try:
-                            response = await router.interpret(
-                                context.run_id,
-                                body,
-                                lambda value: value,
-                                agent="football_analysis",
-                                single_attempt=True,
-                            )
-                        except ProviderError as error:
-                            lines.append(f"{request.explainer} kamusal açıklama: {error.code}.")
-                        else:
-                            themes = {
-                                "single_result": (
-                                    "Tek maç sonucu olasılık hesaplamak için yeterli değil."
-                                ),
-                                "coverage": (
-                                    "Kaynak kapsamı organizasyonlar ve sezonlar arasında değişiyor."
-                                ),
-                            }
-                            safe = themes.get(str(response.get("theme")))
-                            if safe:
-                                lines.append(
-                                    f"{request.explainer}: {safe} Kaynak: {public.source.url}"
-                                )
+            else:
+                lines.append("Bu kapsamda açık arşivden doğrulanan tamamlanmış maç yok.")
         return report.model_copy(update={"results": [], "lines": lines})
 
     def register(self, schemas: SchemaRegistry) -> dict[tuple[str, str], Agent]:

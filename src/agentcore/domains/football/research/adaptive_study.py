@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from hashlib import sha256
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import func, select, text
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from agentcore.contracts import Payload
@@ -26,7 +26,6 @@ from agentcore.domains.football.research.challenger import (
     EVENT_MODEL_VERSION,
     ResearchModels,
     league_references,
-    partition,
     points,
     train_rho,
 )
@@ -34,7 +33,6 @@ from agentcore.domains.football.research.events import REFERENCE, Registry
 from agentcore.domains.football.research.factor_discovery import validated_factors
 from agentcore.domains.football.research.factor_engine import (
     ADAPTIVE_FEATURE_VERSION,
-    FIELDS,
     Example,
     archive_examples,
 )
@@ -48,7 +46,6 @@ from agentcore.domains.football.research.factor_registry import (
     add_discovered,
     factor_entries,
 )
-from agentcore.domains.football.research.goal_audit import dataset_sha
 from agentcore.domains.football.research.inventory import FACTORS
 from agentcore.domains.football.research.store import ResearchRow, ResearchStore
 from agentcore.domains.football.research.validation import paired_week_interval
@@ -57,7 +54,7 @@ if TYPE_CHECKING:
     from agentcore.domains.football.services import FootballService
 
 TARGETS = (*TARGET_GROUP, *(key for pair in HALF_MODELS.values() for key in pair))
-PROTOCOL_REVISION = 2
+PROTOCOL_REVISION = 3
 RELATIONSHIPS = {
     "crossing_and_defence": {"interaction_crosses_clearances", "interaction_crosses_blocks"},
     "attacking_pressure_and_blocks": {"interaction_pressure_blocks"},
@@ -100,8 +97,35 @@ def artifact(db: Session, cutoff: datetime, version: str) -> ResearchRow | None:
     )
 
 
-def current_adaptive(db: Session, cutoff: datetime) -> ResearchModels | None:
+def preferred_artifact(db: Session, cutoff: datetime) -> ResearchRow | None:
+    from agentcore.domains.football.daily.service import audited_matches
+
+    decision = db.scalar(
+        select(ResearchRow)
+        .where(ResearchRow.kind == "factor_preferred", ResearchRow.created_at <= cutoff)
+        .order_by(ResearchRow.created_at.desc(), ResearchRow.key.desc())
+        .limit(1)
+    )
+    if decision and isinstance(key := decision.data.get("artifact"), str):
+        return db.get(ResearchRow, key)
+    # Bootstrap from the last audited morning forecast that owners actually relied on.
+    for run, match in reversed(list(audited_matches(db, cutoff))):
+        model = match.factor_review
+        if run.mode != "daily" or not model or not model.dataset:
+            continue
+        row = db.get(ResearchRow, f"factor-challenger:{model.dataset}")
+        if row and metrics_of(row.data).get("model_version") == ADAPTIVE_MODEL_VERSION:
+            return row
     row = artifact(db, cutoff, ADAPTIVE_MODEL_VERSION)
+    return (
+        row
+        if row and metrics_of(row.data).get("protocol_revision", 0) < PROTOCOL_REVISION
+        else None
+    )
+
+
+def current_adaptive(db: Session, cutoff: datetime) -> ResearchModels | None:
+    row = preferred_artifact(db, cutoff)
     return ResearchModels.model_validate(row.data["models"]) if row else None
 
 
@@ -119,77 +143,23 @@ def metrics_of(data: Payload) -> dict[str, Any]:
 
 def split(
     rows: list[Example],
-    legacy: dict[str, Any],
-    previous: dict[str, Any] | None,
-) -> tuple[
-    list[Example], list[Example], list[Example], list[Example], list[Example], list[Example]
-]:
-    """Freeze the legacy audit set and reserve matches unknown to earlier versions."""
-    provenance = legacy.get("event_provenance", {})
-    stored = provenance.get("population", {})
-    if not stored.get("validation", {}).get("first") or not stored.get("held_out", {}).get("first"):
-        train, validation, held = partition(rows)
-        days = sorted({row.fixture.source_date for row in validation})
-        if len(days) < 2:
-            return train, [], [], [], [], []
-        boundary = days[len(days) * 2 // 3]
-        return (
-            train,
-            [row for row in validation if row.fixture.source_date < boundary],
-            [row for row in validation if row.fixture.source_date >= boundary],
-            [],
-            held if not previous else [],
-            held if previous else [],
-        )
-    validation_start = date.fromisoformat(stored["validation"]["first"])
-    lock_start = date.fromisoformat(stored["held_out"]["first"])
-    lock_end = date.fromisoformat(stored["held_out"]["last"])
-    exposed = set(legacy.get("training_fixture_ids", ()))
-    if previous:
-        exposed.update(previous.get("exposed_fixture_ids", ()))
-    new = [
-        row
-        for row in rows
-        if row.fixture.source_date > lock_end and row.feature.fixture not in exposed
-    ]
-    train = [row for row in rows if row.fixture.source_date < validation_start]
-    validation = [row for row in rows if validation_start <= row.fixture.source_date < lock_start]
-    common = [
-        row
-        for row in rows
-        if not previous
-        and lock_start <= row.fixture.source_date <= lock_end
-        and row.feature.fixture in exposed
-    ]
-    wide = [
-        row for row in rows if not previous and lock_start <= row.fixture.source_date <= lock_end
-    ]
-    if previous and len(new) >= 60 and len({r.fixture.source_date for r in new}) >= 8:
-        dated = sorted({r.fixture.source_date for r in new})
-        val_start = dated[len(dated) * 3 // 5]
-        test_start = dated[len(dated) * 4 // 5]
-        train = [
-            row
-            for row in rows
-            if row.fixture.source_date < val_start
-            and not lock_start <= row.fixture.source_date <= lock_end
-        ]
-        validation = [row for row in rows if val_start <= row.fixture.source_date < test_start]
-        # Small validation blocks are not a basis for replacing an existing model.
-        if len(validation) < 60:
-            train = [row for row in rows if row.fixture.source_date < validation_start]
-            validation = [
-                row for row in rows if validation_start <= row.fixture.source_date < lock_start
-            ]
-        else:
-            new = [row for row in new if row.fixture.source_date >= test_start]
-    days = sorted({row.fixture.source_date for row in validation})
-    if len(days) < 2:
-        return train, validation, [], common, wide, new
-    calibration_start = days[len(days) * 2 // 3]
-    selection = [row for row in validation if row.fixture.source_date < calibration_start]
-    calibration = [row for row in validation if row.fixture.source_date >= calibration_start]
-    return train, selection, calibration, common, wide, new
+) -> tuple[list[Example], list[Example], list[Example], list[Example]]:
+    """Date groups progress from holdout into earlier roles as newer outcomes settle."""
+    days = sorted({row.fixture.source_date for row in rows})
+    if len(days) < 8:
+        return [], [], [], []
+    test_size = min(21, max(1, len(days) // 8))
+    calibration_size = min(18, max(1, len(days) // 8))
+    selection_size = min(22, max(1, len(days) // 6))
+    test = days[-test_size]
+    calibration = days[-test_size - calibration_size]
+    selection = days[-test_size - calibration_size - selection_size]
+    return (
+        [row for row in rows if row.fixture.source_date < selection],
+        [row for row in rows if selection <= row.fixture.source_date < calibration],
+        [row for row in rows if calibration <= row.fixture.source_date < test],
+        [row for row in rows if test <= row.fixture.source_date],
+    )
 
 
 def lanes(
@@ -278,12 +248,12 @@ def evaluate_target(
             as_floats(predict_many(legacy_model, passed)),
             legacy_model.dispersion,
         )
-        if parent_model and previous.version != legacy.version:
-            parent_pop = points_for_bundle(test, name, previous)
-            runs["parent_adaptive"] = (
-                as_floats(predict_many(parent_model, parent_pop)),
-                parent_model.dispersion,
-            )
+    if parent_model and previous.version != legacy.version:
+        parent_pop = points_for_bundle(test, name, previous)
+        runs["parent_adaptive"] = (
+            as_floats(predict_many(parent_model, parent_pop)),
+            parent_model.dispersion,
+        )
     scores = {
         key: distribution_scores(test_points, means, shape, levels)
         for key, (means, shape) in runs.items()
@@ -348,13 +318,11 @@ def analyze_adaptive(
 ) -> tuple[ResearchModels, dict[str, Any], dict[str, Any]]:
     legacy = ResearchModels.model_validate(legacy_data["models"])
     previous = ResearchModels.model_validate(previous_data["models"]) if previous_data else legacy
-    train, selection, calibration, common, wide, independent = split(
-        rows,
-        metrics_of(legacy_data),
-        metrics_of(previous_data) if previous_data else None,
-    )
-    # Only the initial protocol scores the reused archive. Later releases score new fixtures.
-    evaluation = (common or wide) if not previous_data else independent
+    train, selection, calibration, evaluation = split(rows)
+    previous_metrics = metrics_of(previous_data) if previous_data else {}
+    exposed = set(previous_metrics.get("exposed_fixture_ids", ()))
+    exposed.update(previous_metrics.get("training_fixture_ids", ()))
+    independent = [row for row in evaluation if row.feature.fixture not in exposed]
     models = {}
     references = {}
     counts = {}
@@ -415,13 +383,37 @@ def analyze_adaptive(
                 0.0,
             )
             half_scores[half] = goal_comparison(items, registry, by_model, half=half)
-    previous_metrics = metrics_of(previous_data) if previous_data else {}
-    exposed = set(previous_metrics.get("exposed_fixture_ids", ()))
-    exposed.update(
-        row.feature.fixture
-        for sample in (train, selection, calibration, evaluation, independent, wide)
-        for row in sample
-    )
+    splits = {
+        "train": train,
+        "selection": selection,
+        "calibration": calibration,
+        "held_out": evaluation,
+        "unseen_to_parent": independent,
+    }
+    exposed.update(row.feature.fixture for row in rows)
+    parent_ids = set(previous_metrics.get("training_fixture_ids", ()))
+    previous_coverage = previous_metrics.get("coverage", {})
+    coverage = Counter(name for row in rows for name in row.feature.measures)
+    stability = {}
+    for name, model in models.items():
+        earlier = previous.models.get(name)
+        if not earlier:
+            continue
+        old_weights = dict(zip(earlier.names, earlier.weights, strict=False))
+        new_weights = dict(zip(model.names, model.weights, strict=False))
+        shared = old_weights.keys() & new_weights.keys()
+        stability[name] = {
+            "added_columns": sorted(new_weights.keys() - old_weights.keys()),
+            "removed_columns": sorted(old_weights.keys() - new_weights.keys()),
+            "maximum_common_coefficient_change": max(
+                (abs(new_weights[key] - old_weights[key]) for key in shared),
+                default=None,
+            ),
+            "old_dispersion": earlier.dispersion,
+            "new_dispersion": model.dispersion,
+            "old_reference": previous.references.get(name, {}),
+            "new_reference": references[name],
+        }
     metrics = {
         "dataset": digest,
         "feature_version": ADAPTIVE_FEATURE_VERSION,
@@ -431,9 +423,27 @@ def analyze_adaptive(
         "protocol_revision": PROTOCOL_REVISION,
         "fixtures": len(rows),
         "competitions": dict(Counter(row.fixture.competition for row in rows)),
-        "coverage": dict(Counter(name for row in rows for name in row.feature.measures)),
-        "training_fixture_ids": sorted(row.feature.fixture for row in rows),
+        "coverage": dict(coverage),
+        "coverage_share_delta": {
+            key: round(
+                coverage[key] / max(len(rows), 1)
+                - previous_coverage.get(key, 0) / max(previous_metrics.get("fixtures", 1), 1),
+                5,
+            )
+            for key in sorted(coverage.keys() | previous_coverage.keys())
+        },
+        "training_fixture_ids": sorted(row.feature.fixture for row in train),
+        "archive_fixture_ids": sorted(row.feature.fixture for row in rows),
+        "split_fixture_ids": {
+            name: sorted(row.feature.fixture for row in items) for name, items in splits.items()
+        },
+        "new_training_matches": len({row.feature.fixture for row in train} - parent_ids),
+        "latest_training_match": max(
+            (row.fixture.kickoff.isoformat() for row in train if row.fixture.kickoff),
+            default=None,
+        ),
         "exposed_fixture_ids": sorted(exposed),
+        "parameter_stability": stability,
         "event_provenance": {
             "reference": REFERENCE.model_dump(mode="json"),
             "multi_factor": research.identity().model_dump(mode="json"),
@@ -447,17 +457,9 @@ def analyze_adaptive(
                 name: definition.model_dump(mode="json")
                 for name, definition in registry.goals().items()
             },
-            "population": {
-                "train": population(train),
-                "selection": population(selection),
-                "calibration": population(calibration),
-                "held_out": population(evaluation),
-                "unseen_after_legacy": population(independent),
-                "wide_archive": population(wide),
-            },
+            "population": {name: population(items) for name, items in splits.items()},
         },
         "joint_goals": goals(evaluation),
-        "wide_archive_goals": goals(wide) if wide else {},
         "independent_goals": goals(independent) if independent else {},
         "half_outcomes": half_scores,
         "counts": counts,
@@ -470,8 +472,12 @@ def adaptive_study(
     football: FootballService,
     fixtures: Mapping[str, list[Fixture]],
     cutoff: datetime,
+    *,
+    archive: Sequence[Example] | None = None,
 ) -> Payload:
     from agentcore.domains.football.daily.learning_feedback import latest_feedback
+    from agentcore.domains.football.daily.outcomes import official_settlements
+    from agentcore.domains.football.daily.service import audited_matches
 
     started = monotonic()
     registry = Registry.load()
@@ -494,99 +500,104 @@ def adaptive_study(
                 "metrics": {},
             }
         )
+        preferred = preferred_artifact(db, cutoff)
+        if preferred and not db.scalar(
+            select(ResearchRow.key)
+            .where(
+                ResearchRow.kind == "factor_preferred",
+                ResearchRow.created_at <= cutoff,
+            )
+            .limit(1)
+        ):
+            ResearchStore.put(
+                db,
+                f"factor-preferred:{preferred.key.removeprefix('factor-challenger:')}",
+                "factor_preferred",
+                {
+                    "artifact": preferred.key,
+                    "reason": "last_audited_research_model",
+                },
+                cutoff,
+            )
         previous = artifact(db, cutoff, ADAPTIVE_MODEL_VERSION)
         discovered = validated_factors(db, cutoff)
         discoveries = sorted(factor.column for factor in discovered)
-        scope = db.execute(
-            select(func.count(), func.max(ResearchRow.created_at)).where(
-                (ResearchRow.kind == "pitch_listing")
-                | (
-                    (ResearchRow.kind == "pitch_detail")
-                    & ResearchRow.data["field"].astext.in_(FIELDS)
-                ),
-                ResearchRow.created_at <= cutoff,
+        prospective = {match.fixture for _, match in audited_matches(db, cutoff)}
+        settled = official_settlements(db, cutoff)
+        source = (
+            archive
+            if archive is not None
+            else archive_examples(
+                football,
+                fixtures,
+                cutoff,
+                adaptive=True,
             )
-        ).one()
-        observations = sha256(dataset_sha(fixtures).encode())
-        for items in fixtures.values():
-            for item in items:
-                if item.result:
-                    observations.update(f"{item.kickoff}:{item.result.half_time}".encode())
-        canonical = observations.hexdigest()
+        )
+        examples = [
+            row
+            for row in source
+            if (row.feature.fixture not in prospective or row.feature.fixture in settled)
+        ]
+        labels = {
+            row.feature.fixture: sha256(repr(sorted(row.targets.items())).encode()).hexdigest()
+            for row in examples
+        }
         signature = registry.fingerprint()
-        manifest = f"{ADAPTIVE_MODEL_VERSION}:{PROTOCOL_REVISION}:{signature}:{canonical}"
-        if discoveries:
-            manifest += ":" + ":".join(discoveries)
-        digest = sha256(f"{manifest}:{scope}".encode()).hexdigest()
+        manifest = (
+            ADAPTIVE_MODEL_VERSION,
+            PROTOCOL_REVISION,
+            signature,
+            tuple(discoveries),
+            tuple(sorted(labels.items())),
+        )
+        digest = sha256(repr(manifest).encode()).hexdigest()
         key = f"factor-challenger:{digest}"
         if (saved := db.get(ResearchRow, key)) is not None:
             return saved.data
-        readiness_key = f"adaptive-readiness:{digest}"
-        if previous and db.get(ResearchRow, readiness_key) is not None:
-            return previous.data
-        if previous:
-            meta = metrics_of(previous.data)
-            earlier_scope = meta.get("source_scope_count", 0)
-            if (
-                meta.get("protocol_revision") == PROTOCOL_REVISION
-                and meta.get("canonical_digest") == canonical
-                and meta.get("discovery_signature", []) == discoveries
-                and scope[0] - earlier_scope < 30
-            ):
-                ResearchStore.put(
-                    db,
-                    readiness_key,
-                    "factor_readiness",
-                    {
-                        "version": ADAPTIVE_MODEL_VERSION,
-                        "ready": False,
-                        "source_rows_added": scope[0] - earlier_scope,
-                        "reason": "no_material_source_delta",
-                        "forecast_feedback": feedback_record,
-                    },
-                    datetime.now(UTC),
-                )
-                return previous.data
-        examples = list(archive_examples(football, fixtures, cutoff, adaptive=True))
         if previous:
             metadata = metrics_of(previous.data)
-            prior = set(metadata["training_fixture_ids"])
-            added = [item for item in examples if item.feature.fixture not in prior]
-            removed = len(prior - {item.feature.fixture for item in examples})
-            current = Counter(key for row in examples for key in row.feature.measures)
-            earlier = metadata.get("coverage", {})
-            enriched = sum(value - earlier.get(name, 0) >= 30 for name, value in current.items())
+            prior = set(
+                metadata.get("archive_fixture_ids", metadata.get("training_fixture_ids", []))
+            )
+            previous_labels = metadata.get("label_fingerprints", {})
+            added = [row for row in examples if row.feature.fixture not in prior]
+            removed = len(prior - labels.keys())
+            changed_ids = {
+                fixture
+                for fixture, value in labels.items()
+                if fixture in previous_labels and previous_labels[fixture] != value
+            }
             days = len({item.fixture.source_date for item in added})
-            leagues = len({item.fixture.competition for item in added})
             ready = (
-                (len(added) >= 24 and days >= 3 and leagues >= 2)
+                (len(added) >= 12 and days >= 2)
                 or removed >= 12
-                or enriched >= 4
+                or len(changed_ids) >= 12
                 or metadata.get("protocol_revision") != PROTOCOL_REVISION
                 or metadata.get("discovery_signature", []) != discoveries
             )
             ResearchStore.put(
                 db,
-                readiness_key,
+                f"adaptive-readiness:{digest}",
                 "factor_readiness",
                 {
                     "version": ADAPTIVE_MODEL_VERSION,
                     "new_labelled": len(added),
+                    "corrected_labels": len(changed_ids),
                     "removed": removed,
                     "new_days": days,
-                    "new_competitions": leagues,
-                    "enriched_columns": enriched,
                     "ready": ready,
+                    "reason": "material_new_evidence" if ready else "no_material_label_delta",
                     "forecast_feedback": feedback_record,
                 },
-                datetime.now(UTC),
+                cutoff,
             )
             if not ready:
                 return previous.data
         research, metrics, matrix = analyze_adaptive(
             examples,
             legacy_data,
-            previous.data if previous else None,
+            preferred.data if preferred else None,
             digest,
             cutoff,
             registry,
@@ -598,10 +609,12 @@ def adaptive_study(
             return {}
         now = datetime.now(UTC)
         metrics.update(
-            canonical_digest=canonical,
-            source_scope_count=scope[0],
+            label_fingerprints=labels,
             discovery_signature=discoveries,
             forecast_feedback=feedback_record,
+            preferred_artifact=preferred.key if preferred else None,
+            choice="candidate_only",
+            choice_reason="independent_prospective_evidence_and_review_required",
         )
         payload: Payload = {
             "models": research.model_dump(mode="json"),

@@ -12,13 +12,13 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+from pydantic import JsonValue
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from agentcore.contracts import Payload
 from agentcore.domains.football.daily.math import score
 from agentcore.domains.football.research.adaptive_models import measurement_matrix, predict_many
-from agentcore.domains.football.research.challenger import EVENT_MODEL_VERSION
 from agentcore.domains.football.research.factor_engine import Example, archive_examples
 from agentcore.domains.football.research.factor_models import ADAPTIVE_MODEL_VERSION, Array
 from agentcore.domains.football.research.factor_registry import (
@@ -258,22 +258,20 @@ def examine(
 def search(
     rows: list[Example],
     model_payload: Payload,
-    legacy: Payload,
     preferred: frozenset[tuple[str, str]] = frozenset(),
     replay: Mapping[str, tuple[DiscoveredFactor, ...]] | None = None,
+    *,
+    priority_targets: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, Any], tuple[DiscoveredFactor, ...]]:
     from agentcore.domains.football.research.adaptive_study import (
         TARGETS,
-        metrics_of,
         split,
         with_definitions,
     )
     from agentcore.domains.football.research.challenger import ResearchModels, points
 
     active = ResearchModels.model_validate(model_payload["models"])
-    train, selection, calibration, _, _, _ = split(
-        rows, metrics_of(legacy), metrics_of(model_payload)
-    )
+    train, selection, calibration, _ = split(rows)
     samples = [
         with_definitions(pop, active.discovered_factors) for pop in (train, selection, calibration)
     ]
@@ -283,7 +281,7 @@ def search(
     groups = factor_columns(True)
     sources = {name: (source, field) for name, source, field, *_ in factor_entries()}
     known = {factor.identifier for factor in active.discovered_factors}
-    for target in TARGETS:
+    for target in sorted(TARGETS, key=lambda name: (name not in priority_targets, name)):
         prior = active.models.get(target)
         folds = [[row for row in pop if target in row.targets] for pop in samples]
         tr, val, cal = folds
@@ -433,37 +431,59 @@ def discover(
     football: FootballService,
     fixtures: Mapping[str, list[Fixture]],
     cutoff: datetime,
+    *,
+    archive: Sequence[Example] | None = None,
 ) -> Payload:
+    from agentcore.domains.football.daily.error_research import EXPERIMENT
     from agentcore.domains.football.research.adaptive_study import artifact, metrics_of
 
     with football.repository.sessions.begin() as db:
         db.execute(text("SELECT pg_advisory_xact_lock(913790446)"))
         model = artifact(db, cutoff, ADAPTIVE_MODEL_VERSION)
-        legacy = artifact(db, cutoff, EVENT_MODEL_VERSION)
-        if not model or not legacy:
+        if not model:
             return {}
         metrics = metrics_of(model.data)
-        scope = (metrics.get("canonical_digest", model.key), metrics.get("source_scope_count"))
+        errors = list(
+            db.scalars(
+                select(ResearchRow)
+                .where(
+                    ResearchRow.kind == EXPERIMENT,
+                    ResearchRow.created_at <= cutoff,
+                    ResearchRow.data["status"].astext == "measured",
+                )
+                .order_by(ResearchRow.created_at.desc(), ResearchRow.key)
+                .limit(24)
+            )
+        )
+        scope = (model.key, tuple(row.key for row in errors))
         digest = sha256(
             f"{DISCOVERY_VERSION}:{metrics.get('protocol_revision')}:{scope}".encode()
         ).hexdigest()
         key = f"factor-discovery:{digest}"
         if prior := db.get(ResearchRow, key):
             return prior.data
-        population = list(archive_examples(football, fixtures, cutoff, adaptive=True))
+        population = (
+            list(archive)
+            if archive is not None
+            else list(archive_examples(football, fixtures, cutoff, adaptive=True))
+        )
+        priorities = {
+            row.data.get("category") for row in errors if isinstance(row.data.get("category"), str)
+        }
         preferred = specialist_priorities(db, cutoff)
         experiments, registered = search(
             population,
             model.data,
-            legacy.data,
             preferred,
             previous_proposals(db, cutoff, preferred),
+            priority_targets=frozenset(str(item) for item in priorities),
         )
         payload: Payload = {
             "artifact": model.key,
             "run": key,
             "version": DISCOVERY_VERSION,
             "archive_fixtures": len(population),
+            "error_experiments": list[JsonValue](row.key for row in errors),
             "registered": [factor.model_dump(mode="json") for factor in registered],
             "evaluated": experiments["evaluated"],
             "screened": experiments["screened"],

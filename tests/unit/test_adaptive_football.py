@@ -70,32 +70,22 @@ def test_full_factor_fit_preserves_correlated_columns_and_missingness():
     json.dumps(matrix)
 
 
-def test_locked_baseline_holdout_is_compared_once():
+def test_rolling_holdout_ages_into_training_without_crossing_cutoffs():
     first = date(2026, 1, 1)
     records = [
         SimpleNamespace(
             fixture=SimpleNamespace(source_date=first + timedelta(days=i)),
             feature=SimpleNamespace(fixture=f"match-{i}"),
         )
-        for i in range(65)
+        for i in range(180)
     ]
-    legacy = {
-        "event_provenance": {
-            "population": {
-                "validation": {"first": "2026-01-30"},
-                "held_out": {"first": "2026-02-18", "last": "2026-02-28"},
-            }
-        },
-        "training_fixture_ids": [f"match-{i}" for i in range(59)],
-    }
-    train, selection, calibration, common, _, new = split(records, legacy, None)
+    train, selection, calibration, held = split(records[:65])
     assert train[-1].fixture.source_date < selection[0].fixture.source_date
     assert selection[-1].fixture.source_date < calibration[0].fixture.source_date
-    assert calibration[-1].fixture.source_date < common[0].fixture.source_date
-    assert new[0].fixture.source_date > common[-1].fixture.source_date
-    result = split(records, legacy, {"exposed_fixture_ids": ["match-60"]})
-    assert result[3] == result[4] == []
-    assert "match-60" not in {row.feature.fixture for row in result[5]}
+    assert calibration[-1].fixture.source_date < held[0].fixture.source_date
+    next_train, new_selection, new_calibration, new_held = split(records)
+    assert set(row.feature.fixture for row in held) <= {row.feature.fixture for row in next_train}
+    assert len(next_train + new_selection + new_calibration + new_held) == len(records)
 
 
 def test_primary_digest_uses_the_recorded_experiment_with_its_label():

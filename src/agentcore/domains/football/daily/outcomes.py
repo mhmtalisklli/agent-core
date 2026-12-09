@@ -259,6 +259,7 @@ def ingest_recent_outcomes(football: "FootballService", now: datetime) -> dict[s
 
 
 def record_settlements(football: "FootballService", now: datetime) -> dict[str, int]:
+    from agentcore.domains.football.daily.error_research import record_errors
     from agentcore.domains.football.daily.evaluation import record_evaluations
     from agentcore.domains.football.daily.forecast_reports import link_reports
     from agentcore.domains.football.daily.learning_feedback import latest_feedback, record_feedback
@@ -386,4 +387,5 @@ def record_settlements(football: "FootballService", now: datetime) -> dict[str, 
         if added["snapshots"] or latest_feedback(db, now) is None:
             record_feedback(db, now)
         link_reports(db, audited, now)
+        added["error_reviews"], added["error_tasks"] = record_errors(db, audited, now)
     return added

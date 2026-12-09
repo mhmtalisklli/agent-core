@@ -55,6 +55,7 @@ class PitchBulkClient(PitchAPIProvider):
         self.gate = asyncio.Lock()
         self.next_at = 0.0
         self.attempts = 0
+        self.failures: Counter[str] = Counter()
         self.stop_reason: str | None = None
 
     async def read(self, path: str, params: dict[str, str]) -> Any:
@@ -96,9 +97,14 @@ class PitchBulkClient(PitchAPIProvider):
                     raise ProviderFault("invalid_pitch_response")
                 return body["data"]
         except httpx.TransportError:
+            self.failures["transport_unavailable"] += 1
             raise ProviderFault("transport_unavailable") from None
         except json.JSONDecodeError:
+            self.failures["invalid_pitch_response"] += 1
             raise ProviderFault("invalid_pitch_response") from None
+        except ProviderFault as error:
+            self.failures[str(error)] += 1
+            raise
 
 
 def source_id(value: Any, prefix: str) -> str | None:
@@ -242,34 +248,14 @@ async def discover(
             league = catalog.get(competition)
             if league is None:
                 continue
-            data = await adapter.read(
-                f"/leagues/{league}/matches", {"season": pitch_season(season), "status": "all"}
+            snapshots[competition, season] = await refresh_listing(
+                football,
+                adapter,
+                competition,
+                season,
+                league,
+                existing.get((competition, season)),
             )
-            if data["league"]["id"] != league or data["league"]["season"] != pitch_season(season):
-                raise ProviderFault("pitch_scope_mismatch")
-            rows = data["matches"]
-            if not isinstance(rows, list) or len(rows) > 800:
-                raise ProviderFault("pitch_listing_invalid")
-            source: Payload = {
-                "competition": competition,
-                "season": season,
-                "league": league,
-                "fixtures": rows,
-                "mapping": reconcile_listing(rows, football.records(season, competition)),
-                "endpoint": f"/leagues/{league}/matches",
-            }
-            now = datetime.now(UTC)
-            previous = existing.get((competition, season))
-            if source != previous:
-                with football.repository.sessions.begin() as db:
-                    ResearchStore.put(
-                        db,
-                        f"pitch-list:{competition}:{season}:{now.isoformat()}",
-                        "pitch_listing",
-                        source,
-                        now,
-                    )
-            snapshots[competition, season] = source
     now = datetime.now(UTC)
     with football.repository.sessions.begin() as db:
         ResearchStore.put(
@@ -284,6 +270,122 @@ async def discover(
             now,
         )
     return snapshots
+
+
+async def refresh_listing(
+    football: "FootballService",
+    adapter: PitchBulkClient,
+    competition: str,
+    season: str,
+    league: str,
+    previous: Payload | None,
+) -> Payload:
+    endpoint = f"/leagues/{league}/matches"
+    data = await adapter.read(endpoint, {"season": pitch_season(season), "status": "all"})
+    metadata = data.get("league") if isinstance(data, dict) else None
+    if not isinstance(metadata, dict) or (metadata.get("id"), metadata.get("season")) != (
+        league,
+        pitch_season(season),
+    ):
+        raise ProviderFault("pitch_scope_mismatch")
+    rows = data.get("matches")
+    if not isinstance(rows, list) or len(rows) > 800:
+        raise ProviderFault("pitch_listing_invalid")
+    source: Payload = {
+        "competition": competition,
+        "season": season,
+        "league": league,
+        "fixtures": rows,
+        "mapping": reconcile_listing(rows, football.records(season, competition)),
+        "endpoint": endpoint,
+    }
+    if source != previous:
+        now = datetime.now(UTC)
+        with football.repository.sessions.begin() as db:
+            ResearchStore.put(
+                db,
+                f"pitch-list:{competition}:{season}:{now.isoformat()}",
+                "pitch_listing",
+                source,
+                now,
+            )
+    return source
+
+
+def due_listings(
+    football: "FootballService",
+    snapshots: dict[tuple[str, str], Payload],
+    now: datetime,
+) -> list[tuple[str, str]]:
+    from agentcore.domains.football.daily.service import audited_matches
+
+    with football.repository.sessions() as db:
+        awaiting = {
+            match.fixture: match.competition
+            for _, match in audited_matches(db, now)
+            if match.kickoff
+            and match.probabilities
+            and now - timedelta(days=2) <= match.kickoff <= now - timedelta(minutes=105)
+        }
+        refreshed = {
+            (str(entry.data.get("competition")), str(entry.data.get("season")))
+            for entry in db.scalars(
+                select(ResearchRow).where(
+                    ResearchRow.kind == "pitch_outcome_refresh",
+                    ResearchRow.created_at > now - timedelta(minutes=25),
+                )
+            )
+        }
+    due = []
+    for scope, snapshot in snapshots.items():
+        if scope in refreshed or scope[0] not in awaiting.values() or scope[1] != football.current:
+            continue
+        fixtures = snapshot.get("fixtures")
+        if not isinstance(fixtures, list):
+            continue
+        mappings = unique_links([snapshot])
+        if any(
+            isinstance(row, dict)
+            and mappings.get(str(row.get("id"))) in awaiting
+            and row.get("status") not in {"finished", "cancelled", "postponed"}
+            for row in fixtures
+        ):
+            due.append(scope)
+    return due
+
+
+async def refresh_overdue(
+    football: "FootballService",
+    adapter: PitchBulkClient,
+    snapshots: dict[tuple[str, str], Payload],
+    maximum: int,
+) -> None:
+    now = datetime.now(UTC)
+    for competition, season in due_listings(football, snapshots, now)[:maximum]:
+        scope = (competition, season)
+        snapshot = snapshots[scope]
+        league = source_id(snapshot.get("league"), "l")
+        if not league or adapter.stop_reason:
+            continue
+        before = adapter.attempts
+        status = "observed"
+        try:
+            snapshots[scope] = await refresh_listing(football, adapter, *scope, league, snapshot)
+        except ProviderFault as error:
+            status = str(error)
+        with football.repository.sessions.begin() as db:
+            ResearchStore.put(
+                db,
+                f"pitch-outcome-refresh:{competition}:{season}:{now.isoformat()}",
+                "pitch_outcome_refresh",
+                {
+                    "competition": competition,
+                    "season": season,
+                    "status": status,
+                    "requests": adapter.attempts - before,
+                },
+                datetime.now(UTC),
+            )
 
 
 def normalize_detail(field: str, data: Any) -> Any:
@@ -773,6 +875,7 @@ async def pitch_bulk(
                                 {
                                     "run": str(operation),
                                     "attempted_http": adapter.attempts,
+                                    "http_failures": dict(adapter.failures),
                                     "provider_remaining": adapter.quota.get("x-quota-remaining"),
                                     "stop_reason": adapter.stop_reason,
                                 },
@@ -801,6 +904,8 @@ async def acquisition_pass(
         if maximum and maximum < required:
             return {"status": "discovery_budget_too_small", "required": required}
         snapshots.update(await discover(football, adapter, seasons))
+    elif incremental and maximum:
+        await refresh_overdue(football, adapter, snapshots, min(4, maximum))
     plan = coverage(football, snapshots)
     result = await collect(football, adapter, snapshots, maximum) if maximum else {}
     links = persist_player_links(football) if maximum else {}
@@ -808,6 +913,7 @@ async def acquisition_pass(
         "status": adapter.stop_reason or "ready",
         "player_links": links,
         "requests": adapter.attempts,
+        "http_failures": dict(adapter.failures),
         "quota": adapter.quota,
         "plan": plan,
         **result,

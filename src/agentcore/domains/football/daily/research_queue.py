@@ -6,14 +6,22 @@ from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 from pydantic import JsonValue
-from sqlalchemy import select, text
+from sqlalchemy import Integer, cast, select, text
 from sqlalchemy.orm import Session
 
 from agentcore.contracts import Payload
 from agentcore.domains.football.daily.learning_feedback import MIN_FIXTURES, latest_feedback
-from agentcore.domains.football.daily.reasoning import TOPICS, Case, Fact, Role, study_batch
+from agentcore.domains.football.daily.reasoning import (
+    ERROR_METHODS,
+    TOPICS,
+    Case,
+    Fact,
+    Role,
+    study_batch,
+)
 from agentcore.domains.football.research.service import Research
 from agentcore.domains.football.research.store import ResearchRow, ResearchStore
+from agentcore.providers.efficiency import digest
 from agentcore.providers.quota import moment
 
 KIND = "football_ai_backlog"
@@ -207,6 +215,78 @@ def enqueue_feedback(db: Session, now: datetime) -> None:
         )
 
 
+def evidence_key(data: Payload) -> str:
+    return digest([data.get("scope"), data.get("fact")])
+
+
+def enqueue_errors(db: Session, now: datetime) -> None:
+    from agentcore.domains.football.daily.error_research import EXPERIMENT, FINDING
+    from agentcore.domains.football.research.adaptive_study import TARGETS
+
+    recent = db.scalars(
+        select(ResearchRow)
+        .where(
+            ResearchRow.kind == FINDING,
+            ResearchRow.created_at >= now - timedelta(days=3),
+        )
+        .order_by(ResearchRow.created_at.desc())
+        .limit(400)
+    )
+    estimates: set[str] = set()
+    for finding in recent:
+        target, key = finding.data.get("category"), finding.data.get("experiment")
+        if not isinstance(target, str) or target not in TARGETS or not isinstance(key, str):
+            continue
+        if key in estimates:
+            continue
+        estimates.add(key)
+        experiment = db.get(ResearchRow, key)
+        if (
+            not experiment
+            or experiment.kind != EXPERIMENT
+            or experiment.data.get("status") != "measured"
+        ):
+            continue
+        # The remote review receives the method names and question only.
+        # Restricted outcomes, samples, coefficients and provider evidence remain local.
+        question = next(
+            (item[2] for item in FOCUS if item[1] == target), "historical transfer and calibration"
+        )
+        metrics = experiment.data.get("results")
+        if not isinstance(metrics, dict):
+            continue
+        tests: Payload = {
+            name: {"relationship": text, "measured": True}
+            for name, text in ERROR_METHODS.items()
+            if name in metrics
+        }
+        if len(tests) < 2:
+            continue
+        fact: Payload = {
+            "categories": [target],
+            "question": f"Review the experiment design for {question}.",
+            "tests": tests,
+        }
+        identity = digest([key, target, fact])
+        ResearchStore.put(
+            db,
+            f"football-research-job:error:{identity}",
+            KIND,
+            {
+                "state": "pending",
+                "priority": -2,
+                "attempt": 0,
+                "scope": target,
+                "ready_at": now.isoformat(),
+                "cutoff": now.isoformat(),
+                "first_provider": None,
+                "evidence_experiment": key,
+                "fact": fact,
+            },
+            now,
+        )
+
+
 def states(db: Session) -> dict[str, Payload]:
     jobs: dict[str, Payload] = {}
     for row in db.scalars(
@@ -229,19 +309,29 @@ async def drain(research: Research, owner: UUID, correlation: UUID) -> Payload:
         with research.repository.sessions.begin() as db:
             db.execute(text("SELECT pg_advisory_xact_lock(913790470)"))
             latest = states(db)
-            jobs = db.scalars(
-                select(ResearchRow)
-                .where(ResearchRow.kind == KIND)
-                .order_by(
-                    ResearchRow.data["priority"].astext, ResearchRow.created_at, ResearchRow.key
+            jobs = list(
+                db.scalars(
+                    select(ResearchRow)
+                    .where(ResearchRow.kind == KIND)
+                    .order_by(
+                        cast(ResearchRow.data["priority"].astext, Integer),
+                        ResearchRow.created_at,
+                        ResearchRow.key,
+                    )
                 )
             )
+            prior = {
+                evidence_key(row.data): saved
+                for row in jobs
+                if (saved := latest.get(row.key, {})).get("state") == "completed"
+                and saved.get("last_result")
+            }
             selected = next(
                 (
                     (row.key, data)
                     for row in jobs
                     for data in [row.data | latest.get(row.key, {})]
-                    if data["state"] != "completed"
+                    if data["state"] not in {"completed", "stopped", "reused"}
                     and (ready_at := moment(data["ready_at"])) is not None
                     and ready_at <= when
                 ),
@@ -250,6 +340,20 @@ async def drain(research: Research, owner: UUID, correlation: UUID) -> Payload:
             if selected is None:
                 break
             key, data = selected
+            if reused := prior.get(evidence_key(data)):
+                ResearchStore.put(
+                    db,
+                    f"{key}:reused",
+                    STATE,
+                    {
+                        "job": key,
+                        "state": "reused",
+                        "reason": "equivalent_evidence",
+                        "last_result": reused["last_result"],
+                    },
+                    when,
+                )
+                continue
             lease = uuid4().hex[:16]
             ResearchStore.put(
                 db,
@@ -270,7 +374,7 @@ async def drain(research: Research, owner: UUID, correlation: UUID) -> Payload:
         assert isinstance(fact, dict) and cutoff is not None
         number = int(str(data["attempt"]))
         first = data.get("first_provider")
-        archive_record = data.get("archive_record")
+        archive_record = data.get("evidence_experiment") or data.get("archive_record")
         case = Case(1, str(data["scope"]), (Fact(fact),))
         role: Role = "independent" if isinstance(first, str) else "validation"
         result = await study_batch(
@@ -294,15 +398,30 @@ async def drain(research: Research, owner: UUID, correlation: UUID) -> Payload:
             else []
         )
         winning_provider = next(
-            (str(item["provider"]) for item in trace if item.get("outcome") == "validated"), None
+            (
+                str(item["provider"])
+                for item in trace
+                if item.get("outcome") in {"validated", "cache_hit"}
+            ),
+            None,
         )
         success = isinstance(result.get("analysis"), dict) and bool(winning_provider)
         # Only request a second opinion for the highest priority model weaknesses.
-        second_opinion = success and first is None and data["priority"] in {-1, 0, 1}
+        second_opinion = success and first is None and data["priority"] in {-2, -1, 0, 1}
         completion = success and not second_opinion
+        failure = result.get("status")
+        invalid = failure in {"invalid_output", "invalid_request", "no_progress"}
+        dispatched = any(
+            item.get("inference_requests")
+            or item.get("provider") == "ollama"
+            and item.get("latency_ms") is not None
+            for item in trace
+        )
+        stopped = not success and (invalid or (dispatched and number >= 2))
         update: Payload = {
             "job": key,
-            "state": "completed" if completion else "pending",
+            "state": "completed" if completion else "stopped" if stopped else "pending",
+            "reason": str(failure) if stopped else None,
             "attempt": number + 1,
             "ready_at": (when if success else when + timedelta(minutes=10)).isoformat(),
             "last_result": f"{key}:{number}",

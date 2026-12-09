@@ -164,6 +164,43 @@ def saved_values(
                             [1 - reference, reference],
                         )
 
+    if shadow := match.adaptive_shadow:
+        forecast = shadow.goals
+        version, artifact = forecast.identity.version, forecast.identity.artifact
+        yield from distributions(
+            forecast.probabilities, forecast.definitions, "adaptive_shadow", version, artifact
+        )
+        for period, probabilities in shadow.periods.items():
+            yield from distributions(
+                probabilities,
+                forecast.definitions,
+                "adaptive_shadow",
+                version,
+                artifact,
+                period=period,
+            )
+        for event, estimate in shadow.counts.items():
+            yield ForecastValue(
+                event,
+                Definition(family=event, operation="count"),
+                "shadow_count",
+                version,
+                artifact,
+                mean=estimate.mean,
+                dispersion=estimate.dispersion,
+            )
+            for level, value in estimate.thresholds.items():
+                if level.isdecimal() and 1 <= (minimum := int(level)) <= 100:
+                    definition = Definition(family=event, operation="threshold", minimum=minimum)
+                    yield ForecastValue(
+                        threshold_name(event, minimum),
+                        definition,
+                        "shadow_count",
+                        version,
+                        artifact,
+                        [1 - value, value],
+                    )
+
     for item in match.count_forecasts:
         definition = Definition(family=item.category, operation="count")
         yield ForecastValue(

@@ -11,6 +11,7 @@ from agentcore.dashboard.contracts import Page, PageQuery
 from agentcore.dashboard.privacy import safe_json
 from agentcore.dashboard.read import ReadStore, like, object_of, slice_of
 from agentcore.domains.football.daily.count_lifecycle import available
+from agentcore.domains.football.research.adaptive_study import preferred_artifact
 from agentcore.domains.football.research.events import REFERENCE, Registry
 from agentcore.domains.football.research.factor_discovery import validated_factors
 from agentcore.domains.football.research.factor_models import ADAPTIVE_MODEL_VERSION
@@ -434,6 +435,7 @@ class ResearchView:
                        jsonb_typeof(data->'metrics'->'joint_goals'->'result'->'reference') =
                            'object'
                            AS has_history,
+                       data->'metrics'->>'choice' AS choice,
                        (SELECT MAX(jsonb_array_length(v->'names')) FROM
                            jsonb_each(data->'models'->'models') a(k,v)) AS features
                 FROM football.research WHERE kind='factor_challenger' ORDER BY created_at DESC
@@ -443,10 +445,8 @@ class ResearchView:
                 .mappings()
                 .all()
             )
-            picked = next(
-                (entry["key"] for entry in entries if entry["version"] == ADAPTIVE_MODEL_VERSION),
-                None,
-            )
+            preferred = preferred_artifact(db, datetime.now(UTC))
+            picked = preferred.key if preferred else None
             candidates = {}
             for league, rows in available(db, datetime.now(UTC)).items():
                 for key, candidate, active in rows:
@@ -475,7 +475,11 @@ class ResearchView:
             dict(entry)
             | {
                 "kind": "research",
-                "state": "primary_research" if entry["key"] == picked else "historical",
+                "state": "primary_research"
+                if entry["key"] == picked
+                else "shadow"
+                if entry["choice"] == "candidate_only"
+                else "historical",
             }
             for entry in entries
         ]
@@ -584,15 +588,7 @@ class ResearchView:
         registry = Registry.load()
         _key, matrix, _discovered = self._source(None)
         with self.store.snapshot() as db:
-            model = db.scalar(
-                select(ResearchRow)
-                .where(
-                    ResearchRow.kind == "factor_challenger",
-                    ResearchRow.data["metrics"]["model_version"].astext == ADAPTIVE_MODEL_VERSION,
-                )
-                .order_by(ResearchRow.created_at.desc())
-                .limit(1)
-            )
+            model = preferred_artifact(db, datetime.now(UTC))
             bundle = object_of(model.data.get("metrics")) if model else {}
             counts = object_of(bundle.get("counts"))
             archived = db.scalar(

@@ -8,6 +8,7 @@ from agentcore.dashboard.contracts import Page, PageQuery
 from agentcore.dashboard.read import ReadStore, Sample
 from agentcore.domains.football.dashboard.coverage import Coverage
 from agentcore.domains.football.dashboard.fixtures import FixtureQuery, Fixtures
+from agentcore.domains.football.dashboard.learning import snapshot as learning_snapshot
 from agentcore.domains.football.dashboard.performance import Performance, PerformanceQuery
 from agentcore.domains.football.dashboard.research import DiscoveryQuery, FactorQuery, ResearchView
 from agentcore.domains.football.dashboard.research_results import Measurements
@@ -25,6 +26,8 @@ class FootballDashboard:
             ),
             settings.football_catalog,
         )
+        self.store = store
+        self.learning: Sample[dict[str, Any]] = Sample(20)
         self.fixtures = Fixtures(store, domain)
         self.research = ResearchView(store)
         self.performance = Performance(store, self.fixtures)
@@ -103,6 +106,10 @@ class FootballDashboard:
             key: str, record: Annotated[str, Path(min_length=1, max_length=160)]
         ) -> Measurements:
             return self.fixtures.research(key, record)
+
+        @app.get(f"{root}/learning")
+        def learning() -> dict[str, Any]:
+            return self.learning.get(lambda: learning_snapshot(self.store))
 
         @app.get(f"{root}/performance")
         def performance(opts: Annotated[PerformanceQuery, Query()]) -> dict[str, Any]:

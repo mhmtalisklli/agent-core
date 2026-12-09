@@ -185,3 +185,27 @@ test('performance opens an exact delivered forecast and a settled count target',
   await expect(corner).toContainText('Mutlak hata')
   await expect(corner).toContainText(/Aralık (içinde|dışında)/)
 })
+
+test('learning and inference budget panels display persisted evidence without activating paid access', async ({ page, request }) => {
+  const headers = { 'X-AgentCore-Client': 'dashboard' }
+  const study = await request.get('/api/control/football/learning', { headers })
+  expect(study.ok()).toBeTruthy()
+  const learned = await study.json()
+  expect(learned.completed).toBeGreaterThan(0)
+  expect(learned.models.some((model: { state: string }) => model.state === 'preferred')).toBeTruthy()
+  await page.goto('/#performance?view=learning')
+  await expect(page.getByRole('heading', { name: 'Gerçek tahmin hatalarından öğrenme' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Eğitim geçmişi ve model seçimi' })).toBeVisible()
+  await expect(page.getByText('Tercih edilen', { exact: true })).toBeVisible()
+  const budget = await request.get('/api/control/efficiency', { headers })
+  expect(budget.ok()).toBeTruthy()
+  expect((await budget.json()).premium.premium_enabled).toBe(false)
+  await page.goto('/#usage')
+  await page.getByRole('tab', { name: 'Yapay zekâ verimliliği ve bütçe' }).click()
+  await expect(page.getByRole('heading', { name: 'Ücretli araştırma bütçesi' })).toBeVisible()
+  await expect(page.getByText('Kapalı · Yalnız ücretsiz işlemler')).toBeVisible()
+  const denied = await request.post('/api/control/actions', {
+    headers, data: { operation: 'stop_premium', target: 'premium', confirm: true, request_id: crypto.randomUUID() },
+  })
+  expect(denied.status()).toBe(401)
+})

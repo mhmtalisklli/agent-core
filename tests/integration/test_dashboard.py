@@ -172,6 +172,12 @@ def test_dashboard_reads_artifact_without_exposing_full_matrix_or_runtime_files(
     app = app_for(settings, service, None, lambda: {}, ReadStore(engine), Path("frontend/dist"))
     try:
         with TestClient(app, base_url=URL, client=("127.0.0.1", 50123), headers=CLIENT) as client:
+            learning = client.get("/api/control/football/learning", headers=CLIENT)
+            assert learning.status_code == 200
+            assert {"analyses", "completed", "pending", "jobs", "models"} <= learning.json().keys()
+            usage = client.get("/api/control/efficiency", headers=CLIENT)
+            assert usage.status_code == 200
+            assert usage.json()["premium"]["premium_enabled"] is False
             endpoint = "/api/control/football/factors"
             summary = client.get(endpoint, params={"model": key, "size": 1})
             assert summary.status_code == 200
