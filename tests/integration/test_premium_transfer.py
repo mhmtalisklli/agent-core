@@ -29,6 +29,7 @@ from agentcore.providers.premium_budget import (
     cost_totals,
     financial_rows,
     kill,
+    public_status,
 )
 
 pytestmark = pytest.mark.postgres
@@ -66,6 +67,7 @@ class Gateway:
         self.slow = None
         self.started = None
         self.broken = False
+        self.finished_by = "stop"
         self.fail_timeout = False
         self.cost_missing = False
         self.overshoot = False
@@ -180,7 +182,9 @@ class Gateway:
                 "model": body["model"],
                 "provider": f"Provider {work}",
                 "usage": usage,
-                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(output)}}],
+                "choices": [
+                    {"finish_reason": self.finished_by, "message": {"content": json.dumps(output)}}
+                ],
             },
         )
 
@@ -210,7 +214,9 @@ def test_actual_http_boundary_caches_and_reconciles_under_the_ledger(
         plan = await planned(provider.adapter)
         await approve(service.sessions, provider.adapter, plan, True)
         transfer = Transfer(service.sessions, provider.adapter)
-        with pytest.raises(BudgetRejected, match="independent_review_requires_two_saved_results"):
+        with pytest.raises(
+            BudgetRejected, match="independent_review_requires_resolved_work_orders"
+        ):
             await transfer.run(plan, "independent")
         first = await transfer.run(plan, "architecture")
         assert await Transfer(service.sessions, provider.adapter).run(plan, "architecture") == first
@@ -227,6 +233,39 @@ def test_actual_http_boundary_caches_and_reconciles_under_the_ledger(
                 Decimal(0),
             )
             assert len(financial_rows(db, "transfer_result", TRANSFER_EXPERIMENT)) == 3
+            status = public_status(db, datetime.now(UTC))
+            assert not status["premium_enabled"]
+            assert status["transfer"]["settled"] is True
+
+    asyncio.run(exercise())
+
+
+def test_independent_review_can_challenge_one_saved_result_after_a_settled_truncation(
+    service, tmp_path, isolated_transfer
+):
+    async def exercise():
+        provider = Gateway(tmp_path)
+        plan = await planned(provider.adapter)
+        await approve(service.sessions, provider.adapter, plan, True)
+        transfer = Transfer(service.sessions, provider.adapter)
+        await transfer.run(plan, "architecture")
+        provider.finished_by = "length"
+        with pytest.raises(BudgetRejected, match="invalid_output"):
+            await transfer.run(plan, "statistics")
+        with service.sessions() as db:
+            statistics = next(
+                row
+                for row in financial_rows(db, "reservation", TRANSFER_EXPERIMENT)
+                if row.data["track"] == "statistics"
+            )
+            assert statistics.data["usage"]["finish_reason"] == "length"
+        provider.finished_by = "stop"
+        await transfer.run(plan, "independent")
+        assert len(provider.posts) == 3
+        appendix = json.loads(provider.posts[-1]["messages"][-1]["content"])["evidence"]
+        assert "architecture-proposal-1" in appendix
+        assert "statistics-review-status" in appendix
+        assert "statistics-proposal-1" not in appendix
 
     asyncio.run(exercise())
 
@@ -354,6 +393,9 @@ def test_output_and_token_cap_failures_record_actual_cost_without_retry(
             )
             assert (db.get(PlatformEventRow, STOP) is not None) == overshoot
             assert not financial_rows(db, "transfer_result", TRANSFER_EXPERIMENT)
+            if not overshoot:
+                receipt = financial_rows(db, "reservation", TRANSFER_EXPERIMENT)[0]
+                assert receipt.data["usage"]["validation_failure"] == "evidence_reference"
         with pytest.raises(
             BudgetRejected, match="emergency_stop" if overshoot else "work_order_already_attempted"
         ):

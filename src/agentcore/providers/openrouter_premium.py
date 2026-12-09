@@ -132,6 +132,7 @@ class Receipt(Contract):
     input_tokens: int | None = None
     output_tokens: int | None = None
     reasoning_tokens: int | None = None
+    finish_reason: str | None = None
     provider_generation: str | None = None
     content: str | None = Field(default=None, max_length=90_000, repr=False, exclude=True)
 
@@ -328,19 +329,22 @@ def parse_receipt(value: Any, route: Route, request: PremiumResearch) -> Receipt
     if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
         return Receipt(outcome="invalid_output", **head)
     choice = choices[0]
+    reason = choice.get("finish_reason")
+    finish_reason = (
+        reason
+        if isinstance(reason, str)
+        and reason in {"stop", "length", "content_filter", "tool_calls", "error"}
+        else None
+    )
     message = choice.get("message")
     answer = (
         message.get("content")
         if isinstance(message, dict) and not message.get("tool_calls")
         else None
     )
-    if (
-        choice.get("finish_reason") != "stop"
-        or not isinstance(answer, str)
-        or not 1 <= len(answer) <= 90_000
-    ):
-        return Receipt(outcome="invalid_output", **head)
-    return Receipt(outcome="response", content=answer, **head)
+    if finish_reason != "stop" or not isinstance(answer, str) or not 1 <= len(answer) <= 90_000:
+        return Receipt(outcome="invalid_output", finish_reason=finish_reason, **head)
+    return Receipt(outcome="response", finish_reason=finish_reason, content=answer, **head)
 
 
 class OpenRouterPremium:

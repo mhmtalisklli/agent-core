@@ -205,17 +205,29 @@ def public_status(db: Session, now: datetime) -> Payload:
             and outline.get("plan") == grant.data.get("plan")
         ]
     plan = max(plan_rows, key=lambda row: row.created_at, default=None)
-    active = bool(
-        grant and not stopped and datetime.fromisoformat(str(grant.data["expires_at"])) > now
-    )
     scope = [row for row in all_rows if row.data["experiment"] == TRANSFER_EXPERIMENT]
+    terminal_tracks = {
+        track
+        for row in scope
+        if isinstance(track := row.data.get("track"), str)
+        and track in TRANSFER_CEILINGS
+        and row.data.get("state") in {"validated", "reconciled"}
+    }
+    settled = len(terminal_tracks) == len(TRANSFER_CEILINGS)
+    active = bool(
+        grant
+        and not stopped
+        and not settled
+        and datetime.fromisoformat(str(grant.data["expires_at"])) > now
+    )
     results = {
         row.data["track"]: row.data
         for row in financial_rows(db, "transfer_result", TRANSFER_EXPERIMENT)
     }
     tracks: Payload = {}
     for track, ceiling in TRANSFER_CEILINGS.items():
-        spent, outstanding = cost_totals([row for row in scope if row.data.get("track") == track])
+        orders = [row for row in scope if row.data.get("track") == track]
+        spent, outstanding = cost_totals(orders)
         result = results.get(track, {})
         review = result.get("review")
         findings = review.get("findings") if isinstance(review, dict) else None
@@ -223,8 +235,16 @@ def public_status(db: Session, now: datetime) -> Payload:
             "ceiling_usd": str(ceiling),
             "spent_usd": str(spent),
             "reserved_usd": str(outstanding),
-            "status": result.get(
-                "assessment", "awaiting_authorization" if not active else "ready_for_manual_run"
+            "status": (
+                "validated_review"
+                if findings
+                else "invalid_review"
+                if track in terminal_tracks
+                else "awaiting_receipt"
+                if outstanding
+                else "ready_for_manual_run"
+                if active
+                else "awaiting_authorization"
             ),
             "findings": len(findings) if isinstance(findings, list) else 0,
             "recommendations": [
@@ -235,16 +255,25 @@ def public_status(db: Session, now: datetime) -> Payload:
             if isinstance(findings, list)
             else [],
         }
-    baseline = max(
-        financial_rows(db, "transfer_baseline", TRANSFER_EXPERIMENT),
-        key=lambda row: row.created_at,
-        default=None,
-    )
+
+    def latest(entry: str) -> PlatformEventRow | None:
+        return max(
+            financial_rows(db, entry, TRANSFER_EXPERIMENT),
+            key=lambda row: row.created_at,
+            default=None,
+        )
+
+    baseline = latest("transfer_baseline")
+    comparison = latest("transfer_comparison")
+    application = latest("transfer_application")
     transfer: Payload = {
         "plan": plan.data["outline"] if plan else None,
         "baseline": baseline.data["summary"] if baseline else None,
+        "comparison": comparison.data["summary"] if comparison else None,
+        "application": application.data["summary"] if application else None,
         "objectives": plan.data["objectives"] if plan else {},
         "authorized": active,
+        "settled": settled,
         "expires_at": grant.data["expires_at"] if grant else None,
         "protected_reserve_usd": str(TRANSFER_RESERVE),
         "tracks": tracks,

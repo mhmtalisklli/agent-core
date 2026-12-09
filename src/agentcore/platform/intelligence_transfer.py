@@ -7,7 +7,7 @@ from hashlib import sha256
 from typing import Final, Literal
 from uuid import uuid4
 
-from pydantic import AwareDatetime, Field, JsonValue, SecretStr, model_validator
+from pydantic import AwareDatetime, Field, JsonValue, SecretStr, ValidationError, model_validator
 from sqlalchemy.orm import Session, sessionmaker
 
 from agentcore.contracts import Contract, Payload
@@ -337,11 +337,25 @@ def authorization(plan: Plan, grant: PlatformEventRow) -> Authorization:
 
 def earlier_findings(db: Session, plan: Plan) -> Payload:
     references: Payload = {}
+    unavailable: Payload = {}
+    reservations = financial_rows(db, "reservation", TRANSFER_EXPERIMENT)
     stages: tuple[Track, ...] = ("architecture", "statistics")
     for stage in stages:
         row = db.get(PlatformEventRow, result_key(plan, stage))
         if not row:
-            raise BudgetRejected("independent_review_requires_two_saved_results")
+            # A settled malformed answer cannot be retried or supplied as evidence.
+            if not any(
+                entry.data.get("track") == stage
+                and entry.data.get("state") == "reconciled"
+                and entry.data.get("receipt") == "provider_reported"
+                and isinstance(usage := entry.data.get("usage"), dict)
+                and usage.get("validated") is False
+                and usage.get("outcome") in {"response", "invalid_output"}
+                for entry in reservations
+            ):
+                raise BudgetRejected("independent_review_requires_resolved_work_orders")
+            unavailable[f"{stage}-review-status"] = "Attempt settled without a validated review."
+            continue
         prior = Review.model_validate(row.data["review"])
         chosen = sorted(prior.findings, key=lambda item: item.priority != "high")[:2]
         for number, item in enumerate(chosen, 1):
@@ -353,7 +367,9 @@ def earlier_findings(db: Session, plan: Plan) -> Payload:
                 "proposal": recommendation,
                 "verification": test,
             }
-    return references
+    if not references:
+        raise BudgetRejected("independent_review_requires_a_validated_review")
+    return references | unavailable
 
 
 def paid_circuit(route: Route, track: Track) -> str:
@@ -457,12 +473,20 @@ class Transfer:
         scope: str,
     ) -> Review:
         result, outcome = None, str(receipt.outcome)
+        validation_failure = None
         if receipt.content:
             try:
-                result = Review.model_validate_json(receipt.content)
-                result.verify_references(request.evidence)
-            except ValueError:
-                result = None
+                review = Review.model_validate_json(receipt.content)
+            except ValidationError:
+                validation_failure = "review_contract"
+            else:
+                try:
+                    review.verify_references(request.evidence)
+                except ValueError:
+                    validation_failure = "evidence_reference"
+                else:
+                    result = review
+            if validation_failure:
                 outcome = "invalid_output"
             else:
                 outcome = "validated"
@@ -470,6 +494,8 @@ class Transfer:
         with self.sessions.begin() as db:
             lock(db)
             usage = receipt.usage() | {"validated": result is not None, "track": order.track}
+            if validation_failure:
+                usage["validation_failure"] = validation_failure
             ledger.write_receipt(
                 db, reservation, receipt.actual_usd, usage=usage, valid=result is not None
             )
