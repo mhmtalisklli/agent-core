@@ -39,11 +39,12 @@ or storage eligibility and does not change provider renewal.
 The welcome message describes a 14-day trial and 129 USD monthly pricing. The
 public plan publishes 300,000 requests and 12 GB daily for Total Sports and sells
 additional capacity separately. The provider's terms require written permission
-for systematic retrieval into a database. Account-specific quota, reset, charging
-and written storage evidence were not established from the welcome message or
-developer page. Live bulk acquisition and StatPal training therefore remain pending.
-The monthly conversion can still occur at the provider unless cancellation is
-confirmed by the owner.
+for systematic retrieval into a database. The owner subsequently reported obtaining
+StatPal permission and explicitly accepted potential charges on football data reads.
+Bulk acquisition began under that authorization and trial-period local retention.
+The account's exact limits, reset timezone and billed cost remain unconfirmed.
+The host enforces separate conservative request and transfer limits. Training
+requires separate permission. Subscription cancellation remains with the owner.
 
 - [StatPal pricing and cancellation](https://statpal.io/#pricing)
 - [Terms of Service](https://statpal.io/tos/)

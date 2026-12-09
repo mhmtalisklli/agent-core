@@ -79,6 +79,30 @@ def test_late_projected_and_mismatched_lineups_are_kept_out_of_confirmed_pre_mat
     )
 
 
+def test_presence_counters_require_usable_referee_coach_and_formation_labels():
+    unavailable = {
+        "referee": {"id": "0", "name": ""},
+        "coaches": {"home": {"coach": {"name": "-"}}, "away": None},
+        "lineups": {"home": {"formation": ""}, "away": {"formation": "0"}},
+    }
+    available = {
+        "referee": {"name": "Synthetic referee"},
+        "coaches": {"away": {"coach": {"name": "Synthetic coach"}}},
+        "lineups": {"home": {"formation": "4-3-3"}},
+    }
+    indexed = index_observation(
+        "fixtures",
+        {
+            "matches": [
+                {"provider_match": "1", "details": unavailable},
+                {"provider_match": "2", "details": available},
+            ]
+        },
+    )
+    for metric in ("referees", "coaches", "formations"):
+        assert indexed["records"][metric] == ["2"]
+
+
 def test_temporal_target_records_share_identical_heldout_rows_and_never_tune_on_heldout_values():
     def data(holdout_offset=0):
         rows = []

@@ -28,6 +28,12 @@ def fields_present(value: Any, found: set[str], prefix: str = "", depth: int = 0
         found.add(prefix)
 
 
+def present_label(value: object) -> bool:
+    if isinstance(value, dict):
+        value = value.get("name")
+    return isinstance(value, str) and value.strip().casefold() not in {"", "-", "0", "n/a"}
+
+
 def match_fields(match: dict[str, Any]) -> set[str]:
     details = dictionary(match.get("details"))
     result = set(comparable_totals(details))
@@ -37,13 +43,20 @@ def match_fields(match: dict[str, Any]) -> set[str]:
         "team_stats": details.get("team_stats"),
         "player_stats": details.get("player_stats"),
         "events": details.get("event_summary"),
-        "referees": dictionary(details.get("match_info")).get("referee") or details.get("referee"),
-        "coaches": details.get("coaches"),
-        "formations": details.get("lineups"),
         "attendance": details.get("attendance"),
     }.items():
         if value:
             result.add(name)
+    referee = dictionary(details.get("match_info")).get("referee")
+    if present_label(referee) or present_label(details.get("referee")):
+        result.add("referees")
+    for side in ("home", "away"):
+        coach = dictionary(dictionary(details.get("coaches")).get(side)).get("coach")
+        lineup = dictionary(dictionary(details.get("lineups")).get(side))
+        if present_label(coach):
+            result.add("coaches")
+        if present_label(lineup.get("formation")):
+            result.add("formations")
     teams = dictionary(details.get("team_stats"))
     expected_goals = [
         dictionary(dictionary(teams.get(side)).get("expected_goals")).get("total")

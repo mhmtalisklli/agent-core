@@ -13,6 +13,7 @@ from email.utils import parsedate_to_datetime
 from hashlib import sha256
 from hmac import compare_digest
 from pathlib import Path
+from threading import Lock
 from time import monotonic
 from typing import Any, Literal
 from urllib.parse import urlencode
@@ -60,6 +61,7 @@ class Trial(Contract):
     reset_timezone: str
     renewal: Literal["off", "provider_automatic", "unknown"] = "unknown"
     no_request_charges: bool
+    request_charges_authorized: bool = False
     automated_access: bool = False
     local_storage: bool = False
     training: bool = False
@@ -81,6 +83,8 @@ class Trial(Contract):
     def coherent_rights(self) -> "Trial":
         if self.verified_at >= self.end_at():
             raise ValueError("Verification must precede the configured stop")
+        if self.request_charges_authorized and self.local_until is None:
+            raise ValueError("Authorization for request charges requires a local end date")
         if self.training and not self.local_storage:
             raise ValueError("Training requires local storage rights")
         return self
@@ -94,10 +98,13 @@ class Trial(Contract):
     def stop_at(self) -> datetime:
         return self.end_at() - STOP_BUFFER
 
+    def costs_allowed(self) -> bool:
+        return self.no_request_charges or self.request_charges_authorized
+
     def admission(self, now: datetime) -> str:
         if not self.verified_at <= now < self.stop_at():
             return "trial_window_closed"
-        if not self.no_request_charges:
+        if not self.costs_allowed():
             return "request_cost_unverified"
         if (
             not self.automated_access
@@ -204,6 +211,7 @@ class StatPalClient:
             raise ProviderFault("statpal_trial_key_mismatch")
         self.sessions, self.key, self.trial = sessions, key, trial
         self.transport = transport or secure_get
+        self._ledger_lock = Lock()
 
     def _reserve(
         self, now: datetime, scope: str, endpoint: Endpoint, *, probe: bool
@@ -211,14 +219,15 @@ class StatPalClient:
         trial = self.trial
         if not probe and (trial is None or trial.admission(now) != "ready"):
             raise ProviderFault(trial.admission(now) if trial else "statpal_trial_unverified")
-        if trial and (now >= trial.stop_at() or not trial.no_request_charges):
+        if trial and (now >= trial.stop_at() or not trial.costs_allowed()):
             raise ProviderFault("statpal_trial_or_cost_limit")
         day = now.astimezone(ZoneInfo(trial.reset_timezone)).date() if trial else now.date()
         limit = trial.request_limit if trial else PROBE_LIMIT
         cap = trial.bandwidth_bytes if trial else PROBE_BYTES
         key = f"statpal-attempt:{uuid4().hex}"
         held = endpoint.max_bytes + 1
-        with self.sessions.begin() as db:
+        # Reserve and settle are serialized in PostgreSQL. Wait here before taking a connection.
+        with self._ledger_lock, self.sessions.begin() as db:
             db.execute(text("SELECT pg_advisory_xact_lock(913790423)"))
             cooldown = db.scalar(
                 select(ResearchRow)
@@ -320,7 +329,7 @@ class StatPalClient:
             self._settle(attempt, day, endpoint.max_bytes + 1, receipt)
 
     def _settle(self, attempt: str, day: date, held: int, receipt: Payload) -> None:
-        with self.sessions.begin() as db:
+        with self._ledger_lock, self.sessions.begin() as db:
             db.execute(text("SELECT pg_advisory_xact_lock(913790423)"))
             key = f"{attempt}:receipt"
             if db.get(ResearchRow, key):

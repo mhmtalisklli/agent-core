@@ -4,12 +4,13 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Barrier, Lock
 from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 from pydantic import SecretStr
-from sqlalchemy import delete, select
+from sqlalchemy import delete, event, select
 
 from agentcore.domains.football.daily.specialists import statpal_lineup_context
 from agentcore.domains.football.providers import ProviderFault
@@ -99,6 +100,62 @@ def test_statpal_budget_is_atomic_and_does_not_persist_query_secrets(service):
     with pytest.raises(ProviderFault, match="request_cost_unverified"):
         StatPalClient(service.sessions, KEY, trial=local_only, transport=reply).fetch("usage", {})
     assert len(sent) == 1
+
+    authorized = verified(
+        now,
+        expires_at=None,
+        local_until=now + timedelta(hours=2),
+        no_request_charges=False,
+        request_charges_authorized=True,
+        request_limit=2,
+    )
+    missing_storage = authorized.model_copy(update={"local_storage": False})
+    with pytest.raises(ProviderFault, match="storage_permission_pending"):
+        StatPalClient(service.sessions, KEY, trial=missing_storage, transport=reply).fetch(
+            "usage", {}
+        )
+    paid_allowed = StatPalClient(service.sessions, KEY, trial=authorized, transport=reply)
+    assert paid_allowed.fetch("usage", {})["request_count"] == 6
+    with pytest.raises(ProviderFault, match="statpal_request_limit"):
+        paid_allowed.fetch("usage", {})
+    assert len(sent) == 2
+
+
+@pytest.mark.usefixtures("isolated_statpal")
+def test_concurrent_statpal_downloads_share_one_ledger_connection_at_a_time(service):
+    now = datetime.now(UTC)
+    engine = service.sessions.kw["bind"]
+    barrier = Barrier(4)
+    monitor = Lock()
+    checked_out = peak = 0
+
+    def checkout(*_):
+        nonlocal checked_out, peak
+        with monitor:
+            checked_out += 1
+            peak = max(peak, checked_out)
+
+    def checkin(*_):
+        nonlocal checked_out
+        with monitor:
+            checked_out -= 1
+
+    def reply(_path, _params, _maximum):
+        barrier.wait(timeout=5)
+        return Response(200, b'{"request_count": 4}')
+
+    event.listen(engine, "checkout", checkout)
+    event.listen(engine, "checkin", checkin)
+    try:
+        client = StatPalClient(service.sessions, KEY, trial=verified(now), transport=reply)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            assert list(
+                pool.map(lambda _: client.fetch("usage", {})["request_count"], range(4))
+            ) == [4, 4, 4, 4]
+        assert checked_out == 0 and peak == 1
+    finally:
+        event.remove(engine, "checkout", checkout)
+        event.remove(engine, "checkin", checkin)
 
 
 @pytest.mark.usefixtures("isolated_statpal")

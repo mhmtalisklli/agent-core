@@ -15,9 +15,11 @@ collection into a database. The tutorial illustrates local storage. It does not 
 account's retention or model training rights. The owner is handling the written clarification.
 
 The acquisition lane needs a key-bound, protected local record of verified account evidence.
-It checks the expiry, quota timezone, charging terms, automated collection, storage and retention
-before dispatch. The charging field covers incremental request and transfer charges, including
-potential overages. The final 15 minutes are reserved for shutdown and already dispatched work.
+It checks the acquisition window, quota accounting, charging authorization, automated collection,
+storage and retention before dispatch. A separate local owner authorization can permit potential
+charges on the existing StatPal data requests, bounded by the local cutoff and local quotas. Free
+eligibility remains a separate field. The final 15 minutes are reserved for shutdown and already
+dispatched work.
 The application does not renew, cancel, or change a StatPal subscription. StatPal's published
 trial terms describe automatic charging unless the account holder cancels in time.
 
@@ -45,6 +47,7 @@ Sources: [StatPal pricing](https://statpal.io/#pricing),
   receipt settles actual compressed response bytes, including errors. Crashed reservations remain
   provisioned for that quota day. New batches compare local request counts with the account's
   reported usage date and count. The API does not expose transfer already used by other clients.
+  Each client takes one ledger connection at a time while API downloads run concurrently.
 - The StatPal workflow runs on the existing scheduler only once verified account metadata is
   recorded. Discovery can run independently. Acquisition takes a bounded slice of queued work
   and respects the morning forecasting window. The Master Agent receives deduplicated expiry

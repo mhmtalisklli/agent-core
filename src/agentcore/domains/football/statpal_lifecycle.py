@@ -101,6 +101,8 @@ def status(
         "stop_at": (close - STOP_BUFFER).isoformat() if close else None,
         "seconds_left": max(0, int((close - now).total_seconds())) if close else None,
         "renewal": trial.renewal if trial else "unknown",
+        "no_request_charges_verified": bool(trial and trial.no_request_charges),
+        "request_charges_authorized": bool(trial and trial.request_charges_authorized),
         "quota_day": day.isoformat(),
         "next_local_quota_reset": datetime.combine(
             day + timedelta(days=1), time.min, zone
