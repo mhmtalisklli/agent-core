@@ -9,6 +9,7 @@ import plistlib
 import shutil
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 from time import monotonic, sleep
 from typing import Any
@@ -554,7 +555,9 @@ def main() -> None:
             run_postgres("start")
         serve(local_settings(), CONTROL)
     elif command == "premium":
-        handle_premium(arguments, RUNTIME, local_settings)
+        # Only local premium settlement may change an existing platform event.
+        owner_operation = arguments.action in {"run", "reconcile"}
+        handle_premium(arguments, RUNTIME, partial(local_settings, owner=owner_operation))
     elif command == "model":
         if arguments.action == "owner-verified":
             verified = save_attestation(

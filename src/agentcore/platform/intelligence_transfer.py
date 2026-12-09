@@ -279,6 +279,8 @@ async def approve(
     adapter: OpenRouterPremium,
     plan: Plan,
     attested: Literal[True],
+    *,
+    authentication: Literal["operator_token", "macos_owner"] = "operator_token",
 ) -> None:
     """Register a plan already confirmed by the local authenticated operator."""
     if attested is not True:
@@ -312,6 +314,7 @@ async def approve(
                 "key_binding": key_binding(credential.get_secret_value()),
                 "tracks": {name: str(ceiling) for name, ceiling in TRANSFER_CEILINGS.items()},
                 "scope": [order.route.model for order in plan.orders],
+                "operator_authentication": authentication,
                 "ordinary_runtime_policy": "FREE_ONLY",
             },
         )

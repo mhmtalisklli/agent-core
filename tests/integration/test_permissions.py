@@ -40,6 +40,7 @@ def test_runtime_can_execute_but_cannot_do_ddl_or_mutate_audit(settings):
         for statement in (
             "CREATE TABLE public.agentcore_permission_probe (id int)",
             "UPDATE run_events SET action = 'probe' WHERE false",
+            "UPDATE platform_events SET data = '{}' WHERE false",
             "UPDATE communication_operators SET active = false WHERE false",
             "UPDATE communication_accounts SET external_id = 'probe' WHERE false",
             "DELETE FROM communication_messages WHERE false",

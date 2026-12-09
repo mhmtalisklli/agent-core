@@ -57,9 +57,14 @@ and delayed reporting remain external risks. An emergency stop cannot recall an 
 `python -m agentcore.local.cli premium plan` refreshes metadata and writes the private plan.
 `premium check-key` performs a read-only eligibility check. `premium status` reads local accounting.
 After acceptance of the exact plan, a local owner uses `premium approve <plan-id>` and confirms the
-operator key and plan phrase. The three work orders run separately in the order architecture,
-statistics, independent. `premium reconcile` only looks up outstanding receipts. The dashboard
-can stop the route using the existing operator-authorized action.
+operator key and plan phrase. On macOS, `premium approve --macos-owner <plan-id>` accepts device
+owner authentication from the active console account in place of manual operator-key entry. It
+still requires an interactive terminal, successful macOS authentication and the exact plan phrase.
+The grant records the authentication method. The three work orders run separately in the order
+architecture, statistics, independent. Local `premium run` and `premium reconcile` use the database
+owner connection to settle existing reservations. The worker role retains append-only permissions
+on platform events. `premium reconcile` only looks up outstanding receipts. The dashboard can stop
+the route using the existing operator-authorized action.
 
 Review findings are proposals until converted into versioned playbooks, instructions or
 deterministic checks through independently measured work. The preparation version does not

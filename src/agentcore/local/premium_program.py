@@ -7,6 +7,7 @@ import asyncio
 import getpass
 import json
 import os
+import subprocess
 import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -37,9 +38,11 @@ def subcommands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -
     premium.add_parser("plan", help="Read endpoint metadata and prepare the one-time plan")
     premium.add_parser("status", help="Read the local premium accounting state")
     premium.add_parser("check-key", help="Inspect premium key limits without inference")
-    premium.add_parser(
-        "approve", help="Confirm a reviewed plan from a local terminal"
-    ).add_argument("plan_id")
+    approval = premium.add_parser("approve", help="Confirm a reviewed plan from a local terminal")
+    approval.add_argument("plan_id")
+    approval.add_argument(
+        "--macos-owner", action="store_true", help="Authenticate in the macOS system dialog"
+    )
     premium.add_parser("run", help="Execute one explicitly approved work order").add_argument(
         "track",
         choices=("architecture", "statistics", "independent"),
@@ -55,14 +58,37 @@ def load_plan(path: Path) -> Plan:
         raise BudgetRejected("transfer_plan_unavailable") from None
 
 
-def confirm(plan: Plan, plan_id: str, settings: Settings) -> None:
+def authenticate_macos_owner() -> None:
+    if sys.platform != "darwin" or os.getuid() == 0:
+        raise BudgetRejected("macos_owner_authentication_unavailable")
+    try:
+        if os.stat("/dev/console").st_uid != os.getuid():
+            raise BudgetRejected("macos_owner_authentication_unavailable")
+        verified = subprocess.run(
+            ["/usr/bin/swift", "scripts/authenticate_macos_owner.swift"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise BudgetRejected("macos_owner_authentication_unavailable") from None
+    if verified.returncode != 0:
+        raise BudgetRejected("macos_owner_authentication_required")
+
+
+def confirm(plan: Plan, plan_id: str, settings: Settings, *, macos_owner: bool = False) -> None:
     if plan.fingerprint() != plan_id:
         raise BudgetRejected("plan_digest_mismatch")
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise BudgetRejected("local_interactive_authorization_required")
-    operator_key = SecretStr(getpass.getpass("Local AgentCore operator key: "))
-    if not same_key(operator_key, settings.operator_token):
-        raise BudgetRejected("operator_authentication_required")
+    if macos_owner:
+        authenticate_macos_owner()
+    else:
+        entered = getpass.getpass("Local AgentCore operator key: ").strip()
+        if not entered.isascii() or not same_key(SecretStr(entered), settings.operator_token):
+            raise BudgetRejected("operator_authentication_required")
     print(json.dumps(plan.outline(), indent=2))
     print("Confirm that this dedicated OpenRouter key uses no BYOK and automatic top-up is off.")
     phrase = "AUTHORIZE " + plan_id[:12]
@@ -119,10 +145,18 @@ def handle(
         plan = load_plan(location)
         transfer = Transfer(sessions, adapter)
         if args.action == "approve":
-            confirm(plan, args.plan_id, settings)
+            confirm(plan, args.plan_id, settings, macos_owner=args.macos_owner)
             sealed = location.parent / f"sealed-{plan.fingerprint()}.json"
             replace_private(sealed, plan.model_dump_json(indent=2).encode())
-            asyncio.run(approve(sessions, adapter, plan, True))
+            asyncio.run(
+                approve(
+                    sessions,
+                    adapter,
+                    plan,
+                    True,
+                    authentication="macos_owner" if args.macos_owner else "operator_token",
+                )
+            )
             print("One-time plan authorized. Production routing remains FREE_ONLY.")
         else:
             with sessions() as db:
