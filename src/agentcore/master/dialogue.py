@@ -14,6 +14,7 @@ from agentcore.communication.contracts import Capability, HistoryMessage
 from agentcore.contracts import Contract, Payload
 from agentcore.master.cloud_scope import public_project_question
 from agentcore.providers.base import ChatMessage, DataClass, ProviderError, ProviderRequest
+from agentcore.providers.efficiency import decision, digest
 from agentcore.providers.router import ModelRouter
 
 ToolName = Annotated[str, StringConstraints(pattern=r"^[a-z_]{1,32}$")]
@@ -133,7 +134,9 @@ class Dialogue:
         command = ProviderRequest(
             model="",
             model_version="",
-            prompt_version="master-dialogue-plan-v1",
+            prompt_version="master-dialogue-plan-v2",
+            purpose="authorized_read_plan",
+            output_limit=448,
             correlation_id=correlation,
             data_class=DataClass.PRIVATE,
             schema_=self.schema(list(catalog), False),
@@ -180,7 +183,7 @@ class Dialogue:
                             update={
                                 "data_class": DataClass.PUBLIC,
                                 "public_sharing_approved": True,
-                                "prompt_version": "master-dialogue-plan-public-v2",
+                                "prompt_version": "master-dialogue-plan-public-v3",
                                 "schema_": self.schema(list(public_tools), False),
                                 "messages": (
                                     ChatMessage(role="system", content=SYSTEM),
@@ -211,6 +214,15 @@ class Dialogue:
                         return DialogueResult(answer, frozenset(scopes), ())
                     return None
                 planned = {call.tool: call for call in reversed(turn.calls) if call.tool in catalog}
+                fingerprints = {digest(call.model_dump(mode="json")) for call in turn.calls}
+                if len(fingerprints) != len(turn.calls) and isinstance(self.router, ModelRouter):
+                    decision(
+                        self.router.sessions,
+                        "duplicate_tool_call",
+                        command.purpose,
+                        agent="master",
+                        extra={"proposed": len(turn.calls), "unique": len(fingerprints)},
+                    )
                 # Keep the first occurrence and the original plan order.
                 ordered = dict.fromkeys(call.tool for call in turn.calls if call.tool in planned)
                 lock = asyncio.Semaphore(MAX_PARALLEL_READS)

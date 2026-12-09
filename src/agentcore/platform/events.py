@@ -27,6 +27,10 @@ class EventKind(StrEnum):
     EVALUATED = "evaluation_completed"
     REGRESSION = "model_regression_detected"
     MODEL_HTTP = "model_http_observed"
+    INFERENCE_ATTEMPT = "inference_attempt"
+    INFERENCE_CACHE = "inference_cache"
+    INFERENCE_DECISION = "inference_decision"
+    PREMIUM = "premium_financial_event"
 
 
 def record(

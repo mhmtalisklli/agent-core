@@ -15,6 +15,7 @@ class ProviderErrorCode(StrEnum):
     INVALID_OUTPUT = "invalid_output"
     BUDGET = "budget_exhausted"
     BUSY = "busy"
+    NO_PROGRESS = "no_progress"
     UNAUTHORIZED = "unauthorized"
 
 
@@ -62,6 +63,9 @@ class ProviderRequest(Contract):
     output_limit: int = Field(default=256, ge=32, le=1024)
     timeout_seconds: float = Field(default=20, gt=0, le=60)
     prompt_version: str
+    purpose: str = Field(default="", max_length=64)
+    evidence_fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    research_task: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
     @property
     def externally_shareable(self) -> bool:

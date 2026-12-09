@@ -12,8 +12,19 @@ from sqlalchemy.orm import Session, sessionmaker
 from agentcore.contracts import Contract, Payload, ProviderUsage
 from agentcore.persistence.models import ModelCallRow
 from agentcore.platform.events import EventKind, record
-from agentcore.providers.base import ChatMessage, ProviderError, ProviderErrorCode, ProviderRequest
+from agentcore.providers.base import ProviderError, ProviderErrorCode, ProviderRequest
 from agentcore.providers.catalog import ModelCatalog, ModelConfig, ProviderRegistry
+from agentcore.providers.efficiency import (
+    cached,
+    circuit_identity,
+    circuit_open_until,
+    decision,
+    identity_for_model,
+    request_identity,
+    save_cache,
+    single_flight,
+    task_usage,
+)
 from agentcore.providers.ollama import InvalidModelOutput
 from agentcore.providers.quota import (
     OPENROUTER_RPD,
@@ -81,7 +92,12 @@ class ModelRouter:
     ) -> UUID:
         now = datetime.now(UTC)
         day, month = self._boundaries(now)
-        ceiling = request.context_limit + request.output_limit
+        estimated_input = sum(len(message.content.encode()) + 24 for message in request.messages)
+        if request.schema_:
+            from json import dumps
+
+            estimated_input += len(dumps(request.schema_, separators=(",", ":")).encode())
+        ceiling = min(request.context_limit, estimated_input + 512) + request.output_limit
         daily_limit = self.settings.model_daily_tokens
         if evaluation:
             daily_limit -= min(6000, daily_limit // 5)
@@ -167,6 +183,9 @@ class ModelRouter:
         duration: int,
         outcome: str,
         http: HttpAttempt,
+        request: ProviderRequest,
+        agent: str,
+        scope: str,
     ) -> None:
         with self.sessions.begin() as session:
             row = session.get(ModelCallRow, identifier)
@@ -176,6 +195,36 @@ class ModelRouter:
                 row.revision = usage.model_version
                 row.input_tokens, row.output_tokens = usage.input_tokens, usage.output_tokens
                 row.api_cost_usd, row.local_compute_ms = usage.api_cost_usd, usage.local_compute_ms
+            record(
+                session,
+                f"inference-attempt:{identifier}",
+                EventKind.INFERENCE_ATTEMPT,
+                row.provider,
+                datetime.now(UTC),
+                {
+                    "call": str(identifier),
+                    "circuit": scope,
+                    "outcome": outcome,
+                    "agent": agent,
+                    "purpose": request.purpose or request.prompt_version,
+                    "prompt": request.prompt_version,
+                    "model": row.model,
+                    "revision": row.revision,
+                    "task": request.research_task,
+                    "latency_ms": duration,
+                    "input_tokens": row.input_tokens,
+                    "output_tokens": row.output_tokens,
+                    "cost_usd": row.api_cost_usd,
+                    "inference": http.inference,
+                    "fallback": row.fallback,
+                    "dispatched": bool(http.inference)
+                    or row.provider in {"ollama", "mock"}
+                    and outcome != "busy",
+                    "charged_tokens": row.input_tokens + row.output_tokens
+                    if row.input_tokens is not None and row.output_tokens is not None
+                    else row.reserved_tokens,
+                },
+            )
             if row.provider not in {"ollama", "mock"}:
                 record(
                     session,
@@ -203,6 +252,51 @@ class ModelRouter:
         trace: Callable[[RoutedAttempt], None] | None = None,
         avoid_provider: str | None = None,
     ) -> T:
+        key = request_identity(owner, request, avoid_provider)
+        guard_key = request.research_task or key
+        with single_flight(self.sessions, guard_key) as acquired:
+            if not acquired:
+                decision(
+                    self.sessions,
+                    "duplicate_in_flight",
+                    request.purpose or request.prompt_version,
+                    agent=agent,
+                    prompt=request.prompt_version,
+                )
+                raise ProviderError(ProviderErrorCode.BUSY)
+            with single_flight(self.sessions, key if guard_key != key else None) as equivalent:
+                if not equivalent:
+                    decision(
+                        self.sessions,
+                        "duplicate_in_flight",
+                        request.purpose or request.prompt_version,
+                        agent=agent,
+                        prompt=request.prompt_version,
+                    )
+                    raise ProviderError(ProviderErrorCode.BUSY)
+                return await self._interpret(
+                    owner,
+                    request,
+                    validate,
+                    agent=agent,
+                    single_attempt=single_attempt,
+                    trace=trace,
+                    avoid_provider=avoid_provider,
+                    key=key,
+                )
+
+    async def _interpret[T](
+        self,
+        owner: UUID,
+        request: ProviderRequest,
+        validate: Callable[[Payload], T],
+        *,
+        agent: str,
+        single_attempt: bool,
+        trace: Callable[[RoutedAttempt], None] | None,
+        avoid_provider: str | None,
+        key: str | None,
+    ) -> T:
         background = request.budget_class == "background_research"
         slot = self._background_slot if background else self._slot
         if not slot.acquire(blocking=False):
@@ -226,18 +320,21 @@ class ModelRouter:
             )
             last = ProviderErrorCode.UNAVAILABLE
             allow_fallback = self.catalog.fallback_enabled and not single_attempt
-            choices = (*models, *models) if len(models) == 1 and allow_fallback else models
-            for index, model in enumerate(choices if allow_fallback else choices[:1]):
-                context_limit = (
-                    min(model.context_limit, request.context_limit)
-                    if priority
-                    else model.context_limit
-                )
-                output_limit = (
-                    min(model.output_limit, request.output_limit)
-                    if priority
-                    else model.output_limit
-                )
+            seen: set[tuple[str, str, str]] = set()
+            for index, model in enumerate(models if allow_fallback else models[:1]):
+                identity = (model.provider, model.model, model.revision)
+                if identity in seen:
+                    decision(
+                        self.sessions,
+                        "duplicate_fallback",
+                        request.purpose or request.prompt_version,
+                        agent=agent,
+                        prompt=request.prompt_version,
+                    )
+                    continue
+                seen.add(identity)
+                context_limit = min(model.context_limit, request.context_limit)
+                output_limit = min(model.output_limit, request.output_limit)
                 if index and last not in {
                     ProviderErrorCode.INVALID_OUTPUT,
                     ProviderErrorCode.TIMEOUT,
@@ -247,8 +344,6 @@ class ModelRouter:
                     ProviderErrorCode.BUDGET,
                     ProviderErrorCode.INVALID_REQUEST,
                 }:
-                    break
-                if index and len(models) == 1 and last != ProviderErrorCode.INVALID_OUTPUT:
                     break
                 previous = str(last) if index else None
                 if sum(len(m.content.encode()) for m in request.messages) > context_limit - 256:
@@ -272,99 +367,211 @@ class ModelRouter:
                         "timeout_seconds": model.timeout_seconds,
                     }
                 )
-                if index and last == ProviderErrorCode.INVALID_OUTPUT:
-                    instruction = ChatMessage(
-                        role="system",
-                        content="Emit only one JSON object matching the provided schema.",
+                scope = circuit_identity(configured, model.provider)
+                now = datetime.now(UTC)
+                cache_key = identity_for_model(key, configured, model.provider) if key else None
+                with self.sessions() as db:
+                    hit = cached(db, cache_key, now) if cache_key else None
+                    until = circuit_open_until(db, scope, now)
+                purpose = request.purpose or request.prompt_version
+                if hit is not None:
+                    try:
+                        result = validate(hit)
+                    except ValueError:
+                        pass
+                    else:
+                        decision(
+                            self.sessions,
+                            "cache_hit",
+                            purpose,
+                            provider=model.provider,
+                            model=model.model,
+                            agent=agent,
+                            prompt=request.prompt_version,
+                            extra={
+                                "saved_input_tokens": sum(
+                                    len(message.content.encode()) for message in configured.messages
+                                )
+                                // 4
+                            },
+                        )
+                        if trace:
+                            trace(
+                                RoutedAttempt(
+                                    provider=model.provider,
+                                    model=model.model,
+                                    outcome="cache_hit",
+                                    fallback_from=previous,
+                                )
+                            )
+                        return result
+                if until and until > now:
+                    decision(
+                        self.sessions,
+                        "circuit_open",
+                        purpose,
+                        provider=model.provider,
+                        model=model.model,
+                        agent=agent,
+                        prompt=request.prompt_version,
+                        extra={"recovery_at": until.isoformat(), "circuit": scope},
                     )
-                    configured = configured.model_copy(
-                        update={
-                            "messages": (instruction, *configured.messages),
-                        }
-                    )
-                try:
-                    reservation = self._reserve(
-                        owner,
-                        configured,
-                        model,
-                        bool(index),
-                        research_priority=priority,
-                        evaluation=request.budget_class == "evaluation",
-                        background=background,
-                    )
-                except ProviderError as error:
-                    last = error.code
+                    last = ProviderErrorCode.INVALID_OUTPUT
                     if trace:
                         trace(
                             RoutedAttempt(
                                 provider=model.provider,
                                 model=model.model,
-                                outcome=last,
+                                outcome="circuit_open",
                                 fallback_from=previous,
                             )
                         )
                     continue
-                provider = self.registry.cloud.get(model.provider)
-                attempt = HttpAttempt()
-                token = http_attempt.set(attempt)
-                local_slot = provider is None and self._local_slot.acquire(blocking=False)
-                start = monotonic()
-                usage = None
-                outcome = "interrupted"
-                try:
-                    if provider is None and not local_slot:
-                        raise ProviderError(ProviderErrorCode.BUSY)
-                    async with asyncio.timeout(model.timeout_seconds):
-                        response = await self.registry.resolve(model.provider).generate(configured)
-                    usage = response.usage
-                    try:
-                        result = validate(response.content)
-                    except ValueError:
-                        raise ProviderError(ProviderErrorCode.INVALID_OUTPUT) from None
-                except (TimeoutError, ProviderError) as error:
-                    last = (
-                        error.code
-                        if isinstance(error, ProviderError)
-                        else ProviderErrorCode.TIMEOUT
-                    )
-                    if isinstance(error, InvalidModelOutput):
-                        usage = error.usage
-                    if last != ProviderErrorCode.INVALID_OUTPUT:
-                        self.last_health = "erişilemiyor"
-                    outcome = last
-                else:
-                    self.last_health = "hazır"
-                    outcome = "validated"
-                    return result
-                finally:
-                    if local_slot:
-                        self._local_slot.release()
-                    http_attempt.reset(token)
-                    elapsed = int((monotonic() - start) * 1000)
-                    if outcome == "validated":
-                        self.latency_ms[model.id] = elapsed
-                    self._record(reservation, usage, elapsed, outcome, attempt)
-                    if trace:
-                        trace(
-                            RoutedAttempt(
-                                provider=model.provider,
-                                model=model.model,
-                                outcome=outcome,
-                                latency_ms=elapsed,
-                                input_tokens=usage.input_tokens if usage else None,
-                                output_tokens=usage.output_tokens if usage else None,
-                                api_cost_usd=usage.api_cost_usd if usage else None,
-                                inference_requests=attempt.inference,
-                                metadata_requests=attempt.metadata,
-                                quota=dict(provider.quota) if provider else {},
-                                quota_observation=attempt.quota,
-                                free_eligibility=attempt.eligibility,
-                                fallback_from=previous,
-                            )
+                with single_flight(self.sessions, scope if until else None) as probe:
+                    if not probe:
+                        last = ProviderErrorCode.INVALID_OUTPUT
+                        decision(
+                            self.sessions,
+                            "circuit_probe_busy",
+                            purpose,
+                            provider=model.provider,
+                            model=model.model,
+                            agent=agent,
+                            prompt=request.prompt_version,
                         )
+                        continue
+                    dispatched = await self._dispatch(
+                        owner,
+                        configured,
+                        model,
+                        validate,
+                        agent=agent,
+                        trace=trace,
+                        previous=previous,
+                        fallback=bool(index),
+                        priority=priority,
+                        background=background,
+                        scope=scope,
+                        cache_key=cache_key,
+                    )
+                    if not isinstance(dispatched, ProviderError):
+                        return dispatched
+                    last = dispatched.code
             raise ProviderError(last)
         finally:
             slot.release()
+
+    async def _dispatch[T](
+        self,
+        owner: UUID,
+        configured: ProviderRequest,
+        model: ModelConfig,
+        validate: Callable[[Payload], T],
+        *,
+        agent: str,
+        trace: Callable[[RoutedAttempt], None] | None,
+        previous: str | None,
+        fallback: bool,
+        priority: bool,
+        background: bool,
+        scope: str,
+        cache_key: str | None,
+    ) -> T | ProviderError:
+        if configured.research_task:
+            with self.sessions() as db:
+                calls, tokens = task_usage(db, configured.research_task)
+            if calls >= 6 or tokens + configured.context_limit + configured.output_limit > 16_384:
+                decision(
+                    self.sessions,
+                    "research_loop_stopped",
+                    configured.purpose,
+                    provider=model.provider,
+                    model=model.model,
+                    agent=agent,
+                    prompt=configured.prompt_version,
+                    extra={"requests": calls, "tokens": tokens},
+                )
+                return ProviderError(ProviderErrorCode.NO_PROGRESS)
+        try:
+            reservation = self._reserve(
+                owner,
+                configured,
+                model,
+                fallback,
+                research_priority=priority,
+                evaluation=configured.budget_class == "evaluation",
+                background=background,
+            )
+        except ProviderError as error:
+            last = error.code
+            if trace:
+                trace(
+                    RoutedAttempt(
+                        provider=model.provider,
+                        model=model.model,
+                        outcome=last,
+                        fallback_from=previous,
+                    )
+                )
+            return error
+        provider = self.registry.cloud.get(model.provider)
+        attempt = HttpAttempt()
+        token = http_attempt.set(attempt)
+        local_slot = provider is None and self._local_slot.acquire(blocking=False)
+        start = monotonic()
+        usage = None
+        outcome = "interrupted"
+        try:
+            if provider is None and not local_slot:
+                raise ProviderError(ProviderErrorCode.BUSY)
+            async with asyncio.timeout(model.timeout_seconds):
+                response = await self.registry.resolve(model.provider).generate(configured)
+            usage = response.usage
+            try:
+                result = validate(response.content)
+            except ValueError:
+                raise ProviderError(ProviderErrorCode.INVALID_OUTPUT) from None
+        except (TimeoutError, ProviderError) as error:
+            last = error.code if isinstance(error, ProviderError) else ProviderErrorCode.TIMEOUT
+            if isinstance(error, InvalidModelOutput):
+                usage = error.usage
+            if last != ProviderErrorCode.INVALID_OUTPUT:
+                self.last_health = "erişilemiyor"
+            outcome = last
+            return ProviderError(last)
+        else:
+            self.last_health = "hazır"
+            outcome = "validated"
+            if cache_key:
+                with self.sessions.begin() as db:
+                    save_cache(db, cache_key, model.provider, response.content, datetime.now(UTC))
+            return result
+        finally:
+            if local_slot:
+                self._local_slot.release()
+            http_attempt.reset(token)
+            elapsed = int((monotonic() - start) * 1000)
+            if outcome == "validated":
+                self.latency_ms[model.id] = elapsed
+            self._record(reservation, usage, elapsed, outcome, attempt, configured, agent, scope)
+            if trace:
+                trace(
+                    RoutedAttempt(
+                        provider=model.provider,
+                        model=model.model,
+                        outcome=outcome,
+                        latency_ms=elapsed,
+                        input_tokens=usage.input_tokens if usage else None,
+                        output_tokens=usage.output_tokens if usage else None,
+                        api_cost_usd=usage.api_cost_usd if usage else None,
+                        inference_requests=attempt.inference,
+                        metadata_requests=attempt.metadata,
+                        quota=dict(provider.quota) if provider else {},
+                        quota_observation=attempt.quota,
+                        free_eligibility=attempt.eligibility,
+                        fallback_from=previous,
+                    )
+                )
 
     def candidates(self, agent: str, request: ProviderRequest) -> tuple[ModelConfig, ...]:
         local = {"ollama", "mock"}
@@ -397,14 +604,16 @@ class ModelRouter:
                 key=lambda model: (model.provider in local) == (strategy == "FREE_CLOUD_FIRST")
             )
             if allow_external and agent == "football_analysis" and strategy == "FREE_CLOUD_FIRST":
-                measured = self._recent_quality()
+                measured = self._recent_quality(request.prompt_version)
 
                 def rank(model: ModelConfig) -> tuple[bool, float, int, int]:
                     cloud = self.registry.cloud.get(model.provider)
-                    quality, latency = measured.get((model.provider, model.model), (0.75, 12_000))
+                    quality, latency = measured.get(
+                        (model.provider, model.model), (model.quality_score or 0.75, 12_000)
+                    )
                     return (
                         model.provider in local,
-                        -(model.quality_score or quality),
+                        -quality,
                         latency,
                         -(cloud.quota.get("x-ratelimit-remaining-requests", 1) if cloud else 0),
                     )
@@ -420,7 +629,7 @@ class ModelRouter:
             )
         return tuple(items)
 
-    def _recent_quality(self) -> dict[tuple[str, str], tuple[float, int]]:
+    def _recent_quality(self, prompt_version: str) -> dict[tuple[str, str], tuple[float, int]]:
         with self.sessions() as session:
             rows = session.execute(
                 select(
@@ -432,10 +641,7 @@ class ModelRouter:
                 )
                 .where(
                     ModelCallRow.created_at >= datetime.now(UTC) - timedelta(days=7),
-                    (
-                        ModelCallRow.prompt_version.startswith("football-study-")
-                        | ModelCallRow.prompt_version.startswith("master-dialogue-plan-public")
-                    ),
+                    ModelCallRow.prompt_version == prompt_version,
                 )
                 .group_by(ModelCallRow.provider, ModelCallRow.model)
             )

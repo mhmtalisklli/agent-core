@@ -48,7 +48,7 @@ def request():
     )
 
 
-def test_router_repairs_once_and_keeps_unknown_usage(settings, service):
+def test_router_does_not_repeat_rejected_context_and_keeps_unknown_usage(settings, service):
     class Fake:
         async def generate(self, request):
             nonlocal calls
@@ -71,6 +71,9 @@ def test_router_repairs_once_and_keeps_unknown_usage(settings, service):
         update={"model_daily_tokens": 10_000_000, "model_monthly_tokens": 20_000_000}
     )
     router = ModelRouter(ample, service.sessions, catalog(), registry)
+    with pytest.raises(ProviderError, match="invalid_output"):
+        asyncio.run(router.interpret(owner, request(), Intent.model_validate))
+    assert calls == 1
     result = asyncio.run(router.interpret(owner, request(), Intent.model_validate))
     assert result.kind == "status" and calls == 2
     with service.sessions.begin() as session:
@@ -81,7 +84,7 @@ def test_router_repairs_once_and_keeps_unknown_usage(settings, service):
         ).all()
         assert [(row.outcome, row.fallback, row.input_tokens) for row in rows] == [
             ("invalid_output", False, None),
-            ("validated", True, None),
+            ("validated", False, None),
         ]
 
 

@@ -249,7 +249,11 @@ class CloudProvider:
                 "json_schema": {
                     "name": "agentcore_intent",
                     "schema": request.schema_,
-                    "strict": True,
+                    "strict": (
+                        self.provider != "groq"
+                        or request.model in {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}
+                    )
+                    and is_closed_schema(request.schema_),
                 },
             },
         }
@@ -260,7 +264,8 @@ class CloudProvider:
             body["tool_choice"] = {"type": "function", "function": {"name": "record_number"}}
         if self.provider == "groq" and request.model.startswith("openai/gpt-oss-"):
             body["reasoning_effort"] = "low"
-            body["reasoning_format"] = "hidden"
+            if not request.schema_ or request.native_read_plan:
+                body["reasoning_format"] = "hidden"
             if request.native_read_plan:
                 body.pop("response_format", None)
                 body["tools"] = [
@@ -403,6 +408,23 @@ class CloudProvider:
         except (KeyError, IndexError, TypeError, ValueError, StopIteration):
             raise InvalidModelOutput(usage) from None
         return ProviderResponse(content=parsed, usage=usage)
+
+
+def is_closed_schema(value: object) -> bool:
+    if not isinstance(value, dict):
+        return False
+    if value.get("type") == "object":
+        properties, required = value.get("properties"), value.get("required")
+        return (
+            isinstance(properties, dict)
+            and isinstance(required, list)
+            and value.get("additionalProperties") is False
+            and set(properties) == set(required)
+            and all(is_closed_schema(item) for item in properties.values())
+        )
+    if value.get("type") == "array":
+        return is_closed_schema(value.get("items"))
+    return "type" in value or "enum" in value
 
 
 def observed_revision(reply: dict[str, Any], fallback: str) -> str:

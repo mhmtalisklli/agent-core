@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 
 from agentcore.contracts import RunStatus
 from agentcore.dashboard.contracts import ActionRequest, ActionResult, Page, Period, SystemStatus
+from agentcore.dashboard.efficiency import summary as efficiency_summary
 from agentcore.dashboard.operations import (
     Activity,
     ActivityQuery,
@@ -168,6 +169,10 @@ def install(
     @app.get(f"{ROOT}/usage")
     def providers(period: Annotated[Period, Query()]) -> dict[str, Any]:
         return usage.snapshot(runtime.model_catalogs(), period)
+
+    @app.get(f"{ROOT}/efficiency")
+    def efficiency(period: Annotated[Period, Query()]) -> dict[str, Any]:
+        return efficiency_summary(usage.store, period)
 
     @app.get(f"{ROOT}/calls")
     def ledger(opts: Annotated[UsageQuery, Query()]) -> Page[Call]:

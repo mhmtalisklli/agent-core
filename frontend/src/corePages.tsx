@@ -182,7 +182,7 @@ const occurrenceColumns: Column<RecordData>[] = [
   { key: 'run', title: 'Çalıştırma', cell: row => row.run_id ? <LinkRow href={href('tasks', row.run_id)}>{short(row.run_id)}</LinkRow> : '—' },
 ]
 
-const actionName: Record<string, string> = { cancel: 'Görevi iptal et', retry: 'Zamanlanmış görevi yeniden dene', pause: 'Planı duraklat', resume: 'Planı sürdür' }
+const actionName: Record<string, string> = { cancel: 'Görevi iptal et', retry: 'Zamanlanmış görevi yeniden dene', pause: 'Planı duraklat', resume: 'Planı sürdür', stop_premium: 'Ücretli işlemleri acil durdur' }
 
 function ActionForm({ choices, target, done }: { choices: string[]; target: string; done: () => void }) {
   const [action, setAction] = useState('')
@@ -213,7 +213,7 @@ function ActionForm({ choices, target, done }: { choices: string[]; target: stri
       setConfirmed(false)
     }
   }
-  return <>{choices.length > 0 && <div className="action-group">{choices.map(item => <button key={item} className={item === 'cancel' ? 'btn danger' : 'btn'} onClick={() => { setAction(item); setConfirmed(false) }}>{actionName[item]}</button>)}</div>}
+  return <>{choices.length > 0 && <div className="action-group">{choices.map(item => <button key={item} className={(item === 'cancel' || item === 'stop_premium') ? 'btn danger' : 'btn'} onClick={() => { setAction(item); setConfirmed(false) }}>{actionName[item]}</button>)}</div>}
     {action && <form className="confirm" onSubmit={perform} aria-label={actionName[action]}>
       <strong>{actionName[action]}</strong>
       <label className="field"><span>Yerel işletici anahtarı</span><input type="password" name="credential" autoComplete="off" required className="filter" /></label>
@@ -314,9 +314,70 @@ export function ActivityPage({ detail, close, initialCorrelation }: PageProps & 
   </>
 }
 
+function Efficiency({ data, refresh }: { data: RecordData; refresh: () => void }) {
+  const [group, setGroup] = useState('model')
+  const premium = object(data.premium), limits = object(premium.limits), decisions = object(data.decisions)
+  const cash = (value: unknown) => usd(Number(value ?? 0))
+  return <div className="dashboard-stack">
+    <Panel title="Ücretsiz yapay zekâ kullanımı" subtitle="Yeni ölçüm kayıtları ve doğrulanan sonuçlar">
+      <Facts items={[
+        ['Gerçek istek', num(data.physical_requests)], ['Doğrulanan yanıt', num(data.validated)],
+        ['Giriş / çıkış tokenı', `${num(data.input_tokens)} / ${num(data.output_tokens)}`],
+        ['İstek başına token', num(data.average_tokens, 1)], ['Fiyatı doğrulanamayan istek', num(data.unknown_cost)],
+        ['Önbellekten karşılanan', num(decisions.cache_hit ?? 0)],
+        ['Eşzamanlı eşdeğer istek engellendi', num(decisions.duplicate_in_flight ?? 0)],
+        ['Tekrarlı geçiş engellendi', num(decisions.duplicate_fallback ?? 0)],
+        ['Sonlandırılan veya önlenen döngü', num((numeric(decisions.research_loop_stopped) ?? 0) + (numeric(decisions.duplicate_tool_call) ?? 0))],
+        ['Geçici devre kesici engeli', num(decisions.circuit_open ?? 0)],
+        ['Önceki başarısızlık sonrası sağlayıcı geçişi', num(data.fallbacks)],
+        ['Önbellekle tahmini kazanılan giriş tokenı', num(data.estimated_cached_input_tokens)],
+        ['Deneye bağlanan sağlayıcı katkısı', Object.entries(object(data.successful_experiments)).map(([key, value]) => `${label(key)} ${num(value)}`).join(' · ') || 'Ölçüm bekleniyor'],
+      ]} />
+    </Panel>
+    {Boolean(data.benchmark) && <Panel title="Ölçülen istem tasarrufu" subtitle="Yerel modelde aynı üç sentetik araştırma sorusu, ikişer deneme">
+      <Table<RecordData> rows={Object.entries(object(data.benchmark)).map(([phase, value]) => ({ phase, ...object(value) }))} rowKey={rowId} columns={[
+        { key: 'phase', title: 'Akış', cell: row => row.phase === 'old' ? 'Önceki' : 'Güncel' },
+        { key: 'requests', title: 'Gerçek istek', numeric: true, cell: row => num(row.requests) },
+        { key: 'completed', title: 'Tamamlanan', cell: row => `${num(row.completed)} / ${num(row.cases)}` },
+        { key: 'tokens', title: 'Giriş / çıkış tokenı', cell: row => `${num(row.input_tokens)} / ${num(row.output_tokens)}` },
+        { key: 'latency', title: 'Ortanca süre', numeric: true, cell: row => `${num(row.median_ms)} ms` },
+      ]} />
+    </Panel>}
+    <Panel title="Ücretli araştırma bütçesi" subtitle="Günlük bütçe UTC gece yarısında ayrılır">
+      <Facts items={[
+        ['Durum', premium.premium_enabled ? 'Etkin' : 'Kapalı · Yalnız ücretsiz işlemler'],
+        ['Acil durdurma', premium.emergency_stop ? 'Etkin' : 'Beklemede'],
+        ['Deney / günlük / görev sınırı', `${cash(limits.total)} / ${cash(limits.daily)} / ${cash(limits.task)}`],
+        ['Gerçekleşen / ayrılan', `${cash(premium.actual_usd)} / ${cash(premium.reserved_usd)}`],
+        ['Kalan deney / günlük', `${cash(premium.remaining_usd)} / ${cash(premium.daily_remaining_usd)}`],
+      ]} />
+      {!premium.emergency_stop && <ActionForm choices={['stop_premium']} target="premium" done={refresh} />}
+      <small>Daha önce sağlayıcıya ulaşan istekler sonradan faturalandırılabilir.</small>
+      {Object.entries(object(premium.rejected)).map(([key, value]) => <small key={key} className="cell-sub">{label(key)} · {num(value)}</small>)}
+    </Panel>
+    <Panel title="Kullanım dökümü"><Select title="Grupla" value={group} options={[[ 'model', 'Model'], ['agent', 'Ajan'], ['task', 'Araştırma görevi']]} onChange={setGroup} />
+      <Table rows={rows(data.groups).filter(row => row.group === group)} rowKey={rowId} columns={[
+        { key: 'name', title: 'Kapsam', cell: row => <>{group === 'task' ? label(row.purpose) : label(row.name)}<small className="cell-sub">{label(row.provider)}{group === 'task' && row.name !== row.purpose ? ` · ${short(row.name, 10)}` : ''}</small></> },
+        { key: 'requests', title: 'Gerçek istek', numeric: true, cell: row => num(row.requests) },
+        { key: 'ok', title: 'Doğrulanan', numeric: true, cell: row => num(row.validated) },
+        { key: 'tokens', title: 'Giriş / çıkış tokenı', cell: row => `${num(row.input_tokens)} / ${num(row.output_tokens)}` },
+        { key: 'cost', title: 'Ölçülen maliyet', cell: row => <>{usd(row.cost_usd)}<small className="cell-sub">{num(row.unknown_cost)} belirsiz</small></> },
+      ]} />
+    </Panel>
+    <Panel title="Yapılandırılmış yanıt devreleri"><Table rows={rows(data.circuits)} rowKey={rowId} columns={[
+      { key: 'model', title: 'Model', cell: row => <>{label(row.provider)} · {string(row.model)}</> },
+      { key: 'purpose', title: 'İş türü', cell: row => label(row.purpose) },
+      { key: 'status', title: 'Son durum', cell: row => label(row.last_outcome) },
+      { key: 'recovery', title: 'Yeniden kontrol zamanı', cell: row => dateTime(row.recovery_at) },
+    ]} /></Panel>
+  </div>
+}
+
 export function UsagePage({ detail, close }: PageProps) {
+  const [view, setView] = useState('usage')
   const filters = useFilters('usage', { start: localDay(6), end: localDay() })
   const summary = useRemote<RecordData>(endpoint('/usage', { start: filters.values.start, end: filters.values.end }), 20_000)
+  const efficiency = useRemote<RecordData>(view === 'efficiency' ? endpoint('/efficiency', { start: filters.values.start, end: filters.values.end }) : undefined, 25_000)
   const ledger = useRemote<Page>(endpoint('/calls', filters.values), 14_000)
   const coverage = useRemote<RecordData>(endpoint(`${football}/coverage`), 60_000)
   const call = useRemote<RecordData | null>(detail ? endpoint(`/calls/${encodeURIComponent(detail)}`) : undefined)
@@ -340,7 +401,9 @@ export function UsagePage({ detail, close }: PageProps) {
     { key: 'duration_ms', title: 'Gecikme', sortable: true, numeric: true, cell: row => row.duration_ms === null ? '—' : `${num(row.duration_ms)} ms` },
     { key: 'cost', title: 'Maliyet', numeric: true, cell: row => usd(row.cost_usd) },
   ]
-  return <><PageTitle title="API ve Kotalar" detail="Gerçek kullanım, sağlayıcı geçişleri ve ölçülen ücretsiz sınırlar" actions={<><Badge value="healthy">FREE_ONLY</Badge><Live asOf={ledger.asOf} stale={Boolean(ledger.error)} refresh={() => { ledger.refresh(); summary.refresh(); coverage.refresh() }} /></>} />
+  return <><PageTitle title="API ve Kotalar" detail="Gerçek kullanım, sağlayıcı geçişleri ve ölçülen ücretsiz sınırlar" actions={<><Badge value="healthy">FREE_ONLY</Badge><Live asOf={ledger.asOf} stale={Boolean(ledger.error)} refresh={() => { ledger.refresh(); summary.refresh(); coverage.refresh(); efficiency.refresh() }} /></>} />
+    <Tabs active={view} change={setView} name="API kullanımı görünümü" items={[[ 'usage', 'Kota ve istekler'], ['efficiency', 'Yapay zekâ verimliliği ve bütçe']]} />
+    {view === 'efficiency' ? <RemoteContent remote={efficiency}>{data => <Efficiency data={data} refresh={efficiency.refresh} />}</RemoteContent> : <>
     <div className="dashboard-stack"><div className="filters standalone wrap"><Select title="Sağlayıcı" all="Tümü" value={filters.values.provider} options={options(choices)} onChange={value => filters.set('provider', value)} />
       <DateFields values={filters.values} set={filters.set} /><Search placeholder="Model veya sonuç ara" value={filters.values.q} onChange={value => filters.set('q', value)} /></div>
       <RemoteContent remote={summary}>{data => <><div className="provider-grid">{choices.filter(id => id !== 'pitchapi' && (!filters.values.provider || id === filters.values.provider)).map(id => {
@@ -370,6 +433,7 @@ export function UsagePage({ detail, close }: PageProps) {
       {filters.values.provider !== 'pitchapi' && <Panel title="Çağrı kayıtları"><RemoteContent remote={ledger}>{data => <><Table rows={data.items} columns={columns} rowKey={rowId}
         onSort={filters.sort} sort={String(filters.values.sort)} direction={String(filters.values.direction)} /><Pagination page={data} change={value => filters.set('page', value)} /></>}</RemoteContent></Panel>}
     </div>
+    </>}
     {detail && <Drawer title="Sağlayıcı işlem kaydı" overline={short(detail, 18)} close={close}><RemoteContent remote={call}>{data => data ? <>
       <Facts items={[[ 'Zaman', dateTime(data.at)], ['Sağlayıcı', label(data.provider)], ['Model', string(data.model)], ['Ücretsiz erişim doğrulaması', string(data.eligibility)], ['Çıkarım', num(data.inference)]]} />
       <Panel title="Güvenli işlem özeti"><Structured value={{ quota: data.quota, response: data.response }} /></Panel>

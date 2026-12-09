@@ -233,10 +233,21 @@ def capacity(
                 continue
             checked.add(key)
             reset, remaining = data.reset_at, data.remaining
+            since = row.created_at
+            if (
+                provider == "gemini"
+                and data.window == "day"
+                and data.limit is not None
+                and reset
+                and reset <= now < pacific_day_end(reset)
+            ):
+                # QuotaFailure is a measured limit for this project/model. Track consumption
+                # from the new Pacific day even before the next quota failure.
+                remaining, since, reset = data.limit, reset, pacific_day_end(reset)
             if not reset or reset <= now or remaining is None:
                 continue
             after = calls.where(
-                (ModelCallRow.created_at >= row.created_at)
+                (ModelCallRow.created_at >= since)
                 | (ModelCallRow.outcome == "reserved")
                 & (ModelCallRow.created_at > now - timedelta(minutes=1))
             )

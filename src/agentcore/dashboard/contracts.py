@@ -69,7 +69,7 @@ class SystemStatus(Contract):
 
 
 class ActionRequest(Contract):
-    operation: Literal["pause", "resume", "cancel", "retry"]
+    operation: Literal["pause", "resume", "cancel", "retry", "stop_premium"]
     target: str = Field(min_length=1, max_length=64)
     request_id: UUID
     confirm: Literal[True]

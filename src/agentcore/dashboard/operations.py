@@ -14,6 +14,7 @@ from agentcore.dashboard.read import ReadStore, like, page_of, slice_of, utc_ran
 from agentcore.persistence.models import AttemptRow, ModelCallRow, RunEventRow, RunRow
 from agentcore.platform.models import OccurrenceRow, PlatformEventRow, ScheduleRow
 from agentcore.platform.scheduler import Scheduler
+from agentcore.providers.premium_budget import kill
 from agentcore.services.runs import Conflict, InvalidInput, NotFound, RunService
 
 
@@ -567,7 +568,12 @@ class Operations:
             )
         if Capability.SUBMIT not in capabilities:
             raise NotFound("Operation not authorized")
-        scheduler.control(request.target, request.operation, owner, request.request_id)
+        if request.operation == "stop_premium":
+            if request.target != "premium":
+                raise InvalidInput("Invalid premium target")
+            kill(self.runs.sessions, actor)
+        else:
+            scheduler.control(request.target, request.operation, owner, request.request_id)
         return ActionResult(operation=request.operation, target=request.target)
 
     def activity(self, opts: ActivityQuery) -> Page[Activity]:
