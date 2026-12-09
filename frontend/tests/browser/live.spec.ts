@@ -212,22 +212,42 @@ test('learning and inference budget panels display persisted evidence without ac
 })
 
 
-test('the one-time transfer shows the reviewed prices and no paid authorization', async ({ page, request }) => {
+test('the one-time transfer shows the reviewed prices and the recorded stage', async ({ page, request }) => {
   const headers = { 'X-AgentCore-Client': 'dashboard' }
   const response = await request.get('/api/control/efficiency', { headers })
   expect(response.ok()).toBeTruthy()
-  const result = await response.json()
-  test.skip(!result.premium.transfer.plan, 'The local installation has no prepared transfer plan')
-  expect(result.premium.mode).toBe('FREE_ONLY')
-  expect(result.premium.transfer.authorized).toBe(false)
-  expect(result.premium.transfer.protected_reserve_usd).toBe('4')
-  expect(result.premium.reserved_usd).toBe('0')
+  const { premium } = await response.json()
+  const { transfer } = premium
+  test.skip(!transfer.plan, 'The local installation has no prepared transfer plan')
+  expect(premium.mode).toBe('FREE_ONLY')
+  expect(transfer.protected_reserve_usd).toBe('4')
   await page.goto('/#usage')
   await page.getByRole('tab', { name: 'Yapay zekâ verimliliği ve bütçe' }).click()
   const plan = page.getByRole('heading', { name: 'Tek seferlik bilgi aktarımı' })
   await expect(plan).toBeVisible()
-  await expect(page.getByText('Hazır · Etkinleştirme onayı bekleniyor')).toBeVisible()
+  if (transfer.settled) {
+    expect(premium.premium_enabled).toBe(false)
+    expect(transfer.authorized).toBe(false)
+    expect(premium.reserved_usd).toBe('0')
+    await expect(page.getByText('Ücretli istekler sonuçlandı')).toBeVisible()
+    for (const [scope, review] of Object.entries(transfer.tracks)) {
+      const track = transfer.plan.planned_tracks.find((row: { track: string }) => row.track === scope)
+      const row = page.getByRole('row').filter({ hasText: track.revision })
+      const status = (review as { status: string }).status
+      expect(['validated_review', 'invalid_review']).toContain(status)
+      await expect(row.locator('summary')).toContainText(status === 'validated_review' ? 'Yanıt doğrulandı' : 'Yanıt doğrulanamadı')
+    }
+  } else {
+    const subtitle = transfer.authorized ? 'Yerel operatör onayı kaydedildi' : 'Hazır · Etkinleştirme onayı bekleniyor'
+    await expect(page.getByText(subtitle)).toBeVisible()
+  }
   for (const name of ['openai/gpt-6.2-astra', 'google/gemini-4-neon', 'anthropic/claude-opus-5.5']) {
-    await expect(page.getByRole('cell', { name: new RegExp(name) })).toBeVisible()
+    const track = transfer.plan.planned_tracks.find((row: { model: string }) => row.model === name)
+    expect(track).toBeDefined()
+    await expect(page.getByRole('row').filter({ hasText: track.revision })).toContainText(name)
+  }
+  if (transfer.comparison) {
+    await page.getByText('Yerel model ölçümü', { exact: true }).click()
+    await expect(page.getByText(`${transfer.baseline.grounded_selection} → ${transfer.comparison.grounded_selection}`, { exact: true }).first()).toBeVisible()
   }
 })
