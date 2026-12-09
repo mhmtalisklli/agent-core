@@ -72,3 +72,11 @@ def grant_runtime_permissions(
         sql.SQL("GRANT SELECT, INSERT, UPDATE ON football.request_usage TO {}").format(target)
     )
     connection.execute(sql.SQL("GRANT SELECT, INSERT ON football.research TO {}").format(target))
+    connection.execute(
+        sql.SQL("GRANT SELECT, INSERT ON football.statpal_observations TO {}").format(target)
+    )
+    connection.execute(
+        sql.SQL("GRANT EXECUTE ON FUNCTION football.expire_statpal_observations() TO {}").format(
+            target
+        )
+    )

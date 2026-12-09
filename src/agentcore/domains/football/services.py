@@ -29,6 +29,7 @@ from agentcore.domains.football.providers import (
 )
 from agentcore.domains.football.repositories import FootballRepository
 from agentcore.domains.football.research.service import Research
+from agentcore.domains.football.statpal_lifecycle import scheduled as scheduled_statpal
 
 
 class FootballService:
@@ -405,6 +406,9 @@ class FootballService:
         )
         agents[("football_pitch_acquisition", "1.0.0")] = typed_agent(
             FootballInput, partial(scheduled_bulk, self)
+        )
+        agents[("football_statpal_acquisition", "1.0.0")] = typed_agent(
+            FootballInput, partial(scheduled_statpal, self)
         )
         schemas.register("football.daily-input@1", DailyInput)
         schemas.register("football.daily-report@1", DailyReport)

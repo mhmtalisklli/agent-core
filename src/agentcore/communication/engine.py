@@ -591,7 +591,10 @@ class CommunicationEngine:
             platform = repo.platform_notifications(self.account_id) if self.master.scheduler else ()
             for platform_event, run, conversation in platform:
                 details, priority = self.master.platform_notification(
-                    platform_event.kind, run.id, platform_event.data.get("severity") == "critical"
+                    platform_event.kind,
+                    run.id,
+                    platform_event.data.get("severity") == "critical",
+                    platform_event.data,
                 )
                 identity = repo.identity(conversation.id)
                 suppressed = (

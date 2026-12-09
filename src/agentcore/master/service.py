@@ -20,7 +20,7 @@ from agentcore.communication.contracts import (
     OperatorIdentity,
     ResponseStyle,
 )
-from agentcore.contracts import ApprovalDecision, RunStatus, StartRun
+from agentcore.contracts import ApprovalDecision, Payload, RunStatus, StartRun
 from agentcore.domains.football.daily.count_lifecycle import TITLES
 from agentcore.domains.football.pitch_bulk import statistics_match_count
 from agentcore.domains.football.research.models import MODEL_VERSION, NAMES
@@ -493,8 +493,31 @@ class MasterAgent:
         return "Ali, başlattığın iş devam etmek için onayını bekliyor."
 
     def platform_notification(
-        self, kind: str, run_id: UUID, critical: bool = False
+        self, kind: str, run_id: UUID, critical: bool = False, data: Payload | None = None
     ) -> tuple[str, NotificationPriority]:
+        if kind == "source_trial_expiring" and data:
+            threshold, until = data.get("threshold"), data.get("expires_at")
+            if type(threshold) is int and threshold in (72, 48, 24) and isinstance(until, str):
+                try:
+                    expiry = datetime.fromisoformat(until)
+                    if expiry.tzinfo is None:
+                        raise ValueError
+                    local = expiry.astimezone(ZoneInfo("Europe/Istanbul")).strftime(
+                        "%d.%m.%Y %H.%M"
+                    )
+                except ValueError:
+                    pass
+                else:
+                    renewal = (
+                        " Sağlayıcı otomatik yenilemenin kapalı olduğunu doğruladı."
+                        if data.get("renewal") == "off"
+                        else " Sağlayıcı hesabındaki yenileme durumunu kontrol et."
+                    )
+                    return (
+                        f"StatPal denemesinin bitmesine {threshold} saatten az kaldı. "
+                        f"Bitiş {local} (İstanbul). Veri alımı bitişten önce durur.{renewal}",
+                        NotificationPriority.HIGH,
+                    )
         labels = {
             "service_degraded": (
                 "AgentCore sağlık denetimi bir aksama doğruladı.",

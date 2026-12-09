@@ -191,6 +191,18 @@ source = "run"
 terminal = true
 
 [[workflows]]
+id = "football_statpal_acquisition"
+version = "1.0.0"
+entrypoint = "acquire"
+
+[[workflows.nodes]]
+id = "acquire"
+agent = "football_statpal_acquisition"
+agent_version = "1.0.0"
+source = "run"
+terminal = true
+
+[[workflows]]
 id = "football_daily_research"
 version = "1.0.0"
 entrypoint = "research"

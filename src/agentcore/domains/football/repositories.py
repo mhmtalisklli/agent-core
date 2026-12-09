@@ -2,7 +2,7 @@ from datetime import UTC, date, datetime
 from hashlib import sha256
 from typing import Any
 
-from sqlalchemy import Date, DateTime, Integer, String, func, select, text, tuple_
+from sqlalchemy import BigInteger, Date, DateTime, Integer, String, func, select, text, tuple_
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, Session, mapped_column, sessionmaker
 from sqlalchemy.sql import ColumnElement, Select
@@ -37,6 +37,8 @@ class UsageRow(Base):
     day: Mapped[date] = mapped_column(Date, primary_key=True)
     requests: Mapped[int]
     last_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    received_bytes: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    held_bytes: Mapped[int] = mapped_column(BigInteger, server_default="0")
 
 
 def identity(item: Fixture) -> str:

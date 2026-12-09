@@ -128,6 +128,14 @@ resume_after_deadline = true
 notify_on_success = false
 
 [[schedules]]
+id = "football_statpal_acquisition"
+workflow = "football_statpal_acquisition"
+cron = "2,17,32,47 * * * *"
+max_duration_seconds = 175
+priority = 5
+notify_on_success = false
+
+[[schedules]]
 id = "football_daily_refresh"
 workflow = "football_daily_preparation"
 cron = "45 7 * * *"

@@ -1,0 +1,224 @@
+import asyncio
+import gzip
+import json
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
+from uuid import uuid4
+
+import pytest
+from pydantic import SecretStr
+from sqlalchemy import delete, select
+
+from agentcore.domains.football.daily.specialists import statpal_lineup_context
+from agentcore.domains.football.providers import ProviderFault
+from agentcore.domains.football.repositories import FootballRepository, UsageRow
+from agentcore.domains.football.research.store import ResearchRow, ResearchStore
+from agentcore.domains.football.services import FootballService
+from agentcore.domains.football.statpal_access import Response, StatPalClient, Trial, key_binding
+from agentcore.domains.football.statpal_acquisition import Work, acquire, run_work
+from agentcore.domains.football.statpal_catalog import Catalog, League
+from agentcore.domains.football.statpal_lifecycle import notice
+from agentcore.domains.football.statpal_store import StatPalObservationRow, expire, preserve
+from agentcore.platform.models import PlatformEventRow
+
+pytestmark = pytest.mark.postgres
+KEY = SecretStr("synthetic-statpal-example-only")
+
+
+@pytest.fixture
+def isolated_statpal(service):
+    yield
+    with service.sessions.begin() as db:
+        db.execute(delete(UsageRow).where(UsageRow.provider == "statpal"))
+        db.execute(delete(ResearchRow).where(ResearchRow.kind.startswith("statpal_")))
+        db.execute(delete(StatPalObservationRow))
+        db.execute(delete(PlatformEventRow).where(PlatformEventRow.source == "statpal"))
+
+
+def verified(now, **changes):
+    data = {
+        "expires_at": now + timedelta(days=3),
+        "verified_at": now - timedelta(hours=1),
+        "evidence_reference": "Synthetic written rights fixture",
+        "key_binding": key_binding(KEY),
+        "request_limit": 100,
+        "bandwidth_bytes": 100_000_000,
+        "reset_timezone": "UTC",
+        "no_request_charges": True,
+        "automated_access": True,
+        "local_storage": True,
+        "raw_retention": "during_trial",
+    }
+    return Trial.model_validate(data | changes)
+
+
+@pytest.mark.usefixtures("isolated_statpal")
+def test_statpal_budget_is_atomic_and_does_not_persist_query_secrets(service):
+    now = datetime.now(UTC)
+    body = gzip.compress(
+        json.dumps({"request_count": 6, "access_key": KEY.get_secret_value()}).encode()
+    )
+    sent = []
+
+    def reply(path, params, _maximum):
+        assert path == "/api/user-request-count"
+        assert params["access_key"] == KEY.get_secret_value()
+        sent.append(path)
+        return Response(200, body, "gzip")
+
+    with pytest.raises(ProviderFault, match="statpal_trial_unverified"):
+        StatPalClient(service.sessions, KEY, transport=reply).fetch("usage", {})
+    client = StatPalClient(
+        service.sessions, KEY, trial=verified(now, request_limit=1), transport=reply
+    )
+
+    def attempt(_):
+        try:
+            return client.fetch("usage", {})["request_count"]
+        except ProviderFault as error:
+            return str(error)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert set(pool.map(attempt, range(2))) == {6, "statpal_request_limit"}
+    assert len(sent) == 1
+    with service.sessions() as db:
+        usage = db.get(UsageRow, ("statpal", now.date()))
+        assert (usage.requests, usage.received_bytes, usage.held_bytes) == (1, len(body), 0)
+        receipts = db.scalars(select(ResearchRow).where(ResearchRow.kind == "statpal_http")).all()
+        assert len(receipts) == 1
+        assert KEY.get_secret_value() not in json.dumps(receipts[0].data)
+    closed = verified(now, expires_at=now + timedelta(minutes=8))
+    with pytest.raises(ProviderFault, match="trial_window_closed"):
+        StatPalClient(service.sessions, KEY, trial=closed, transport=reply).fetch("usage", {})
+    assert len(sent) == 1
+
+
+@pytest.mark.usefixtures("isolated_statpal")
+def test_statpal_resume_preserves_checkpoints_and_expiry_deletes_only_due_observations(service):
+    now = datetime.now(UTC)
+    trial = verified(now)
+    localsvc = FootballService(
+        FootballRepository(service.sessions), Path("config/football/catalog.toml")
+    )
+    native = {
+        "main_id": "400001",
+        "date": "08.12.2026",
+        "time": "20:00",
+        "status": "FT",
+        "home": {"id": "10", "name": "Synthetic home", "score": "1"},
+        "away": {"id": "12", "name": "Synthetic away", "score": "0"},
+        "team_stats": {"home": {"shots": {"total": "12"}, "secret": KEY.get_secret_value()}},
+    }
+    calls = []
+
+    def reply(path, _params, _maximum):
+        calls.append(path)
+        if path.endswith("user-request-count"):
+            payload = {"request_count": 0, "current_date": now.date().isoformat()}
+        elif path.endswith("injuries-suspensions"):
+            payload = {"injuries_suspensions": {"league": [{"id": "3037", "match": []}]}}
+        elif path.endswith("standings"):
+            payload = {"standings": {"league": "Synthetic league"}}
+        else:
+            payload = {"matches": {"tournament": {"stage": {"week": {"match": [native]}}}}}
+        return Response(200, json.dumps(payload).encode())
+
+    client = StatPalClient(service.sessions, KEY, trial=trial, transport=reply)
+    catalog = Catalog(
+        checked_at=now,
+        unresolved=(),
+        leagues=(
+            League(
+                competition="eng_pl",
+                statpal_id="3037",
+                active_season="2026-2027",
+                matches=(),
+                standings=(),
+            ),
+        ),
+    )
+    with service.sessions.begin() as db:
+        ResearchStore.put(
+            db, "statpal-catalog:fixture", "statpal_catalog", catalog.model_dump(mode="json"), now
+        )
+        preserve(db, "x" * 64, "y" * 64, "player", None, now, now - timedelta(seconds=1), {})
+    with patch("agentcore.domains.football.statpal_acquisition.client_for", return_value=client):
+        first = asyncio.run(acquire(localsvc, maximum=2))
+        second = asyncio.run(acquire(localsvc, maximum=2))
+    assert first["expired"] == 1 and first["outcomes"] == {"observed": 1}
+    assert second["outcomes"] == {"observed": 1}
+    assert calls[1].endswith("injuries-suspensions")
+    assert calls[1] != calls[3]
+    manual = Work("fixtures", "eng_pl", {"league": "3037"}, 1, "2026-2027", "2026-27")
+    assert run_work(localsvc, client, manual, {}, {"3037"}) == "observed"
+    with service.sessions.begin() as db:
+        rows = db.scalars(select(StatPalObservationRow)).all()
+        assert len(rows) == 3 and expire(db) == 0
+        assert all(row.retain_until == trial.expires_at for row in rows)
+        sample = db.get(StatPalObservationRow, manual.key).payload["matches"][0]
+        assert sample["phase"] == "post_match"
+        assert sample["published_at"] is None and sample["mapping"]["state"] == "unresolved"
+        assert KEY.get_secret_value() not in json.dumps(sample)
+        run = str(uuid4())
+        notice(db, trial, run, now)
+        notice(db, trial, run, now + timedelta(minutes=1))
+        notice(db, trial, run, now + timedelta(hours=24))
+        notice(db, trial, run, now + timedelta(hours=48))
+        assert (
+            len(
+                db.scalars(
+                    select(PlatformEventRow).where(PlatformEventRow.source == "statpal")
+                ).all()
+            )
+            == 3
+        )
+
+
+@pytest.mark.usefixtures("isolated_statpal")
+def test_statpal_lineup_context_requires_confirmed_point_in_time_evidence_and_derived_rights(
+    service,
+):
+    now = datetime.now(UTC)
+    match = "f" * 64
+    team = {"starting_xi": [{"id": f"{i}"} for i in range(1, 12)], "team_formation": "4-3-3"}
+    payload = {
+        "canonical": match,
+        "kind": "observed",
+        "phase": "pre_match",
+        "derived_context_allowed": True,
+        "available_at": now.isoformat(),
+        "content": {"home": team, "away": team},
+    }
+    with service.sessions.begin() as db:
+        preserve(
+            db,
+            "a" * 64,
+            "b" * 64,
+            "lineups",
+            "uefa_cl",
+            now,
+            now + timedelta(days=1),
+            payload | {"derived_context_allowed": False},
+        )
+        preserve(
+            db,
+            "b" * 64,
+            "b" * 64,
+            "lineups",
+            "uefa_cl",
+            now,
+            now + timedelta(days=1),
+            payload | {"phase": "post_match"},
+        )
+        assert statpal_lineup_context(db, {match}, now) == {}
+        preserve(
+            db, "c" * 64, "b" * 64, "lineups", "uefa_cl", now, now + timedelta(days=1), payload
+        )
+        assert statpal_lineup_context(db, {match}, now - timedelta(seconds=1)) == {}
+        findings = statpal_lineup_context(db, {match}, now)[match]
+        assert {row.factor: row.value for row in findings} == {
+            "starting_lineups": [11, 11],
+            "formation": ["4-3-3", "4-3-3"],
+        }

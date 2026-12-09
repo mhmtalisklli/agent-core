@@ -24,6 +24,7 @@ class EventKind(StrEnum):
     NEW_MODEL = "new_model_discovered"
     ELIGIBILITY = "model_free_eligibility_changed"
     PRICE = "model_price_changed"
+    SOURCE_TRIAL_EXPIRING = "source_trial_expiring"
     EVALUATED = "evaluation_completed"
     REGRESSION = "model_regression_detected"
     MODEL_HTTP = "model_http_observed"

@@ -25,6 +25,7 @@ from agentcore.domains.football.alternative_sources import pitch_research, sport
 from agentcore.domains.football.enrichment import enrich as enrich_football
 from agentcore.domains.football.pitch_bulk import coverage as pitch_coverage
 from agentcore.domains.football.pitch_bulk import pitch_bulk, recheck_mappings
+from agentcore.domains.football.providers import ProviderFault
 from agentcore.domains.football.supplemental import import_wyscout, squads
 from agentcore.local.control import (
     Control,
@@ -45,6 +46,8 @@ from agentcore.local.service import (
     scheduler_owner,
     serve,
 )
+from agentcore.local.statpal_program import handle as handle_statpal
+from agentcore.local.statpal_program import subcommands as statpal_subcommands
 from agentcore.master.service import MasterAgent
 from agentcore.platform.scheduler import Scheduler
 from agentcore.platform.specialists import Specialists, model_router
@@ -428,7 +431,7 @@ def main() -> None:
     )
     football = commands.add_parser("football").add_subparsers(dest="action", required=True)
     football.add_parser("key").add_argument(
-        "provider", choices=["football_data", "api_ninjas", "pitchapi"]
+        "provider", choices=["football_data", "api_ninjas", "pitchapi", "statpal"]
     )
     football_enrich = football.add_parser("enrich")
     football_enrich.add_argument(
@@ -450,6 +453,7 @@ def main() -> None:
     football.add_parser("pitch-coverage")
     football.add_parser("pitch-reconcile")
     football.add_parser("sportsdb-probe")
+    statpal_subcommands(football)
     platform = commands.add_parser("schedule")
     platform.add_argument("action", choices=["list", "run", "pause", "resume"])
     platform.add_argument("name", nargs="?")
@@ -465,6 +469,7 @@ def main() -> None:
             "pitch-bulk",
             "pitch-coverage",
             "pitch-reconcile",
+            "statpal",
         }:
             settings = local_settings()
             database = database_for(settings)
@@ -475,6 +480,12 @@ def main() -> None:
                     and arguments.competition not in service.enabled
                 ):
                     raise ValueError("Competition not provisioned")
+                if arguments.action == "statpal":
+                    try:
+                        print(json.dumps(handle_statpal(service, arguments), ensure_ascii=False))
+                    except ProviderFault as error:
+                        raise SystemExit(str(error)) from None
+                    return
                 report: dict[str, int] | dict[str, int | str] | dict[str, object]
                 if arguments.action == "wyscout":
                     report = import_wyscout(service, arguments.archive)
@@ -508,9 +519,13 @@ def main() -> None:
             if not 16 <= len(key) <= 512 or not key.isascii() or any(c.isspace() for c in key):
                 raise SystemExit("Invalid token format")
             replace_private(RUNTIME / "football-keys" / arguments.provider, key.encode("ascii"))
-            print(
-                "Key stored locally. Free-account approval and source configuration are required."
-            )
+            if arguments.provider == "statpal":
+                print("StatPal key stored locally. Trial access is verified separately.")
+            else:
+                print(
+                    "Key stored locally. Free-account approval and source configuration "
+                    "are required."
+                )
     elif command == "schedule":
         settings = local_settings()
         if not settings.scheduler_enabled:

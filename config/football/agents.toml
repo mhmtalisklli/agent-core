@@ -134,6 +134,15 @@ permissions = ["football:pitch-acquire"]
 policy = { timeout_seconds = 180, max_attempts = 1 }
 
 [[agents]]
+id = "football_statpal_acquisition"
+version = "1.0.0"
+implementation = "football_statpal_acquisition"
+input_schema = "football.input@1"
+output_schema = "football.report@1"
+permissions = ["football:statpal-acquire"]
+policy = { timeout_seconds = 170, max_attempts = 1 }
+
+[[agents]]
 id = "football_daily_research"
 version = "1.0.0"
 implementation = "football_daily_research"

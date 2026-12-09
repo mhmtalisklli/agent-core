@@ -1,11 +1,12 @@
 """Fixture-scoped contributions from existing football evidence services."""
 
+import re
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Literal
 
 from pydantic import JsonValue, ValidationError
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from agentcore.contracts import Contract
@@ -15,6 +16,8 @@ from agentcore.domains.football.daily.scenarios import ScenarioReview
 from agentcore.domains.football.pitch_identity import normalized_club
 from agentcore.domains.football.repositories import identity
 from agentcore.domains.football.research.store import ResearchRow
+from agentcore.domains.football.statpal_catalog import dictionary, items, native_id
+from agentcore.domains.football.statpal_store import StatPalObservationRow
 from agentcore.domains.football.supplemental import SquadSnapshot
 
 NEWS_SOURCE_BLOCKER = "Otomatik kullanım izni doğrulanmış resmî feed yok."
@@ -25,6 +28,68 @@ class Contribution(Contract):
     status: Literal["verified", "no_evidence", "blocked", "abstained"]
     fields: tuple[str, ...] = ()
     note: str | None = None
+
+
+def statpal_lineup_context(
+    db: Session, fixtures: set[str], cutoff: datetime
+) -> dict[str, list[Finding]]:
+    if not fixtures:
+        return {}
+    rows = db.scalars(
+        select(StatPalObservationRow)
+        .where(
+            StatPalObservationRow.scope == "lineups",
+            StatPalObservationRow.retrieved_at <= cutoff,
+            StatPalObservationRow.payload["canonical"].astext.in_(fixtures),
+            StatPalObservationRow.payload["phase"].astext == "pre_match",
+            StatPalObservationRow.payload["kind"].astext == "observed",
+            StatPalObservationRow.payload["derived_context_allowed"].astext == "true",
+            or_(
+                StatPalObservationRow.retain_until.is_(None),
+                StatPalObservationRow.retain_until > datetime.now(UTC),
+            ),
+        )
+        .order_by(StatPalObservationRow.retrieved_at.desc())
+    )
+    result: dict[str, list[Finding]] = {}
+    for row in rows:
+        canonical, available_at = row.payload.get("canonical"), row.payload.get("available_at")
+        if (
+            not isinstance(canonical, str)
+            or canonical in result
+            or not isinstance(available_at, str)
+        ):
+            continue
+        observed = datetime.fromisoformat(available_at)
+        if observed > cutoff:
+            continue
+        content = dictionary(row.payload.get("content"))
+        teams = [dictionary(content.get(side)) for side in ("home", "away")]
+        starters = [
+            {native_id(player.get("id")) for player in items(team.get("starting_xi"))}
+            for team in teams
+        ]
+        if not all(len(players) == 11 and None not in players for players in starters):
+            continue
+        confirmed = Finding(
+            factor="starting_lineups",
+            specialist="tactical",
+            source=f"statpal:{row.key}",
+            observed_at=observed,
+            status="verified",
+            value=list[JsonValue]((11, 11)),
+        )
+        findings = [confirmed]
+        formations = [team.get("team_formation") for team in teams]
+        if all(
+            isinstance(shape, str) and re.fullmatch(r"[1-9](?:-[1-9]){2,4}", shape)
+            for shape in formations
+        ):
+            findings.append(
+                confirmed.model_copy(update={"factor": "formation", "value": formations})
+            )
+        result[canonical] = findings
+    return result
 
 
 def squad_snapshots(

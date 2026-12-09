@@ -61,6 +61,7 @@ from agentcore.domains.football.daily.specialists import (
     contextual_findings,
     contribution_record,
     squad_snapshots,
+    statpal_lineup_context,
 )
 from agentcore.domains.football.pitch_bulk import (
     corroborated_kickoffs,
@@ -642,12 +643,14 @@ class DailyResearch:
                 ]
                 for league, fixtures in grouped.items()
             }
+            upcoming_ids = {identity(item) for items in upcoming.values() for item in items}
             details = match_evidence_many(
                 self.football,
-                {identity(item) for items in upcoming.values() for item in items},
+                upcoming_ids,
                 start,
                 fields=("detail", "lineups"),
             )
+            statpal_context = statpal_lineup_context(db, upcoming_ids, start)
             expanded = live_vectors(
                 self.football,
                 grouped,
@@ -674,6 +677,7 @@ class DailyResearch:
                     contextual = contextual_findings(item, observed(item), squads.get(league, {}))
                     added = {entry.factor for entry in contextual}
                     factors = [entry for entry in factors if entry.factor not in added] + contextual
+                    factors.extend(statpal_context.get(feature.fixture, ()))
                     findings, conflicts = synthesize(factors, start)
                     reason = (
                         "kickoff_unverified"

@@ -16,6 +16,7 @@ from agentcore.communication.engine import CommunicationEngine
 from agentcore.communication.models import AccountRow, ConversationRow, MessageRow, OperatorRow
 from agentcore.domains.football.repositories import FootballRepository
 from agentcore.domains.football.services import FootballService
+from agentcore.domains.football.statpal_access import TRIAL_PATH
 from agentcore.examples.catalog import load_agents
 from agentcore.local.control import Control
 from agentcore.local.dashboard import serve_dashboard
@@ -71,6 +72,8 @@ def schedule_plans(settings: Settings) -> dict[str, Schedule]:
     plans = load_schedules(settings.scheduler_catalog)
     if settings.football_enabled:
         football = load_schedules(Path("config/football/schedules.toml"))
+        if not TRIAL_PATH.is_file():
+            football.pop("football_statpal_acquisition", None)
         if plans.keys() & football.keys():
             raise ValueError("Duplicate extension schedule IDs")
         plans.update(football)

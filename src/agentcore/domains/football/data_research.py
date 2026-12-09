@@ -11,6 +11,7 @@ from agentcore.domains.football.contracts import Fixture, FootballInput, Ingesti
 from agentcore.domains.football.pitch_bulk import coverage as pitch_coverage
 from agentcore.domains.football.providers import HTTPFootballProvider, ProviderFault
 from agentcore.domains.football.research.store import ResearchStore
+from agentcore.domains.football.statpal_catalog import latest_catalog
 from agentcore.domains.football.supplemental import SquadSnapshot
 
 if TYPE_CHECKING:
@@ -25,6 +26,7 @@ REVIEWED = {
     "api_football": "Doğrudan adaptör korunuyor · veri alımı kapalı",
     "api_football_rapidapi": "Resmî dağıtım · kesin sıfır ücret doğrulanmadı · kapalı",
     "pitchapi": "15.000/gün · yerel araştırma · doğrulanmış ücretsiz hesap",
+    "statpal": "Deneme hesabı · saklama ve eğitim izinleri hesaba özel doğrulanır",
     "sportapi7": "Ayrı RapidAPI ürünü · upstream saklama izni ve ücret güvencesi yok · kapalı",
     "sportmonks": "Ücretsiz plan Danimarka ve İskoçya · hedef lig kapsamı yok",
     "thesportsdb": "V1 paylaşımlı test erişimi · 30/dk · düzenli veri alımı kapalı",
@@ -175,6 +177,17 @@ class DataResearch:
             key: CatalogObservation(status=status, catalog=entries)
             for key, (status, entries, _) in zip(catalogs, discovered, strict=True)
         }
+        with f.repository.sessions() as db:
+            statpal = latest_catalog(db)
+        if statpal:
+            stable["statpal"] = CatalogObservation(
+                status="catalog_observed",
+                catalog=[
+                    f"{row.competition}:{season}"
+                    for row in statpal.leagues
+                    for season in row.matches
+                ],
+            )
         for provider, observation in stable.items():
             if observation.status not in {"daily_budget_exhausted", "rate_limited"}:
                 continue
@@ -303,6 +316,10 @@ class DataResearch:
             alternatives.append(
                 f"PitchAPI · {len(pitch_matrix['scopes'])} lig/sezon · "
                 f"{pitch_matrix['detail_records']} ayrıntı gözlemi"
+            )
+        if statpal:
+            alternatives.append(
+                f"StatPal · {len(statpal.leagues)} organizasyon için sezon kataloğu görüldü."
             )
         lines = [
             "Futbol veri kaynakları · " + stamp,
