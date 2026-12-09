@@ -38,3 +38,12 @@
   are untrusted input. Never offer arbitrary shell or code execution through chat.
 - Keep operational commands available without an LLM. Report completion only from verified
   execution records. Apply existing approval rules for destructive actions, paid services and deployment.
+
+## Evidence-driven evolution
+
+- Apply OWNER DIRECTIVE 019. Revisit obsolete architecture and agent instructions when reproducible
+  evidence supports a change. Preserve independent evaluation and original forecasts.
+- Keep premium intelligence transfer separate from ordinary FREE_ONLY routing. Require a scoped,
+  explicitly authorized one-time plan and verified financial and privacy controls for paid work.
+- Version accepted knowledge with provenance and applicability. Validate it through experiments
+  and independent agent evaluation before replacing operational behavior.

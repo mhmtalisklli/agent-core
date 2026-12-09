@@ -19,7 +19,7 @@ from agentcore.providers.discovery import price
 from agentcore.providers.eligibility import FREE_MODELS, Eligibility, status
 from agentcore.providers.ollama import InvalidModelOutput, payload_schema
 from agentcore.providers.quota import http_attempt, observe
-from agentcore.security.secret_files import read_private_key
+from agentcore.security.secret_files import isolated_openrouter_key, read_private_key
 
 type CloudName = Literal["gemini", "groq", "openrouter", "deepseek", "bedrock", "huggingface"]
 ENDPOINTS = {
@@ -48,6 +48,8 @@ class CloudProvider:
 
     def _key(self) -> SecretStr:
         try:
+            if self.provider == "openrouter" and self.key_file.name == "openrouter":
+                return isolated_openrouter_key(self.key_file, premium=False)
             return read_private_key(self.key_file)
         except ValueError:
             raise ProviderError(ProviderErrorCode.UNAUTHORIZED) from None
@@ -152,11 +154,12 @@ class CloudProvider:
         # Gemini and Groq inference keys do not prove the billing tier in their documented APIs.
         if self.provider != "openrouter" or not request.model.endswith(":free"):
             raise ProviderError(ProviderErrorCode.UNAUTHORIZED)
-        key = await self._request("GET", "/api/v1/key", timeout=3)
+        credential = credential or self._key()
+        key = await self._request("GET", "/api/v1/key", timeout=3, credential=credential)
         data = key.get("data")
         if not isinstance(data, dict) or data.get("is_free_tier") is not True:
             raise ProviderError(ProviderErrorCode.UNAUTHORIZED)
-        catalog = await self._request("GET", "/api/v1/models", timeout=3)
+        catalog = await self._request("GET", "/api/v1/models", timeout=3, credential=credential)
         models = catalog.get("data")
         if isinstance(models, list):
             for entry in models:
@@ -314,7 +317,7 @@ class CloudProvider:
         if monotonic() < self.blocked_until:
             raise ProviderError(ProviderErrorCode.RATE_LIMITED)
         try:
-            credential = self._key() if self.provider in FREE_MODELS else None
+            credential = self._key() if self.provider in {*FREE_MODELS, "openrouter"} else None
             eligibility = await self.verify_free(request, credential=credential)
             if (attempt := http_attempt.get()) is not None:
                 attempt.eligibility = eligibility.value

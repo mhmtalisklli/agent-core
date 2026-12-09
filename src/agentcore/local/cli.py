@@ -15,6 +15,7 @@ from typing import Any
 from uuid import uuid4
 
 from psycopg.conninfo import conninfo_to_dict
+from pydantic import SecretStr
 
 from agentcore.communication.contracts import Capability, OperatorBinding, OperatorIdentity
 from agentcore.communication.engine import CommunicationEngine, provision_operator
@@ -31,6 +32,9 @@ from agentcore.local.control import (
     replace_private,
     settings_file,
 )
+from agentcore.local.openrouter_profiles import FREE, PREMIUM, store_profile
+from agentcore.local.premium_program import handle as handle_premium
+from agentcore.local.premium_program import subcommands as premium_subcommands
 from agentcore.local.service import (
     database_for,
     diagnostics,
@@ -47,6 +51,7 @@ from agentcore.providers.base import ProviderError, ProviderRequest
 from agentcore.providers.catalog import ModelCatalog, ProviderRegistry
 from agentcore.providers.discovery import discover_openrouter
 from agentcore.providers.eligibility import revoke_attestation, save_attestation
+from agentcore.providers.premium_budget import BudgetRejected
 from agentcore.settings import Settings
 from agentcore.telegram.api import TelegramAPI, TelegramError, read_token, token_value
 from agentcore.telegram.pairing import PairingChallenge
@@ -312,8 +317,13 @@ def model_key(provider: str) -> None:
     value = getpass.getpass(f"{provider} API key: ").strip()
     if not 16 <= len(value) <= 512 or not value.isascii() or any(c.isspace() for c in value):
         raise ValueError("Invalid API key format")
-    replace_private(RUNTIME / "model-keys" / provider, value.encode("ascii"))
-    print("Key stored locally. Routing remains subject to FREE_ONLY and the data policy.")
+    directory = RUNTIME / "model-keys"
+    if provider in {FREE, "openrouter-free", PREMIUM}:
+        profile = PREMIUM if provider == PREMIUM else FREE
+        store_profile(directory, profile, SecretStr(value))
+    else:
+        replace_private(directory / provider, value.encode("ascii"))
+    print("Key stored locally. Production routing remains FREE_ONLY.")
 
 
 def model_status() -> None:
@@ -393,6 +403,7 @@ def main() -> None:
         default="deterministic,approval",
         help="Comma-separated allowlist of workflows for the new operator",
     )
+    premium_subcommands(commands)
     model = commands.add_parser("model").add_subparsers(dest="action", required=True)
     model.add_parser("status")
     model.add_parser("owner-verified").add_argument("provider", choices=["gemini", "groq"])
@@ -402,7 +413,17 @@ def main() -> None:
     model.add_parser("verify-openrouter").add_argument("model")
     model.add_parser("check-key").add_argument("provider", choices=["gemini", "groq"])
     model.add_parser("key").add_argument(
-        "provider", choices=["gemini", "groq", "openrouter", "deepseek", "bedrock", "huggingface"]
+        "provider",
+        choices=[
+            "gemini",
+            "groq",
+            "openrouter",
+            "openrouter-free",
+            "openrouter-premium",
+            "deepseek",
+            "bedrock",
+            "huggingface",
+        ],
     )
     football = commands.add_parser("football").add_subparsers(dest="action", required=True)
     football.add_parser("key").add_argument(
@@ -532,6 +553,8 @@ def main() -> None:
         if command == "foreground":
             run_postgres("start")
         serve(local_settings(), CONTROL)
+    elif command == "premium":
+        handle_premium(arguments, RUNTIME, local_settings)
     elif command == "model":
         if arguments.action == "owner-verified":
             verified = save_attestation(
@@ -592,6 +615,8 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
+    except BudgetRejected as error:
+        raise SystemExit(f"Premium transfer: {error.reason}.") from None
     except TelegramError as error:
         raise SystemExit(f"Telegram unavailable ({error.kind}).") from None
     except subprocess.CalledProcessError:

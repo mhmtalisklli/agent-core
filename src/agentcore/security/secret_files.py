@@ -1,5 +1,6 @@
 import os
 import stat
+from hmac import compare_digest
 from pathlib import Path
 
 from pydantic import SecretStr
@@ -18,3 +19,19 @@ def read_private_key(path: Path) -> SecretStr:
             return SecretStr(raw)
     except (OSError, ValueError):
         raise ValueError("Protected key unavailable") from None
+
+
+def same_key(first: SecretStr, second: SecretStr) -> bool:
+    return compare_digest(first.get_secret_value(), second.get_secret_value())
+
+
+def isolated_openrouter_key(path: Path, *, premium: bool) -> SecretStr:
+    credential = read_private_key(path)
+    other = path.with_name("openrouter" if premium else "openrouter-premium")
+    try:
+        other.lstat()
+    except FileNotFoundError:
+        return credential
+    if same_key(credential, read_private_key(other)):
+        raise ValueError("OpenRouter profiles require separate keys")
+    return credential

@@ -1,4 +1,4 @@
-"""Opt-in budget accounting. No live paid provider is registered by AgentCore."""
+"""Durable opt-in accounting for isolated premium research."""
 
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -7,7 +7,7 @@ from json import dumps
 from typing import Literal
 from uuid import uuid4
 
-from pydantic import AwareDatetime, Field
+from pydantic import AwareDatetime, Field, model_validator
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -19,6 +19,15 @@ from agentcore.providers.efficiency import digest
 STOP = "premium:emergency-stop"
 CENT_PRECISION = Decimal("0.000001")
 MILLION = Decimal(1_000_000)
+TRANSFER_EXPERIMENT = "owner-directive-019"
+type Track = Literal["architecture", "statistics", "independent"]
+TRANSFER_CEILINGS: dict[Track, Decimal] = {
+    "architecture": Decimal("3"),
+    "statistics": Decimal("2"),
+    "independent": Decimal("1"),
+}
+TRANSFER_SPENDABLE = sum(TRANSFER_CEILINGS.values(), Decimal(0))
+TRANSFER_RESERVE = Decimal("4")
 
 
 class Limits(Contract):
@@ -32,6 +41,28 @@ class Authorization(Contract):
     expires_at: AwareDatetime
     provider_models: frozenset[tuple[str, str]] = Field(min_length=1)
     limits: Limits = Field(default_factory=Limits)
+    tracks: dict[Track, Decimal] = Field(default_factory=dict)
+    task_caps: dict[str, Decimal] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_limits(self) -> "Authorization":
+        if not self.tracks:
+            if self.experiment == TRANSFER_EXPERIMENT or self.task_caps:
+                raise ValueError("Transfer authorization requires the reviewed tracks")
+            return self
+        if (
+            self.experiment != TRANSFER_EXPERIMENT
+            or self.tracks.keys() != TRANSFER_CEILINGS.keys()
+            or any(
+                not Decimal(0) < limit <= TRANSFER_CEILINGS[track]
+                for track, limit in self.tracks.items()
+            )
+            or self.limits.total > sum(self.tracks.values())
+            or self.limits.daily > self.limits.total
+            or any(not Decimal(0) < cap <= self.limits.task for cap in self.task_caps.values())
+        ):
+            raise ValueError("Invalid one-time budget profile")
+        return self
 
 
 class Pricing(Contract):
@@ -50,7 +81,13 @@ class Pricing(Contract):
 class PremiumResearch(Contract):
     task: str = Field(min_length=1, max_length=100)
     agent: str = Field(min_length=1, max_length=64)
-    kind: Literal["unexplained_forecast_error", "statistical_investigation", "independent_review"]
+    kind: Literal[
+        "unexplained_forecast_error",
+        "statistical_investigation",
+        "independent_review",
+        "architecture_review",
+    ]
+    track: Track | None = None
     objective: str = Field(min_length=1, max_length=600)
     evidence: Payload = Field(min_length=1)
     deliverable: str = Field(min_length=1, max_length=400)
@@ -156,10 +193,67 @@ def public_status(db: Session, now: datetime) -> Payload:
     for row in financial_rows(db, "rejection"):
         reason = str(row.data["reason"])
         rejected[reason] = rejected.get(reason, 0) + 1
+    stopped = db.get(PlatformEventRow, STOP) is not None
+    grants = financial_rows(db, "transfer_grant", TRANSFER_EXPERIMENT)
+    grant = max(grants, key=lambda row: row.created_at, default=None)
+    plan_rows = financial_rows(db, "transfer_plan", TRANSFER_EXPERIMENT)
+    if grant:
+        plan_rows = [
+            row
+            for row in plan_rows
+            if isinstance(outline := row.data.get("outline"), dict)
+            and outline.get("plan") == grant.data.get("plan")
+        ]
+    plan = max(plan_rows, key=lambda row: row.created_at, default=None)
+    active = bool(
+        grant and not stopped and datetime.fromisoformat(str(grant.data["expires_at"])) > now
+    )
+    scope = [row for row in all_rows if row.data["experiment"] == TRANSFER_EXPERIMENT]
+    results = {
+        row.data["track"]: row.data
+        for row in financial_rows(db, "transfer_result", TRANSFER_EXPERIMENT)
+    }
+    tracks: Payload = {}
+    for track, ceiling in TRANSFER_CEILINGS.items():
+        spent, outstanding = cost_totals([row for row in scope if row.data.get("track") == track])
+        result = results.get(track, {})
+        review = result.get("review")
+        findings = review.get("findings") if isinstance(review, dict) else None
+        tracks[track] = {
+            "ceiling_usd": str(ceiling),
+            "spent_usd": str(spent),
+            "reserved_usd": str(outstanding),
+            "status": result.get(
+                "assessment", "awaiting_authorization" if not active else "ready_for_manual_run"
+            ),
+            "findings": len(findings) if isinstance(findings, list) else 0,
+            "recommendations": [
+                {"title": item.get("title"), "status": item.get("status")}
+                for item in findings
+                if isinstance(item, dict)
+            ]
+            if isinstance(findings, list)
+            else [],
+        }
+    baseline = max(
+        financial_rows(db, "transfer_baseline", TRANSFER_EXPERIMENT),
+        key=lambda row: row.created_at,
+        default=None,
+    )
+    transfer: Payload = {
+        "plan": plan.data["outline"] if plan else None,
+        "baseline": baseline.data["summary"] if baseline else None,
+        "objectives": plan.data["objectives"] if plan else {},
+        "authorized": active,
+        "expires_at": grant.data["expires_at"] if grant else None,
+        "protected_reserve_usd": str(TRANSFER_RESERVE),
+        "tracks": tracks,
+    }
     return {
         "mode": "FREE_ONLY",
-        "premium_enabled": False,
-        "emergency_stop": db.get(PlatformEventRow, STOP) is not None,
+        "premium_enabled": active,
+        "emergency_stop": stopped,
+        "transfer": transfer,
         "limits": limits.model_dump(mode="json"),
         "day_utc": now.date().isoformat(),
         "actual_usd": str(paid),
@@ -197,6 +291,12 @@ class PremiumLedger:
                     raise BudgetRejected("model_not_authorized")
                 if equivalent_result:
                     raise BudgetRejected("reusable_result")
+                if (request.track is None) != (not auth.tracks):
+                    raise BudgetRejected("out_of_scope")
+                if auth.tracks and (
+                    request.track not in auth.tracks or request.task not in auth.task_caps
+                ):
+                    raise BudgetRejected("out_of_scope")
                 if pricing is None:
                     raise BudgetRejected("unknown_pricing")
                 bound = quote(request, pricing, now)
@@ -230,15 +330,27 @@ class PremiumLedger:
                 ):
                     raise BudgetRejected("duplicate_objective")
                 day = now.astimezone(UTC).date().isoformat()
-                for name, limit, population in (
+                task_rows = [row for row in rows if row.data["task"] == request.task]
+                if auth.tracks and any(row.data["state"] != "cancelled" for row in task_rows):
+                    raise BudgetRejected("work_order_already_attempted")
+                by_scope = [
                     (
                         "task",
-                        auth.limits.task,
-                        [row for row in rows if row.data["task"] == request.task],
+                        auth.task_caps.get(request.task, auth.limits.task),
+                        task_rows,
                     ),
                     ("daily", auth.limits.daily, [row for row in rows if row.data["day"] == day]),
                     ("total", auth.limits.total, rows),
-                ):
+                ]
+                if request.track is not None:
+                    by_scope.append(
+                        (
+                            "track",
+                            auth.tracks[request.track],
+                            [row for row in rows if row.data.get("track") == request.track],
+                        )
+                    )
+                for name, limit, population in by_scope:
                     if sum(cost_totals(population)) + bound.maximum_usd > limit:
                         raise BudgetRejected(f"{name}_budget")
                 key = f"premium:reservation:{uuid4()}"
@@ -253,6 +365,7 @@ class PremiumLedger:
                         "state": "reserved",
                         "experiment": auth.experiment,
                         "task": request.task,
+                        "track": request.track,
                         "day": day,
                         "agent": request.agent,
                         "model": request.model,
@@ -318,27 +431,39 @@ class PremiumLedger:
     ) -> None:
         with self.sessions.begin() as db:
             lock(db)
-            row = db.get(PlatformEventRow, key)
-            if not row or row.data["state"] != "dispatched":
-                return
-            if actual_usd is None or not actual_usd.is_finite() or actual_usd < 0:
-                row.data = row.data | {"receipt": "cost_unconfirmed"}
-                return
-            row.data = row.data | {
-                "actual_usd": str(actual_usd),
-                "state": "validated" if valid else "reconciled",
-                "receipt": "provider_reported",
-                "usage": usage or {},
-            }
-            if actual_usd > Decimal(str(row.data["maximum_usd"])):
-                record(
-                    db,
-                    STOP,
-                    EventKind.PREMIUM,
-                    "finance",
-                    datetime.now(UTC),
-                    {"entry": "kill", "reason": "provider_exceeded_estimate"},
-                )
+            self.write_receipt(db, key, actual_usd, usage=usage, valid=valid)
+
+    @staticmethod
+    def write_receipt(
+        db: Session,
+        key: str,
+        actual_usd: Decimal | None,
+        *,
+        usage: Payload | None = None,
+        valid: bool = False,
+    ) -> None:
+        """Write under the ledger lock, optionally in the same commit as a validated result."""
+        row = db.get(PlatformEventRow, key)
+        if not row or row.data["state"] != "dispatched":
+            return
+        if actual_usd is None or not actual_usd.is_finite() or actual_usd < 0:
+            row.data = row.data | {"receipt": "cost_unconfirmed", "usage": usage or {}}
+            return
+        row.data = row.data | {
+            "actual_usd": str(actual_usd),
+            "state": "validated" if valid else "reconciled",
+            "receipt": "provider_reported",
+            "usage": usage or {},
+        }
+        if actual_usd > Decimal(str(row.data["maximum_usd"])):
+            record(
+                db,
+                STOP,
+                EventKind.PREMIUM,
+                "finance",
+                datetime.now(UTC),
+                {"entry": "kill", "reason": "provider_exceeded_estimate"},
+            )
 
     async def run[T](
         self,
