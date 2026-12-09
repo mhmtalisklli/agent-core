@@ -9,6 +9,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from math import isfinite
 from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 
@@ -50,12 +51,21 @@ TOPICS = {
     "drift": "seasonal_and_form_drift",
 }
 ERROR_METHODS = {
-    "pooled_poisson": "pooled count reference",
-    "competition_poisson": "competition-specific counts",
-    "shrunk_competition_poisson": "partial pooling",
-    "shrunk_competition_nb": "dispersion under partial pooling",
-    "historical_context": "prematch covariate controls",
-    "red_card_zero_mixture": "rare-event zero mixture",
+    "pooled_poisson": "one count rate across competitions",
+    "competition_poisson": "an independent rate for each competition",
+    "shrunk_competition_poisson": "competition rates regularized toward a shared mean",
+    "shrunk_competition_nb": "same regularized rates with count overdispersion",
+    "historical_context": "test added pre-match information against a count reference",
+    "red_card_zero_mixture": "test excess zero events at a comparable count mean",
+}
+DIAGNOSTIC_METHOD = "paired-diagnosis-v1"
+REFERENCE_METHODS = {
+    "pooled_poisson": "competition_poisson",
+    "competition_poisson": "pooled_poisson",
+    "shrunk_competition_poisson": "competition_poisson",
+    "shrunk_competition_nb": "shrunk_competition_poisson",
+    "historical_context": "shrunk_competition_nb",
+    "red_card_zero_mixture": "shrunk_competition_poisson",
 }
 
 TARGETS = (
@@ -235,13 +245,10 @@ def schema() -> Payload:
 def diagnostic_schema(case: Case) -> Payload:
     catalog = case.facts[0].evidence.get("tests")
     choices = list[JsonValue](catalog) if isinstance(catalog, dict) else list[JsonValue](TOPICS)
-    properties: Payload = {
-        name: {"type": "string", "enum": choices} for name in ("test", "alternative_test")
-    }
     return {
         "type": "object",
-        "properties": properties,
-        "required": list[JsonValue](properties),
+        "properties": {"test": {"type": "string", "enum": choices}},
+        "required": ["test"],
         "additionalProperties": False,
     }
 
@@ -288,6 +295,27 @@ def diagnostic(payload: Payload, case: Case) -> Analysis:
             )
         ]
     )
+
+
+def plan_diagnostic(payload: Payload, case: Case) -> Analysis:
+    tests = case.facts[0].evidence.get("tests")
+    selected = payload.get("test")
+    if set(payload) != {"test"} or not isinstance(selected, str) or not isinstance(tests, dict):
+        raise ValueError("Expected one experiment from the supplied catalog")
+    choices = [key for key in tests if key != selected]
+    if selected not in tests or not choices:
+        raise ValueError("The selected experiment has no available comparison")
+    reference = REFERENCE_METHODS.get(selected)
+    if reference not in choices:
+        reference = next(
+            (
+                key
+                for key in sorted(choices)
+                if isinstance(detail := tests[key], dict) and detail.get("measured") is True
+            ),
+            min(choices),
+        )
+    return diagnostic({"test": selected, "alternative_test": reference}, case)
 
 
 def validate(payload: Payload, cases: Sequence[Case]) -> Analysis:
@@ -413,6 +441,45 @@ def experiment_support(
     return result
 
 
+def measured_metric(value: JsonValue, support: str, metric: str) -> bool:
+    if not isinstance(value, dict):
+        return False
+    count, loss = value.get(support), value.get(metric)
+    return (
+        type(count) is int
+        and count > 0
+        and isinstance(loss, int | float)
+        and not isinstance(loss, bool)
+        and isfinite(loss)
+    )
+
+
+def measured_comparison(value: JsonValue) -> bool:
+    if not isinstance(value, dict):
+        return False
+    if value.get("status") == "evaluated_exploratory":
+        loss = value.get("loss_delta")
+        return isinstance(loss, int | float) and not isinstance(loss, bool) and isfinite(loss)
+    return measured_metric(value, "n", "log_loss") or (
+        measured_metric(value.get("validation"), "observed", "all_loss_delta")
+        and measured_metric(value.get("calibration"), "observed", "all_loss_delta")
+    )
+
+
+def linked_findings(reproduced: JsonValue, *, paired: bool) -> int:
+    if not isinstance(reproduced, dict):
+        return 0
+    return sum(
+        measured_comparison(value.get("held_out", value.get("test")))
+        and (
+            not paired
+            or measured_comparison(value.get("alternative_held_out", value.get("alternative_test")))
+        )
+        for value in reproduced.values()
+        if isinstance(value, dict) and isinstance(value.get("comparison_record"), str)
+    )
+
+
 async def study_batch(
     research: Research,
     owner: UUID,
@@ -476,12 +543,12 @@ async def study_batch(
             if isinstance(short_tests, dict)
             else short_tests
         )
-        instructions = (
-            "Pick two different test keys for the question. Prefer an already measured test "
-            "for the first; pick a test that could disprove its interpretation for the second."
-            if role != "independent"
-            else "Independently pick two different tests for the question. Prioritize tests "
-            "that can disprove the interpretation."
+        perspective = "Independently " if role == "independent" else ""
+        instructions = perspective + (
+            "select one test key that directly addresses the question. Use the described test "
+            "mechanism, not its name alone. Separate label and timing problems from model fit. "
+            "Prefer a measured test when equally relevant. A deterministic comparison is added "
+            "after selection. Return an object with the single field test."
         )
     else:
         wire = packet
@@ -500,7 +567,7 @@ async def study_batch(
                 ProviderRequest(
                     model="",
                     model_version="",
-                    prompt_version=f"football-study-{role}-v6-{category}"
+                    prompt_version=f"football-{role}-{DIAGNOSTIC_METHOD}-{category}"
                     if background
                     else f"football-study-{role}-v3",
                     purpose=f"football_{role}_{category}"
@@ -510,7 +577,7 @@ async def study_batch(
                     research_task=digest(key.rsplit(":", 1)[0]) if background else digest(key),
                     correlation_id=correlation,
                     context_limit=3800,
-                    output_limit=256 if background else 950 if public else 448,
+                    output_limit=128 if background else 950 if public else 448,
                     data_class=DataClass.PUBLIC if public else DataClass.INTERNAL,
                     public_sharing_approved=public,
                     budget_class="background_research" if background else "scheduled_research",
@@ -526,7 +593,9 @@ async def study_batch(
                         ),
                     ),
                 ),
-                lambda value: diagnostic(value, cases[0]) if background else validate(value, cases),
+                lambda value: (
+                    plan_diagnostic(value, cases[0]) if background else validate(value, cases)
+                ),
                 agent="football_analysis",
                 trace=attempt_log.append,
                 avoid_provider=avoid_provider,
@@ -537,9 +606,7 @@ async def study_batch(
         status = "timeout"
     result: Payload = {
         "role": role,
-        "validation": "registered_experiment_pair_v1"
-        if background
-        else "conditional_hypotheses_v2",
+        "validation": DIAGNOSTIC_METHOD if background else "conditional_hypotheses_v2",
         "status": status,
         "cutoff": cutoff.isoformat(),
         "public": public,
@@ -561,25 +628,19 @@ async def study_batch(
             output.findings,
             comparison_record=comparison_record,
         )
-    reproduced = result.get("reproduction")
-    provider = next((item.provider for item in attempt_log if item.outcome == "validated"), None)
-    if provider and isinstance(reproduced, dict):
-        resolved = sum(
-            any(
-                isinstance(detail := value.get(key), dict) and detail.get("status") != "unsupported"
-                for key in ("test", "alternative_test", "held_out")
-            )
-            for value in reproduced.values()
-            if isinstance(value, dict)
+    resolved = linked_findings(result.get("reproduction"), paired=background)
+    result["compared_findings"] = resolved
+    provider = next(
+        (item.provider for item in attempt_log if item.outcome in {"validated", "cache_hit"}), None
+    )
+    if provider and resolved:
+        decision(
+            research.repository.sessions,
+            "research_experiment_linked",
+            role,
+            provider=provider,
+            extra={"resolved": resolved, "validation": result["validation"]},
         )
-        if resolved:
-            decision(
-                research.repository.sessions,
-                "research_experiment_linked",
-                role,
-                provider=provider,
-                extra={"resolved": resolved},
-            )
     with research.repository.sessions.begin() as db:
         research.store.put(db, key, "daily_ai_research", result, datetime.now(UTC))
     return result

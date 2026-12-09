@@ -358,19 +358,24 @@ function Efficiency({ data, refresh }: { data: RecordData; refresh: () => void }
     {Boolean(object(premium.transfer).plan) && (() => {
       const transfer = object(premium.transfer), plan = object(transfer.plan)
       const tracks = object(transfer.tracks), objectives = object(transfer.objectives)
-      const baseline = object(transfer.baseline)
+      const baseline = object(transfer.baseline), comparison = object(transfer.comparison)
+      const application = object(transfer.application), decisions = rows(application.decisions)
       const titles: Record<string, string> = { architecture: 'Mimari ve yöntem', statistics: 'İstatistik araştırması', independent: 'Bağımsız inceleme' }
-      return <Panel title="Tek seferlik bilgi aktarımı" subtitle={transfer.authorized ? 'Yerel operatör onayı kaydedildi' : 'Hazır · Etkinleştirme onayı bekleniyor'}>
+      const reviewStates: Record<string, string> = { validated_review: 'Yanıt doğrulandı', invalid_review: 'Yanıt doğrulanamadı', awaiting_receipt: 'Makbuz bekleniyor', ready_for_manual_run: 'Hazır', awaiting_authorization: 'Yerel onay bekleniyor' }
+      const decisionStates: Record<string, string> = { implemented: 'Uygulandı', experimental: 'Deneysel', deferred: 'Ertelendi', unsupported: 'Desteklenmedi' }
+      return <Panel title="Tek seferlik bilgi aktarımı" subtitle={transfer.settled ? 'Ücretli istekler sonuçlandı' : transfer.authorized ? 'Yerel operatör onayı kaydedildi' : 'Hazır · Etkinleştirme onayı bekleniyor'}>
         <Facts items={[
           ['Plan', short(plan.plan, 16)], ['Fiyat kontrolü', dateTime(plan.verified_at, 'precise')],
           ['Korunan rezerv', cash(transfer.protected_reserve_usd)], ['Günlük üst sınır', cash(plan.daily_usd)],
         ]} />
-        {Boolean(transfer.baseline) && <details><summary>Dondurulan yerel ölçüm</summary>
+        {Boolean(transfer.baseline) && <details><summary>Yerel model ölçümü</summary>
           <Facts items={[
-            ['Gerçek yerel istek / vaka', `${num(baseline.physical_calls)} / ${num(baseline.cases)}`],
-            ['Yapılandırılmış yanıt / beklenen seçim', `${num(baseline.valid)} / ${num(baseline.grounded_selection)}`],
-            ['Giriş / çıkış tokenı', `${num(baseline.input_tokens)} / ${num(baseline.output_tokens)}`],
-            ['Ortanca süre', `${num(baseline.median_ms)} ms`],
+            ['Sabit değerlendirme vakası', num(baseline.cases)],
+            ['Geçerli yanıt', `${num(baseline.valid)}${transfer.comparison ? ` → ${num(comparison.valid)}` : ''}`],
+            ['Beklenen seçim', `${num(baseline.grounded_selection)}${transfer.comparison ? ` → ${num(comparison.grounded_selection)}` : ''}`],
+            ['Giriş tokenı', `${num(baseline.input_tokens)}${transfer.comparison ? ` → ${num(comparison.input_tokens)}` : ''}`],
+            ['Çıkış tokenı', `${num(baseline.output_tokens)}${transfer.comparison ? ` → ${num(comparison.output_tokens)}` : ''}`],
+            ['Ortanca süre', `${num(baseline.median_ms)}${transfer.comparison ? ` → ${num(comparison.median_ms)}` : ''} ms`],
           ]} />
         </details>}
         <Table rows={rows(plan.planned_tracks)} rowKey={(row, i) => string(row.track, String(i))} columns={[
@@ -384,12 +389,19 @@ function Efficiency({ data, refresh }: { data: RecordData; refresh: () => void }
           } },
           { key: 'results', title: 'Amaç ve bulgular', cell: row => {
             const track = object(tracks[string(row.track)]), findings = rows(track.recommendations)
-            return <details><summary>{findings.length ? `${num(findings.length)} öneri · Bağımsız inceleme bekliyor` : 'Amaç'}</summary>
+            return <details><summary>{reviewStates[string(track.status)] ?? 'Amaç'}{findings.length ? ` · ${num(findings.length)} öneri` : ''}</summary>
               <p>{string(objectives[string(row.track)])}</p>
               {findings.map((finding, index) => <small className="cell-sub" key={index}>{string(finding.title)} · {label(finding.status)}</small>)}
             </details>
           } },
         ]} />
+        {decisions.length > 0 && <details><summary>Uygulanan yöntemler ve açık konular</summary>
+          <Table rows={decisions} rowKey={(row, index) => string(row.title, String(index))} columns={[
+            { key: 'title', title: 'Yöntem', cell: row => <>{string(row.title)}{Boolean(row.version) && <small className="cell-sub">{string(row.version)}</small>}</> },
+            { key: 'state', title: 'Durum', cell: row => decisionStates[string(row.state)] ?? string(row.state) },
+            { key: 'evidence', title: 'Doğrulama', cell: row => string(row.evidence) },
+          ]} />
+        </details>}
       </Panel>
     })()}
     <Panel title="Kullanım dökümü"><Select title="Grupla" value={group} options={[[ 'model', 'Model'], ['agent', 'Ajan'], ['task', 'Araştırma görevi']]} onChange={setGroup} />

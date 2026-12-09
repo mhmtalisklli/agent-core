@@ -216,7 +216,18 @@ def enqueue_feedback(db: Session, now: datetime) -> None:
 
 
 def evidence_key(data: Payload) -> str:
-    return digest([data.get("scope"), data.get("fact")])
+    return digest(
+        [
+            data.get(field)
+            for field in (
+                "scope",
+                "fact",
+                "evidence_experiment",
+                "archive_record",
+                "feedback_record",
+            )
+        ]
+    )
 
 
 def enqueue_errors(db: Session, now: datetime) -> None:
@@ -405,11 +416,15 @@ async def drain(research: Research, owner: UUID, correlation: UUID) -> Payload:
             ),
             None,
         )
-        success = isinstance(result.get("analysis"), dict) and bool(winning_provider)
+        response_validated = isinstance(result.get("analysis"), dict) and bool(winning_provider)
+        linked = result.get("compared_findings")
+        success = response_validated and type(linked) is int and linked > 0
         # Only request a second opinion for the highest priority model weaknesses.
         second_opinion = success and first is None and data["priority"] in {-2, -1, 0, 1}
         completion = success and not second_opinion
-        failure = result.get("status")
+        failure = (
+            "comparison_unverified" if response_validated and not success else result.get("status")
+        )
         invalid = failure in {"invalid_output", "invalid_request", "no_progress"}
         dispatched = any(
             item.get("inference_requests")
@@ -417,7 +432,7 @@ async def drain(research: Research, owner: UUID, correlation: UUID) -> Payload:
             and item.get("latency_ms") is not None
             for item in trace
         )
-        stopped = not success and (invalid or (dispatched and number >= 2))
+        stopped = not success and (response_validated or invalid or (dispatched and number >= 2))
         update: Payload = {
             "job": key,
             "state": "completed" if completion else "stopped" if stopped else "pending",

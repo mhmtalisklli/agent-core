@@ -29,7 +29,10 @@ combined reasoning and completion cap. Current OpenAI and Google endpoints may r
 safety checks. The packages contain approved derived engineering summaries and synthetic examples.
 They exclude private chats, credentials, restricted source data, full repository dumps and the
 frozen held-out cases. The second review receives a bounded projection of the earlier validated
-outputs, identified as proposals.
+outputs, identified as proposals. If one earlier call settles with a known cost and an unusable
+answer, the independent reviewer may challenge the available proposal and receives an explicit
+missing-review status. A still-pending call, uncertain cost, or absence of any validated proposal
+prevents the independent dispatch. The failed work order stays terminal.
 
 A conservative estimate accounts for pricing tiers, caching rates, framing and output tokens.
 Actual usage comes from the provider receipt. Missing usage retains the full reservation and
@@ -67,5 +70,25 @@ on platform events. `premium reconcile` only looks up outstanding receipts. The 
 the route using the existing operator-authorized action.
 
 Review findings are proposals until converted into versioned playbooks, instructions or
-deterministic checks through independently measured work. The preparation version does not
-promote a model or alter existing football forecasts.
+deterministic checks through independently measured work. The transfer does not promote a model
+or alter existing football forecasts.
+
+## Adopted methods and evidence
+
+The validated architecture review proposed distinct keys for evidence changes, same-fixture
+comparisons and progress measured by completed investigations. Its proposals were checked against
+the live implementation, a frozen synthetic set and an independent deterministic archive replay.
+The statistical and independent provider calls settled without validated answers. They supply no
+methodology claims. Forecast accuracy on new matches remains unmeasured for the transfer.
+
+| Previous behavior | Replacement and active source | Verification |
+| --- | --- | --- |
+| A similar public prompt could reuse a completed job from a different evidence revision | `daily/research_queue.py` includes the local experiment, archive and feedback references in the work identity. Equivalent public model selections can still be rebound to separate local evidence. | Regression checks distinguish a corrected experiment from the original and preserve append-only job recovery. |
+| Background agents selected two free-form roles in the same answer and a syntactically valid response could complete an investigation | `daily/reasoning.py` uses `paired-diagnosis-v1` to choose one registered test. Method-specific comparison controls are selected deterministically and only verified measured pairs count as completed work. | Frozen local evaluation reports selected methods, structured validity, tokens and latency. A screened or missing comparison cannot settle a research task as complete. |
+| A pooled count model was the only statistical admission comparison | `research/error_study.py` uses `validation-selected-count-reference-v1`. Each fold selects a simple comparator on the earlier validation block and records a paired proper score on the untouched block in addition to the pooled comparison. | Replays for shots, cards and corners preserve archived fixture cohorts. Changing test outcomes cannot change the validation comparator. A single fold does not support admission. |
+| Validated output and successful paid methodology were hard to distinguish | `providers/premium_budget.py` and the existing usage dashboard report settled costs, unusable output, the measured comparison and the reviewed implementation decisions. | PostgreSQL records keep the review, implementation provenance and evaluation evidence independently. |
+
+The archived numerical comparison remains retrospective. Prospective promotion still requires
+previously recorded eligible forecasts on common fixtures, an independent audit and owner
+approval. Proposals for a general memory service and specialist consolidation require evidence of
+recurrence or avoidable handoff cost.

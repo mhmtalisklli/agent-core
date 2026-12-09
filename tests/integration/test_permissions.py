@@ -74,7 +74,10 @@ def test_runtime_can_execute_but_cannot_do_ddl_or_mutate_audit(settings):
         assert result["output"]["analysis"]["word_count"] == 2
 
 
-def test_background_research_rotates_and_resumes_without_mutating_rows(settings, monkeypatch):
+@pytest.mark.parametrize("compared", [True, False])
+def test_background_research_rotates_and_resumes_without_mutating_rows(
+    settings, monkeypatch, compared
+):
     url = os.environ.get("AGENTCORE_TEST_RUNTIME_DATABASE_URL")
     if not url:
         pytest.skip("Set AGENTCORE_TEST_RUNTIME_DATABASE_URL to test restricted permissions")
@@ -98,7 +101,11 @@ def test_background_research_rotates_and_resumes_without_mutating_rows(settings,
         assert background
         seen.append(avoid_provider)
         provider = "gemini" if avoid_provider == "groq" else "groq"
-        return {"analysis": {}, "attempts": [{"outcome": "validated", "provider": provider}]}
+        return {
+            "analysis": {},
+            "compared_findings": int(compared),
+            "attempts": [{"outcome": "validated", "provider": provider}],
+        }
 
     monkeypatch.setattr(research_queue, "study_batch", study)
     engine = create_engine(url.replace("postgresql://", "postgresql+psycopg://", 1))
@@ -118,10 +125,14 @@ def test_background_research_rotates_and_resumes_without_mutating_rows(settings,
             research_queue.enqueue(db, archive, now)
             research_queue.enqueue(db, archive, now)
         assert asyncio.run(research_queue.drain(research, uuid4(), uuid4())) == {
-            "completed": 1,
-            "processed": 2,
+            "completed": int(compared),
+            "processed": 2 if compared else 1,
         }
-        assert seen == [None, "groq"]
+        assert seen == ([None, "groq"] if compared else [None])
         assert asyncio.run(research_queue.drain(research, uuid4(), uuid4()))["processed"] == 0
+        if not compared:
+            with sessions() as db:
+                job = f"football-research-job:v2:{dataset}:corners"
+                assert research_queue.states(db)[job]["reason"] == "comparison_unverified"
     finally:
         engine.dispose()

@@ -10,7 +10,15 @@ from agentcore.domains.football.daily.conclusions import (
     select_conclusion,
 )
 from agentcore.domains.football.daily.math import Scores
-from agentcore.domains.football.daily.reasoning import Case, Fact, diagnostic, validate
+from agentcore.domains.football.daily.reasoning import (
+    Case,
+    Fact,
+    diagnostic,
+    linked_findings,
+    plan_diagnostic,
+    validate,
+)
+from agentcore.domains.football.daily.research_queue import evidence_key
 from agentcore.domains.football.research.events import REFERENCE, Registry, goal_forecast
 
 
@@ -102,6 +110,37 @@ def test_diagnostic_binds_the_requested_category_and_deterministic_evidence():
         diagnostic(claim | {"effect": "Transfers increase corners"}, case)
     with pytest.raises(ValueError):
         diagnostic(claim | {"test": "minutes"}, case)
+
+
+def test_count_diagnostic_keeps_the_dispersion_comparator_and_rejects_new_fields():
+    fact = {
+        "categories": ["shots"],
+        "tests": dict.fromkeys(
+            ("pooled_poisson", "shrunk_competition_poisson", "shrunk_competition_nb"),
+            {"measured": True},
+        ),
+    }
+    case = Case(1, "shots", (Fact(fact),))
+    plan = plan_diagnostic({"test": "shrunk_competition_nb"}, case).findings[0]
+    assert plan.alternative_test == "shrunk_competition_poisson"
+    with pytest.raises(ValueError):
+        plan_diagnostic({"test": "shrunk_competition_nb", "effect": "increase"}, case)
+
+
+def test_research_completion_requires_two_measured_results_and_distinct_evidence_versions():
+    job = {"scope": "shots", "fact": {"categories": ["shots"]}, "evidence_experiment": "older"}
+    assert evidence_key(job) != evidence_key(job | {"evidence_experiment": "corrected"})
+    compared = {"status": "rejected", "n": 30, "log_loss": 2.2}
+    receipt = {"comparison_record": "corrected", "test": compared}
+    assert linked_findings({"1": receipt}, paired=True) == 0
+    assert linked_findings({"1": receipt}, paired=False) == 1
+    assert (
+        linked_findings(
+            {"1": receipt | {"alternative_test": {"status": "screened_only"}}}, paired=True
+        )
+        == 0
+    )
+    assert linked_findings({"1": receipt | {"alternative_test": compared}}, paired=True) == 1
 
 
 def test_match_event_codes_use_the_correct_saved_probability_and_goal_boundary():

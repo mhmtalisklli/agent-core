@@ -47,6 +47,7 @@ if TYPE_CHECKING:
 
 GOAL_EVENTS = frozenset({"result", "scoreline", "both_score"})
 STUDY_REVISION = "chronological-error-v2"
+REFERENCE_REVISION = "validation-selected-count-reference-v1"
 
 INTENSITY = frozenset(
     {
@@ -149,6 +150,8 @@ def trial(
     rows: list[Example], league: str, category: str, windows: list[Fold], level: int
 ) -> Payload:
     measurements: dict[str, list[tuple[date, float, float, float, int]]] = defaultdict(list)
+    validation_reference: list[tuple[date, float, float, float, int]] = []
+    reference_methods: set[str] = set()
     included = []
     availability = Counter(row.fixture.season for row in rows if row.fixture.competition == league)
     windows_saved: list[JsonValue] = []
@@ -210,6 +213,19 @@ def trial(
                 0.0,
             ),
         }
+        reference_rates = {
+            "pooled_poisson": pooled,
+            "competition_poisson": local,
+            "shrunk_competition_poisson": shrink,
+        }
+        comparison, validation_loss = min(
+            (
+                (name, mean(nll(row.targets[category], rate) for row in validation))
+                for name, rate in reference_rates.items()
+            ),
+            key=lambda item: item[1],
+        )
+        reference_methods.add(comparison)
         if category == "red_cards":
             # Zero inflation fitted on the chronological training block alone.
             excess = max(
@@ -226,9 +242,10 @@ def trial(
         labels = [row.targets[category] for row in test]
         for name, (means, size, zeros) in alternatives.items():
             errors, losses, probabilities = metric_rows(labels, means, size, zeros, level)
-            measurements[name].extend(
-                zip(dates, errors, losses, probabilities, labels, strict=True)
-            )
+            batch = list(zip(dates, errors, losses, probabilities, labels, strict=True))
+            measurements[name].extend(batch)
+            if name == comparison:
+                validation_reference.extend(batch)
         included.extend(test)
         windows_saved.append(
             {
@@ -241,6 +258,8 @@ def trial(
                 "dispersion": shape,
                 "within_league_train_mean": local,
                 "partially_pooled_mean": shrink,
+                "validation_reference": comparison,
+                "validation_reference_log_loss": validation_loss,
             }
         )
     if not measurements:
@@ -254,6 +273,9 @@ def trial(
             ),
         }
     reference = measurements["pooled_poisson"]
+    comparison_brier = score(
+        [([1 - p, p], int(y >= level)) for _, _, _, p, y in validation_reference]
+    ).brier
     seasons = {row.fixture.season for row in included}
     results: Payload = {}
     for name, values in measurements.items():
@@ -262,13 +284,20 @@ def trial(
         ]
         interval = paired_week_interval(deltas)
         adjusted = adjusted_week_sign_p(deltas, len(measurements))
+        differences = [
+            (day, loss - base[2])
+            for (day, _, loss, _, _), base in zip(values, validation_reference, strict=True)
+        ]
+        comparison_interval = paired_week_interval(differences)
+        comparison_p = adjusted_week_sign_p(differences, len(measurements))
         flags = [([1 - p, p], int(y >= level)) for _, _, _, p, y in values]
         outcome = score(flags)
         baseline_brier = score([([1 - p, p], int(y >= level)) for _, _, _, p, y in reference]).brier
-        wins = mean(val for _, val in deltas) < 0
+        comparison_delta = mean(delta for _, delta in differences)
+        wins = mean(val for _, val in deltas) < 0 and comparison_delta < 0
         decision = (
             "reference"
-            if name == "pooled_poisson"
+            if name == "pooled_poisson" or reference_methods == {name}
             else "supported"
             if len(windows_saved) == 2
             and len(seasons) >= 2
@@ -276,7 +305,11 @@ def trial(
             and interval[1] < 0
             and adjusted is not None
             and adjusted < 0.05
-            and outcome.brier <= baseline_brier
+            and comparison_interval
+            and comparison_interval[1] < 0
+            and comparison_p is not None
+            and comparison_p < 0.05
+            and outcome.brier <= min(baseline_brier, comparison_brier)
             else "uncertain"
             if wins
             else "rejected"
@@ -290,6 +323,11 @@ def trial(
             "threshold_calibration": outcome.event_calibration,
             "paired_loss_interval": list[JsonValue](interval) if interval else None,
             "adjusted_p": adjusted,
+            "validation_reference_loss_delta": comparison_delta,
+            "validation_reference_interval": list[JsonValue](comparison_interval)
+            if comparison_interval
+            else None,
+            "validation_reference_adjusted_p": comparison_p,
             "decision": decision,
         }
     return {
@@ -300,6 +338,8 @@ def trial(
         "seasons": list[JsonValue](sorted(seasons)),
         "available_by_season": dict(availability),
         "threshold": level,
+        "reference_revision": REFERENCE_REVISION,
+        "validation_reference_brier": comparison_brier,
         "results": results,
     }
 
@@ -563,8 +603,9 @@ def process_errors(
                 ]
                 for row in rows
             ]
+            method = STUDY_REVISION if category == "joint_goals" else REFERENCE_REVISION
             signature = fingerprint(
-                [STUDY_REVISION, league, category, level, registry.fingerprint(), shape]
+                [method, league, category, level, registry.fingerprint(), shape]
             )
             key = f"forecast-error-experiment:{signature}"
             experiment = db.get(ResearchRow, key)
