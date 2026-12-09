@@ -159,9 +159,17 @@ export function FootballPage({ detail, close, forecast }: PageProps & { forecast
 export function CoveragePage({ detail, close }: PageProps) {
   const filters = useFilters('coverage')
   const remote = useRemote<RecordData>(endpoint(`${football}/coverage`, filters.values), 35_000)
-  return <><PageTitle title="Veri Merkezi" detail="Kanonik maç kapsamı, PitchAPI ilerlemesi ve kaynak kalitesi" actions={<Live asOf={remote.asOf} stale={Boolean(remote.error)} refresh={remote.refresh} />} />
+  return <><PageTitle title="Veri Merkezi" detail="Maç kapsamı, veri alımı ve kaynak kalitesi" actions={<Live asOf={remote.asOf} stale={Boolean(remote.error)} refresh={remote.refresh} />} />
     <RemoteContent remote={remote}>{data => {
       const canonical = rows(data.canonical), pitch = rows(data.pitch), latest = rows(data.receipts)[0]
+      const statpal = object(data.statpal), seconds = numeric(statpal.seconds_left)
+      const statpalStates: Record<string, string> = {
+        ready: 'Veri alımına hazır',
+        statpal_trial_unverified: 'Hesap koşulları teyit bekliyor',
+        trial_window_closed: 'Veri alımı durdu',
+        storage_permission_pending: 'Yazılı saklama izni bekleniyor',
+        request_cost_unverified: 'İstek ücreti teyit bekliyor',
+      }
       const sum = (items: RecordData[], key: string) => items.reduce((total, row) => total + (numeric(row[key]) ?? 0), 0)
       return <div className="dashboard-stack">
         <div className="filters standalone"><Select title="Organizasyon" all="Tümü" value={filters.values.competition} onChange={value => filters.set('competition', value)} options={optionsFrom(data.competitions)} />
@@ -172,6 +180,25 @@ export function CoveragePage({ detail, close }: PageProps) {
           <Stat name="Kayıtlı PitchAPI işlemi" value={num(sum(pitch, 'completed'))} icon={<CheckCheck size={20} />} color="violet" detail={`Son istek grubu ${dateTime(latest?.created_at, 'time')}`} />
           <Stat name="Kalan uygun PitchAPI işlemi" value={num(sum(pitch, 'pending'))} icon={<CircleDashed size={20} />} color="amber" detail="Maç ve alan bazında" />
         </div>
+        {Boolean(statpal.authenticated_at) && <Panel title="StatPal denemesi" subtitle={statpalStates[string(statpal.state)] ?? 'Hesap durumu'}>
+          <Facts items={[
+            ['Son doğrulanmış erişim', dateTime(statpal.authenticated_at)],
+            ['Deneme bitişi', statpal.expires_at ? dateTime(statpal.expires_at) : 'Teyit bekleniyor'],
+            ['Kalan süre', seconds === undefined || seconds === null ? '—' : `${Math.floor(seconds / 86400)} gün ${Math.floor(seconds % 86400 / 3600)} saat`],
+            ['Bugünkü yerel istek', num(statpal.requests)],
+            ['Kalan istek', num(statpal.remaining_requests)],
+            ['İndirilen veri (MB)', num((numeric(statpal.wire_bytes) ?? 0) / 1_000_000, 2)],
+            ['Kalan bant genişliği (MB)', statpal.remaining_wire_bytes == null ? '—' : num((numeric(statpal.remaining_wire_bytes) ?? 0) / 1_000_000, 2)],
+            ['Kaydedilen veri grubu', num(statpal.stored_batches)],
+          ]} />
+          <Table rows={rows(statpal.competitions)} rowKey={row => string(row.competition)} columns={[
+            { key: 'c', title: 'Organizasyon', cell: row => label(row.competition) },
+            { key: 'm', title: 'Maç sezonu', cell: row => num(row.matches_seasons) },
+            { key: 's', title: 'Puan durumu sezonu', cell: row => num(row.standings_seasons) },
+            { key: 'y', title: 'En eski maç sezonu', cell: row => string(row.oldest_match_season) },
+            { key: 'n', title: 'Bu sezon doğrulanan kaynak maçı', cell: row => num(object(object(row.fixtures_sample).current).matches) },
+          ]} />
+        </Panel>}
         <Panel title="Organizasyon kapsamı" subtitle="Başlama, final ve ilk yarı sütunları kanonik kayıtlardan ölçülür."><Table rows={canonical} rowKey={row => `${row.competition}:${row.season}`} columns={[
           { key: 'c', title: 'Organizasyon', cell: row => <LinkRow href={href('coverage', `${row.competition}:${row.season}`)}>{string(object(data.competitions)[string(row.competition)])}</LinkRow> },
           { key: 's', title: 'Sezon', cell: row => string(row.season) },

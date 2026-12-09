@@ -19,8 +19,11 @@ from agentcore.domains.football.pitch_bulk import (
     unique_links,
     work_items,
 )
+from agentcore.domains.football.providers import ProviderFault
 from agentcore.domains.football.repositories import UsageRow
 from agentcore.domains.football.research.store import ResearchRow
+from agentcore.domains.football.statpal_access import client_for as statpal_client
+from agentcore.domains.football.statpal_lifecycle import status as statpal_status
 
 
 def queue_counts(
@@ -56,7 +59,12 @@ class Coverage:
 
     def _sample(self) -> dict[str, Any]:
         now, football = datetime.now(UTC), self.fixtures.football
+        try:
+            trial = statpal_client(football.repository.sessions).trial
+        except ProviderFault:
+            trial = None
         with self.store.snapshot() as db:
+            statpal = statpal_status(db, now, trial)
             params = {"scope": self.fixtures.scope, "competition": None, "season": None}
             canonical = [
                 dict(row)
@@ -179,6 +187,7 @@ class Coverage:
             else [],
             "source_report_at": recent.created_at if recent else None,
             "pitch": pitch,
+            "statpal": statpal,
             "receipts": receipts,
             "quota": quota,
             "quota_utc": True,
