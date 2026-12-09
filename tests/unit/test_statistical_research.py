@@ -129,3 +129,46 @@ def test_reconciliation_respects_source_aliases_and_score_conflicts():
     assert reconcile(first, second, trusted).state == "match"
     wrong = second.model_copy(update={"result": MatchResult(home=7, away=0)})
     assert reconcile(first, wrong, trusted).state == "conflict"
+
+
+def test_revision_metrics_use_one_latest_pair_per_fixture_and_category():
+    from datetime import UTC, datetime, timedelta
+
+    from agentcore.domains.football.daily.evaluation import Evaluation, Outcome, Settlement
+    from agentcore.domains.football.daily.evaluation_metrics import revision_metrics
+
+    start = datetime(2026, 12, 9, 5, tzinfo=UTC)
+    result = Evaluation(
+        event="result",
+        family="result",
+        operation="class",
+        lane="adaptive",
+        version="synthetic",
+        artifact="synthetic",
+        state="settled",
+        observed=0,
+        log_loss=0.6,
+    )
+    record = Settlement(
+        fixture="one",
+        competition="eng_pl",
+        forecast="morning",
+        forecast_at=start,
+        cutoff=start,
+        kickoff=start + timedelta(hours=12),
+        outcome=Outcome(state="settled"),
+        evaluations=[result],
+    )
+    earlier = record.model_copy(update={"forecast": "first-revision"})
+    latest = record.model_copy(
+        update={
+            "forecast": "last-revision",
+            "forecast_at": start + timedelta(hours=4),
+            "evaluations": [result.model_copy(update={"log_loss": 0.4})],
+        }
+    )
+    paired = revision_metrics(
+        [record, latest, earlier], {"first-revision": "morning", "last-revision": "morning"}
+    )["result"]
+    assert paired["fixtures"] == paired["morning"]["count"] == paired["latest"]["count"] == 1
+    assert (paired["morning"]["log_loss"], paired["latest"]["log_loss"]) == (0.6, 0.4)

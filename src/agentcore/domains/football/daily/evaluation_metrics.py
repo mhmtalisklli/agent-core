@@ -166,6 +166,45 @@ def paired(entries: list[Sample]) -> list[dict[str, Any]]:
     ]
 
 
+def revision_metrics(records: list[Settlement], revisions: dict[str, str]) -> dict[str, Any]:
+    by_snapshot = {(row.forecast, row.fixture): row for row in records}
+    latest: dict[str, Settlement] = {}
+    for row in sorted(records, key=lambda row: (row.forecast_at, row.forecast)):
+        if row.forecast in revisions:
+            latest[row.fixture] = row
+
+    def primary(row: Settlement) -> dict[str, Evaluation]:
+        events: dict[str, Evaluation] = {}
+        for value in sorted(row.evaluations, key=lambda value: LANE_ORDER.get(value.lane, 4)):
+            if value.lane in LANE_ORDER or value.lane == "reference":
+                events.setdefault(value.event, value)
+        return events
+
+    groups: dict[str, list[tuple[Sample, Sample]]] = defaultdict(list)
+    for fixture, new in latest.items():
+        old = by_snapshot.get((revisions[new.forecast], fixture))
+        if not old or old.kickoff != new.kickoff:
+            continue
+        prior = primary(old)
+        for event, updated in primary(new).items():
+            before = prior.get(event)
+            if (
+                before
+                and before.state == updated.state == "settled"
+                and before.observed is not None
+                and before.observed == updated.observed
+            ):
+                groups[event].append((Sample(old, before), Sample(new, updated)))
+    return {
+        event: {
+            "fixtures": len(rows),
+            "morning": metrics([old for old, _ in rows]),
+            "latest": metrics([new for _, new in rows]),
+        }
+        for event, rows in groups.items()
+    }
+
+
 def summary_lines(records: list[Settlement], reports: list[ForecastReport]) -> list[str]:
     reports = [
         item

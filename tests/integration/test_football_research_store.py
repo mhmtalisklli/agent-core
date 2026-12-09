@@ -766,7 +766,11 @@ async def test_daily_all_competitions_and_independent_audit(service):
         clubs = [team(f"Synthetic {uuid4()}") for _ in range(6)]
         for index, (home, away) in enumerate(((0, 2), (0, 3), (4, 1), (5, 1), (0, 1))):
             finished = index < 4
-            at = start + timedelta(days=index - 5) if finished else start + timedelta(hours=4)
+            at = (
+                start + timedelta(days=index - 5)
+                if finished
+                else start + timedelta(hours=2 if competition == "eng_pl" else 4)
+            )
             rows.append(
                 Fixture(
                     competition=competition,
@@ -872,6 +876,44 @@ async def test_daily_all_competitions_and_independent_audit(service):
             match.fixture for snapshot, match in audited_matches(db, run.end) if snapshot.day == day
         }
     assert passed == {match.fixture for match in run.rows}
+
+    later = start + timedelta(hours=3)
+    new_fixture = rows[0].model_copy(
+        update={
+            "kickoff": start + timedelta(hours=5),
+            "source_date": start.date(),
+            "status": "scheduled",
+            "result": None,
+            "home": team(f"New fixture {uuid4()}"),
+            "source": rows[0].source.model_copy(update={"retrieved_at": later}),
+        }
+    )
+    repository.ingest([new_fixture])
+    preview = uuid4()
+    reevaluation = DailyInput(reevaluate_day=day)
+    latest = football.daily_research.run(
+        reevaluation, later, preview_key=f"daily-preview:{preview}"
+    )
+    checked = await football.daily_research.verify(
+        AgentContext(
+            run_id=preview,
+            correlation_id=uuid4(),
+            workflow_id="football_prospective_test",
+            permissions=frozenset({"football:daily-audit"}),
+        ),
+        reevaluation,
+    )
+    assert checked.status == "verified"
+    assert latest.coverage == dict.fromkeys(football.enabled, 1) | {"eng_pl": 0}
+    with repository.sessions() as db:
+        original = db.get(ResearchRow, f"daily-v2:{day}")
+        revised = DailyRun.model_validate(db.get(ResearchRow, f"daily-preview:{preview}").data)
+        assert original.data == run.model_dump(mode="json")
+        assert revised.revision_of == original.key
+        assert revised.start == later and revised.end == run.end
+        assert {item.fixture for item in revised.rows} == {
+            item.fixture for item in run.rows if item.competition != "eng_pl"
+        }
 
 
 @pytest.mark.anyio

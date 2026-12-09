@@ -119,27 +119,23 @@ def catalog(master: MasterAgent, context: CommandContext) -> dict[str, ReadTool]
 
     def match_research(call: ToolCall) -> str:
         assert scheduler is not None and football is not None
-        for name in ("football_daily_research", "football_prospective_test"):
-            workflow = scheduler.latest_report(name, owner)
-            saved = (
-                football.daily_research.saved_report(workflow, context.now) if workflow else None
+        if report := football.daily_research.owner_report(scheduler, owner, context.now):
+            _, saved = report
+            title = (
+                "Güncel maç öncesi araştırma"
+                if saved.revision_of
+                else "Gerçek fikstürlerle maç öncesi deneme"
+                if saved.mode == "prospective_test"
+                else "Günlük maç öncesi araştırma"
             )
-            if saved:
-                title = (
-                    "Gerçek fikstürlerle maç öncesi deneme"
-                    if saved.mode == "prospective_test"
-                    else "Günlük maç öncesi araştırma"
-                )
-                pairs = ", ".join(" – ".join(row.opposition) for row in saved.rows[: call.limit])
-                projected = sum(bool(row.probabilities) for row in saved.rows)
-                predictions = (
-                    f"{projected} maçın maç öncesi olasılık hesabı kayıtlı."
-                    if projected
-                    else "Bu kayıtta olasılık hesabı yayımlanan maç yok."
-                )
-                return (
-                    f"{title}: {len(saved.rows)} maç denetlendi. {predictions} Eşleşmeler: {pairs}."
-                )
+            pairs = ", ".join(" – ".join(row.opposition) for row in saved.rows[: call.limit])
+            projected = sum(bool(row.probabilities) for row in saved.rows)
+            predictions = (
+                f"{projected} maçın maç öncesi olasılık hesabı kayıtlı."
+                if projected
+                else "Bu kayıtta olasılık hesabı yayımlanan maç yok."
+            )
+            return f"{title}. {len(saved.rows)} maç denetlendi. {predictions} Eşleşmeler {pairs}."
         return "Bugün için doğrulanmış maç raporu bulunamadı."
 
     tools = {

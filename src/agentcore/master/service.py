@@ -400,15 +400,18 @@ class MasterAgent:
             )
         if subject in {Topic.FOOTBALL, Topic.MATCH_COUNT}:
             daily = self.football.daily_research
-            for workflow in ("football_daily_research", "football_prospective_test"):
-                found = self.scheduler.latest_report(workflow, owner)
-                saved = daily.saved_report(found, context.now) if found else None
-                if found is None or saved is None:
-                    continue
+            if preferred := daily.owner_report(self.scheduler, owner, context.now):
+                found, saved = preferred
                 if subject == Topic.MATCH_COUNT:
                     count = len(saved.rows)
                     prepared = sum(bool(row.probabilities) for row in saved.rows)
-                    qualifier = "maç öncesi denemede " if saved.mode == "prospective_test" else ""
+                    qualifier = (
+                        "güncel araştırmada "
+                        if saved.revision_of
+                        else "maç öncesi denemede "
+                        if saved.mode == "prospective_test"
+                        else ""
+                    )
                     return Reply(
                         f"Ali, bugün {qualifier}{count} maç bağımsız kontrolden geçti. "
                         f"{prepared} maç için olasılık hesabı kaydedildi.",

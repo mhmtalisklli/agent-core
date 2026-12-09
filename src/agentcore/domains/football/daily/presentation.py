@@ -108,7 +108,9 @@ def render(
     results: Mapping[str, str] | None = None,
 ) -> list[str]:
     title = (
-        "gerçek fikstürlerle maç öncesi deneme"
+        "güncel maç öncesi araştırma"
+        if run.revision_of
+        else "gerçek fikstürlerle maç öncesi deneme"
         if run.mode == "prospective_test"
         else "günlük maç öncesi araştırma"
     )

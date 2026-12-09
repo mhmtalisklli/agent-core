@@ -90,12 +90,14 @@ from agentcore.platform.models import OccurrenceRow
 
 if TYPE_CHECKING:
     from agentcore.domains.football.services import FootballService
+    from agentcore.platform.scheduler import Scheduler
 
 ISTANBUL = ZoneInfo("Europe/Istanbul")
 
 
 class DailyInput(Contract):
     day: date | None = None
+    reevaluate_day: date | None = None
     period: Literal["day", "week", "month", "cumulative"] = "day"
     research_only: bool = False
     adaptive_only: bool = False
@@ -135,6 +137,7 @@ class DailyRun(Contract):
     factor_version: str = FACTOR_VERSION
     mode: Literal["daily", "prospective_test"] = "daily"
     record_key: str | None = None
+    revision_of: str | None = Field(default=None, exclude_if=lambda value: value is None)
     limitations: list[str] = Field(default_factory=list)
     audit: dict[str, list[str]] = Field(default_factory=dict)
     evidence_version: Literal[1, 2, 3, 4, 5, 6, 7, 8, 9] = 1
@@ -321,6 +324,22 @@ class DailyResearch:
         self.football = football
         self.research = research
         self.store = ResearchStore(research.repository.sessions)
+
+    def owner_report(
+        self, scheduler: "Scheduler", owner: UUID, now: datetime
+    ) -> tuple[WorkflowRun, DailyRun] | None:
+        today = now.astimezone(ISTANBUL).date().isoformat()
+        revision_input: Payload = {"reevaluate_day": today}
+        for workflow, inputs in (
+            ("football_prospective_test", revision_input),
+            ("football_daily_research", None),
+            ("football_prospective_test", None),
+        ):
+            found = scheduler.latest_report(workflow, owner, input_contains=inputs)
+            run = self.saved_report(found, now) if found else None
+            if found and run and (inputs is None or any(row.probabilities for row in run.rows)):
+                return found, run
+        return None
 
     def saved_report(self, workflow: WorkflowRun, now: datetime) -> DailyRun | None:
         """Recover today's audited presentation for reports created before this renderer."""
@@ -591,7 +610,9 @@ class DailyResearch:
         require_preparation: bool = False,
         clock: Callable[[], datetime] | None = None,
     ) -> DailyReport:
-        day = request.day or now.astimezone(ISTANBUL).date()
+        if request.reevaluate_day and not preview_key:
+            raise ValueError("Use a pre-match workflow to reevaluate an existing cohort")
+        day = request.reevaluate_day or request.day or now.astimezone(ISTANBUL).date()
         start, end = (now, now + timedelta(days=1)) if preview_key else window(day)
         if now < start:
             raise ValueError("Daily cutoff has not opened")
@@ -617,6 +638,18 @@ class DailyResearch:
             saved = db.get(ResearchRow, key)
             if saved:
                 return report(DailyRun.model_validate(saved.data))
+            revision_of = None
+            cohort = None
+            if request.reevaluate_day:
+                revision_of = f"daily-v2:{day}"
+                original = db.get(ResearchRow, revision_of)
+                if original is None or original.kind != "daily_football":
+                    raise ValueError("The original morning research record is missing")
+                previous = DailyRun.model_validate(original.data)
+                end = min(end, previous.end)
+                cohort = {row.fixture for row in previous.rows if row.kickoff and now < row.kickoff}
+                if now >= end or not cohort:
+                    raise ValueError("The morning cohort has no remaining pre-match window")
             grouped = self.research.rows(Request(), start)
             squads = squad_snapshots(db, self.football.current, start)
             counts_models = available(db, start)
@@ -635,6 +668,7 @@ class DailyResearch:
                     if item.season == self.football.current
                     and item.result is None
                     and item.status in {"scheduled", "listed", "unknown"}
+                    and (cohort is None or (item.kickoff and identity(item) in cohort))
                     and (
                         start <= item.kickoff < end
                         if item.kickoff
@@ -755,6 +789,16 @@ class DailyResearch:
                 for match in rows
             ]
             created_at = max(now, clock()) if clock is not None else now
+            if cohort is not None:
+                rows = [item for item in rows if item.kickoff and created_at < item.kickoff]
+                counts = dict.fromkeys(grouped, 0) | dict(
+                    Counter(item.competition for item in rows)
+                )
+                quarantine = {
+                    row.fixture: quarantine[row.fixture]
+                    for row in rows
+                    if row.fixture in quarantine
+                }
             rows = [
                 item.model_copy(
                     update={
@@ -797,6 +841,7 @@ class DailyResearch:
                 audit=quarantine,
                 mode="prospective_test" if preview_key else "daily",
                 record_key=key,
+                revision_of=revision_of,
                 limitations=limitations,
                 evidence_version=9,
                 preparation_required=require_preparation,
@@ -1056,7 +1101,10 @@ class DailyResearch:
     async def performance(self, context: AgentContext, request: DailyInput) -> DailyReport:
         context.require("football:daily")
         from agentcore.domains.football.daily.evaluation import Settlement, current_evaluations
-        from agentcore.domains.football.daily.evaluation_metrics import summary_lines
+        from agentcore.domains.football.daily.evaluation_metrics import (
+            revision_metrics,
+            summary_lines,
+        )
         from agentcore.domains.football.daily.forecast_reports import available_reports
         from agentcore.domains.football.daily.outcomes import (
             ingest_recent_outcomes,
@@ -1086,11 +1134,14 @@ class DailyResearch:
             official = official_settlements(db, now)
             first: dict[str, tuple[DailyRun, DailyMatch]] = {}
             monitored = []
+            revisions = {}
             for run, match in audited_matches(db, now):
                 if through and (
                     match.kickoff is None or not (since and since <= match.kickoff < through)
                 ):
                     continue
+                if run.record_key and run.revision_of:
+                    revisions[run.record_key] = run.revision_of
                 prior = first.get(match.fixture)
                 settled = official.get(match.fixture)
                 if (
@@ -1101,6 +1152,7 @@ class DailyResearch:
                     first[match.fixture] = run, match
                 if match.factor_review and (since is None or (match.kickoff or run.start) >= since):
                     monitored.append(match)
+        revision_comparison = revision_metrics(snapshots, revisions)
         latest = {
             identity(row): row
             for rows in self.research.rows(Request(), now).values()
@@ -1204,6 +1256,7 @@ class DailyResearch:
             "calibration_review": list[JsonValue](review),
             "multifactor_research": score_research(self.football, monitored, latest, now),
             "snapshot_summary": list[JsonValue](snapshot_summary),
+            "snapshot_comparison": revision_comparison,
             "simulation": simulation.model_dump(mode="json"),
         }
         with self.research.repository.sessions.begin() as db:

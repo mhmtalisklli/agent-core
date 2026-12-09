@@ -471,18 +471,18 @@ class Scheduler:
                     notify=True,
                 )
 
-    def latest_report(self, workflow: str, owner: UUID) -> WorkflowRun | None:
+    def latest_report(
+        self, workflow: str, owner: UUID, *, input_contains: Payload | None = None
+    ) -> WorkflowRun | None:
         with self.runs.sessions() as db:
-            row = db.scalar(
-                select(RunRow)
-                .where(
-                    RunRow.workflow_id == workflow,
-                    RunRow.owner_id == owner,
-                    RunRow.status == RunStatus.SUCCEEDED,
-                )
-                .order_by(RunRow.updated_at.desc())
-                .limit(1)
+            query = select(RunRow).where(
+                RunRow.workflow_id == workflow,
+                RunRow.owner_id == owner,
+                RunRow.status == RunStatus.SUCCEEDED,
             )
+            if input_contains:
+                query = query.where(RunRow.input.contains(input_contains))
+            row = db.scalar(query.order_by(RunRow.updated_at.desc()).limit(1))
             return WorkflowRun.model_validate(row) if row else None
 
     def control(self, name: str, action: str, owner: UUID, request: UUID) -> str:
