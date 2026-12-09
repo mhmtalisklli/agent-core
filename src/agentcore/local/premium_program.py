@@ -13,10 +13,12 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from typing import Protocol
 
 from pydantic import SecretStr, TypeAdapter
 from sqlalchemy.orm import sessionmaker
 
+from agentcore.contracts import Payload
 from agentcore.local.control import private_open, replace_private
 from agentcore.local.openrouter_profiles import PREMIUM
 from agentcore.local.service import database_for
@@ -100,8 +102,14 @@ def authenticate_macos_owner() -> None:
         raise BudgetRejected("macos_owner_authentication_required")
 
 
+class OwnerPlan(Protocol):
+    def fingerprint(self) -> str: ...
+
+    def outline(self) -> Payload: ...
+
+
 def confirm(
-    plan: Plan | continuation.Proposal,
+    plan: OwnerPlan,
     plan_id: str,
     settings: Settings,
     *,

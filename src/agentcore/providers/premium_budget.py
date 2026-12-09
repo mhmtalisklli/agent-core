@@ -21,6 +21,10 @@ CENT_PRECISION = Decimal("0.000001")
 MILLION = Decimal(1_000_000)
 TRANSFER_EXPERIMENT = "owner-directive-019"
 CONTINUATION_EXPERIMENT = "owner-directive-019-2"
+REDESIGN_EXPERIMENT = "owner-directive-021"
+REDESIGN_TASKS = frozenset(
+    f"task-021-{name}" for name in ("architecture", "statistics", "independent")
+)
 CONTINUATION_CAP = Decimal("2")
 CONTINUATION_TASKS = frozenset(
     f"task-019-2-{name}" for name in ("counts", "competition", "players", "rolling", "independent")
@@ -52,6 +56,17 @@ class Authorization(Contract):
 
     @model_validator(mode="after")
     def validate_limits(self) -> "Authorization":
+        if self.experiment == REDESIGN_EXPERIMENT:
+            if (
+                self.tracks
+                or self.task_caps.keys() != REDESIGN_TASKS
+                or self.task_models.keys() != REDESIGN_TASKS
+                or not set(self.task_models.values()) <= self.provider_models
+                or not all(Decimal(0) < cap <= self.limits.task for cap in self.task_caps.values())
+                or self.limits.total > sum(self.task_caps.values())
+            ):
+                raise ValueError("Invalid redesign budget profile")
+            return self
         if self.experiment == CONTINUATION_EXPERIMENT:
             if (
                 self.tracks
@@ -391,7 +406,7 @@ class PremiumLedger:
                     request.track not in auth.tracks or request.task not in auth.task_caps
                 ):
                     raise BudgetRejected("out_of_scope")
-                continued = auth.experiment == CONTINUATION_EXPERIMENT
+                continued = auth.experiment in (CONTINUATION_EXPERIMENT, REDESIGN_EXPERIMENT)
                 if continued and auth.task_models.get(request.task) != (
                     request.provider,
                     request.model,

@@ -434,6 +434,15 @@ class OpenRouterPremium:
     async def key_status(self, credential: SecretStr) -> KeyStatus:
         return parse_key(await self._read("/api/v1/key", credential))
 
+    async def credit_balance(self, credential: SecretStr) -> Decimal:
+        value = await self._read("/api/v1/credits", credential)
+        data = value.get("data") if isinstance(value, dict) else None
+        if not isinstance(data, dict):
+            raise BudgetRejected("credit_balance_unverified")
+        credits = amount(data, "total_credits", required=True)
+        spent = amount(data, "total_usage", required=True)
+        return max(Decimal(0), credits - spent)
+
     async def zdr_catalog(self) -> Any:
         return await self._read("/api/v1/endpoints/zdr")
 
