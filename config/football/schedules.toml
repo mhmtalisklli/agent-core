@@ -132,7 +132,7 @@ id = "football_statpal_acquisition"
 workflow = "football_statpal_acquisition"
 cron = "2,17,32,47 * * * *"
 max_duration_seconds = 175
-priority = 5
+priority = 10
 notify_on_success = false
 
 [[schedules]]

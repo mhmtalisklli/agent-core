@@ -1,8 +1,9 @@
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
-from agentcore.platform.schedule import Schedule
+from agentcore.platform.schedule import Schedule, load
 from agentcore.platform.scheduler import Scheduler
 
 NOW = datetime(2026, 12, 7, 5, tzinfo=UTC)
@@ -12,6 +13,13 @@ def test_cron_uses_istanbul_wall_time_and_utc_storage():
     plan = Schedule(id="mock", workflow="document", cron="0 8 * * *")
     assert plan.following(NOW - timedelta(minutes=1)) == NOW
     assert plan.following(NOW) == NOW + timedelta(days=1)
+
+
+def test_football_schedule_catalog_keeps_statpal_below_morning_research():
+    plans = load(Path("config/football/schedules.toml"))
+    statpal = plans["football_statpal_acquisition"]
+    assert statpal.priority < plans["football_daily_research"].priority
+    assert statpal.following(NOW) == NOW + timedelta(minutes=2)
 
 
 def test_missed_policies_and_one_time():
