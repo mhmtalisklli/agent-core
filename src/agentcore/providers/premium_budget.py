@@ -20,6 +20,11 @@ STOP = "premium:emergency-stop"
 CENT_PRECISION = Decimal("0.000001")
 MILLION = Decimal(1_000_000)
 TRANSFER_EXPERIMENT = "owner-directive-019"
+CONTINUATION_EXPERIMENT = "owner-directive-019-2"
+CONTINUATION_CAP = Decimal("2")
+CONTINUATION_TASKS = frozenset(
+    f"task-019-2-{name}" for name in ("counts", "competition", "players", "rolling", "independent")
+)
 type Track = Literal["architecture", "statistics", "independent"]
 TRANSFER_CEILINGS: dict[Track, Decimal] = {
     "architecture": Decimal("3"),
@@ -43,9 +48,26 @@ class Authorization(Contract):
     limits: Limits = Field(default_factory=Limits)
     tracks: dict[Track, Decimal] = Field(default_factory=dict)
     task_caps: dict[str, Decimal] = Field(default_factory=dict)
+    task_models: dict[str, tuple[str, str]] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def validate_limits(self) -> "Authorization":
+        if self.experiment == CONTINUATION_EXPERIMENT:
+            if (
+                self.tracks
+                or self.task_caps.keys() != CONTINUATION_TASKS
+                or self.task_models.keys() != CONTINUATION_TASKS
+                or not set(self.task_models.values()) <= self.provider_models
+                or self.limits.total > CONTINUATION_CAP
+                or self.limits.daily > min(Decimal("1"), self.limits.total)
+                or any(
+                    not Decimal(0) < value <= self.limits.task for value in self.task_caps.values()
+                )
+            ):
+                raise ValueError("Invalid continuation budget profile")
+            return self
+        if self.task_models:
+            raise ValueError("Explicit task routing is reserved for the continuation")
         if not self.tracks:
             if self.experiment == TRANSFER_EXPERIMENT or self.task_caps:
                 raise ValueError("Transfer authorization requires the reviewed tracks")
@@ -183,6 +205,48 @@ def kill(sessions: sessionmaker[Session], actor: str) -> None:
                 row.data = row.data | {"state": "cancelled", "reason": "emergency_stop"}
 
 
+def continuation_status(db: Session, now: datetime, stopped: bool) -> Payload | None:
+    rows = list(
+        db.scalars(
+            select(PlatformEventRow)
+            .where(
+                PlatformEventRow.kind == EventKind.PREMIUM,
+                PlatformEventRow.data["experiment"].astext == CONTINUATION_EXPERIMENT,
+            )
+            .order_by(PlatformEventRow.created_at)
+        )
+    )
+    entries = {entry: row.data for row in rows if isinstance(entry := row.data.get("entry"), str)}
+    grant = entries.get("continuation_grant")
+    if grant is None:
+        return None
+    spent, outstanding = cost_totals([row for row in rows if row.data["entry"] == "reservation"])
+    reviews: Payload = {
+        str(row.data["scope"]): "recovered" if row.data.get("recovered_from") else "validated"
+        for row in rows
+        if row.data["entry"] == "continuation_result"
+    }
+    state = (
+        "closed"
+        if "continuation_closed" in entries
+        else "stopped"
+        if stopped
+        else "expired"
+        if datetime.fromisoformat(str(grant["expires_at"])) <= now
+        else "authorized"
+    )
+    return {
+        "state": state,
+        "spent_usd": str(spent),
+        "reserved_usd": str(outstanding),
+        "protected_reserve_usd": str(TRANSFER_RESERVE),
+        "reviews": reviews,
+        "baseline": entries.get("transfer_baseline", {}).get("summary"),
+        "comparison": entries.get("transfer_comparison", {}).get("summary"),
+        "application": entries.get("transfer_application", {}).get("summary"),
+    }
+
+
 def public_status(db: Session, now: datetime) -> Payload:
     limits = Limits()
     all_rows = financial_rows(db, "reservation")
@@ -283,6 +347,7 @@ def public_status(db: Session, now: datetime) -> Payload:
         "premium_enabled": active,
         "emergency_stop": stopped,
         "transfer": transfer,
+        "continuation": continuation_status(db, now, stopped),
         "limits": limits.model_dump(mode="json"),
         "day_utc": now.date().isoformat(),
         "actual_usd": str(paid),
@@ -326,6 +391,12 @@ class PremiumLedger:
                     request.track not in auth.tracks or request.task not in auth.task_caps
                 ):
                     raise BudgetRejected("out_of_scope")
+                continued = auth.experiment == CONTINUATION_EXPERIMENT
+                if continued and auth.task_models.get(request.task) != (
+                    request.provider,
+                    request.model,
+                ):
+                    raise BudgetRejected("out_of_scope")
                 if pricing is None:
                     raise BudgetRejected("unknown_pricing")
                 bound = quote(request, pricing, now)
@@ -360,15 +431,22 @@ class PremiumLedger:
                     raise BudgetRejected("duplicate_objective")
                 day = now.astimezone(UTC).date().isoformat()
                 task_rows = [row for row in rows if row.data["task"] == request.task]
-                if auth.tracks and any(row.data["state"] != "cancelled" for row in task_rows):
+                if (auth.tracks or continued) and any(
+                    row.data["state"] != "cancelled" for row in task_rows
+                ):
                     raise BudgetRejected("work_order_already_attempted")
+                daily_rows = financial_rows(db, "reservation") if continued else rows
                 by_scope = [
                     (
                         "task",
                         auth.task_caps.get(request.task, auth.limits.task),
                         task_rows,
                     ),
-                    ("daily", auth.limits.daily, [row for row in rows if row.data["day"] == day]),
+                    (
+                        "daily",
+                        auth.limits.daily,
+                        [row for row in daily_rows if row.data["day"] == day],
+                    ),
                     ("total", auth.limits.total, rows),
                 ]
                 if request.track is not None:

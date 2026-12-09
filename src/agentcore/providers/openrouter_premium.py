@@ -135,9 +135,12 @@ class Receipt(Contract):
     finish_reason: str | None = None
     provider_generation: str | None = None
     content: str | None = Field(default=None, max_length=90_000, repr=False, exclude=True)
+    incomplete_content: str | None = Field(
+        default=None, max_length=90_000, repr=False, exclude=True
+    )
 
     def usage(self) -> Payload:
-        return self.model_dump(mode="json", exclude={"content", "actual_usd"})
+        return self.model_dump(mode="json", exclude={"content", "incomplete_content", "actual_usd"})
 
 
 class ReceiptFields(TypedDict):
@@ -245,7 +248,14 @@ def parse_route(catalog: Any, model: str, tag: str, now: datetime) -> Route:
     )
 
 
-def wire(request: PremiumResearch, route: Route, effort: str) -> dict[str, Any]:
+def wire(
+    request: PremiumResearch,
+    route: Route,
+    effort: str | None,
+    *,
+    instruction: str = INSTRUCTION,
+    schema_name: str = "agentcore_premium_review",
+) -> dict[str, Any]:
     maximum = request.output_cap + request.reasoning_cap
     if maximum > min(12_288, route.max_completion_tokens):
         raise BudgetRejected("completion_cap_unverified")
@@ -254,19 +264,22 @@ def wire(request: PremiumResearch, route: Route, effort: str) -> dict[str, Any]:
         "expected_deliverable": request.deliverable,
         "evidence": request.evidence,
     }
+    reasoning: dict[str, str | int] = (
+        {"max_tokens": request.reasoning_cap} if effort is None else {"effort": effort}
+    )
     body = {
         "model": route.model,
         "max_tokens": maximum,
         "stream": False,
         "messages": [
-            {"role": "system", "content": INSTRUCTION},
+            {"role": "system", "content": instruction},
             {"role": "user", "content": json.dumps(packet, sort_keys=True, separators=(",", ":"))},
         ],
-        "reasoning": {"effort": effort, "exclude": True},
+        "reasoning": {**reasoning, "exclude": True},
         "response_format": {
             "type": "json_schema",
             "json_schema": {
-                "name": "agentcore_premium_review",
+                "name": schema_name,
                 "strict": True,
                 "schema": request.schema_,
             },
@@ -343,7 +356,14 @@ def parse_receipt(value: Any, route: Route, request: PremiumResearch) -> Receipt
         else None
     )
     if finish_reason != "stop" or not isinstance(answer, str) or not 1 <= len(answer) <= 90_000:
-        return Receipt(outcome="invalid_output", finish_reason=finish_reason, **head)
+        return Receipt(
+            outcome="invalid_output",
+            finish_reason=finish_reason,
+            incomplete_content=answer
+            if isinstance(answer, str) and 1 <= len(answer) <= 90_000
+            else None,
+            **head,
+        )
     return Receipt(outcome="response", finish_reason=finish_reason, content=answer, **head)
 
 
@@ -416,6 +436,9 @@ class OpenRouterPremium:
 
     async def zdr_catalog(self) -> Any:
         return await self._read("/api/v1/endpoints/zdr")
+
+    async def model_catalog(self) -> Any:
+        return await self._read("/api/v1/models")
 
     async def generation_cost(self, generation: str, credential: SecretStr) -> Decimal | None:
         if not GENERATION.fullmatch(generation):

@@ -556,7 +556,12 @@ def main() -> None:
         serve(local_settings(), CONTROL)
     elif command == "premium":
         # Only local premium settlement may change an existing platform event.
-        owner_operation = arguments.action in {"run", "reconcile"}
+        owner_operation = arguments.action in {
+            "run",
+            "reconcile",
+            "continuation-run",
+            "continuation-reconcile",
+        }
         handle_premium(arguments, RUNTIME, partial(local_settings, owner=owner_operation))
     elif command == "model":
         if arguments.action == "owner-verified":

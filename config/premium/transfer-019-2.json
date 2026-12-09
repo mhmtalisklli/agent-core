@@ -1,0 +1,74 @@
+[
+  {
+    "scope": "counts",
+    "objective": "Identify one falsifiable change to the statistical architecture that could explain shot-count underprediction. Compare distribution families or exposure models before considering coefficient changes.",
+    "deliverable": "One mathematical candidate contrasted with a simple count reference. Specify the pre-match feature availability, a same-fixture temporal test, a proper score, and a failure criterion.",
+    "model": "openai/gpt-6.2-astra",
+    "endpoint": "openai",
+    "visible_headroom": 3072,
+    "reasoning_headroom": 1536,
+    "facts": [
+      {"id": "shot-error", "statement": "The previously reviewed nine-match cohort underestimated every observed shot total, by about nine shots on average. It is a diagnostic signal with one competition and a small sample.", "source": "TASK-018 aggregate operational review, already approved for review"},
+      {"id": "shot-label", "statement": "Normal-time team totals and individual shot events are reconciled by match identity. Agreement within a single provider is consistency evidence and does not independently validate a source definition.", "source": "Football shot reconciliation and count labels"},
+      {"id": "count-reference", "statement": "The current replay compares pooled, league-specific, and partially pooled Poisson models, negative binomial and historical covariates. An earlier validation window selects a simple comparator before the matched test window.", "source": "football/research/error_study.py"},
+      {"id": "split-control", "statement": "Keep labels and count exposure compatible on both arms. Match state from the forecast fixture is only observable after kickoff and cannot enter its own pre-match forecast.", "source": "Football point-in-time feature policy"}
+    ]
+  },
+  {
+    "scope": "competition",
+    "objective": "Design one experiment for transport of disciplinary count models across competitions. Use yellow-card calibration as the primary target and reserve rare red-card or corners analyses as specificity checks.",
+    "deliverable": "Propose a hierarchical or alternative count distribution, with compatible definitions, shrinkage and uncertainty. Give a temporal and leave-competition-out test and a rule for abstention.",
+    "model": "google/gemini-4-neon",
+    "endpoint": "google-vertex/global",
+    "visible_headroom": 3072,
+    "reasoning_headroom": 1536,
+    "facts": [
+      {"id": "discipline-error", "statement": "The previously reviewed prospective cohort showed underestimation of yellow-card counts. One cohort does not distinguish missing match exposure, league effects, referee effects or label definitions.", "source": "TASK-018 aggregate operational review, already approved for review"},
+      {"id": "discipline-scope", "statement": "Candidate inputs include pre-match referee assignment and prior disciplinary histories where actually available. Rare red cards need separate identification and uncertainty rather than interpreting observed zero counts as missing.", "source": "Football discipline research registry and observation rules"},
+      {"id": "transport-evidence", "statement": "The current count lifecycle separates historical evidence, prospective shadow tracking and explicit promotion. The recent replay had only one eligible block for each reviewed Champions League target.", "source": "TASK-019 replay protocol, no fixture observations included"}
+    ]
+  },
+  {
+    "scope": "players",
+    "objective": "Propose one low-dimensional player contribution or availability feature family and a defensible interaction that tests incremental predictive value before confirmed lineups.",
+    "deliverable": "Name the model or estimation method and the required observations. Compare it with a team-only baseline and explain how to isolate leakage, missingness and selection bias on future fixtures.",
+    "model": "openai/gpt-6.2-sol",
+    "endpoint": "openai",
+    "visible_headroom": 3072,
+    "reasoning_headroom": 1024,
+    "facts": [
+      {"id": "availability", "statement": "Confirmed lineups often arrive shortly before kickoff. Earlier forecast cycles can use observed past participation and separate plausible scenarios. Unknown availability cannot be transformed into an observed absence.", "source": "Owner point-in-time research directive"},
+      {"id": "player-controls", "statement": "Named feature families already include participation minutes, lineup continuity, recent workload, squad availability and prior individual contributions. Team strength, opponent, role and minutes are potential confounders.", "source": "Football factor registry and scenario contracts"},
+      {"id": "factor-audit", "statement": "Feature discovery examines interactions and residuals locally. The audit maintains distinct historical test, calibration and prospective promotion stages and preserves original cutoff evidence.", "source": "Football adaptive research and feature admission code"}
+    ]
+  },
+  {
+    "scope": "rolling",
+    "objective": "Identify one rolling-training and hypothesis-discovery policy that learns from truly new, settled outcomes while suppressing repeated work and protecting a future shadow cohort.",
+    "deliverable": "Propose a measurable trigger and one negative-control or leakage test. Give a rollback and stopping rule for uncertain or adverse results. Keep acquisition and settlement capacity available.",
+    "model": "openai/gpt-6.2-sol",
+    "endpoint": "openai",
+    "visible_headroom": 3072,
+    "reasoning_headroom": 1024,
+    "facts": [
+      {"id": "repeated-work", "statement": "The earlier operational review found 22 of 24 fitted packages lacked new independent fixtures and 1,920 discovery trials produced no accepted feature. Those counts do not show that every attempted design was identical.", "source": "TASK-018 aggregate operational review, already approved for review"},
+      {"id": "settled-identity", "statement": "Each forecast and settlement has an immutable identity with an as-of cutoff. Recent research now distinguishes structured replies from reproducible measured comparisons and binds work identity to evidence revisions.", "source": "TASK-019 implementation and forecast feedback contracts"},
+      {"id": "holdout-reuse", "statement": "Use grouped chronological splits, multiplicity controls and a prospectively registered decision date. The system can record negative results and keep incumbent behavior when evidence is insufficient.", "source": "AgentCore validation and model promotion policy"}
+    ]
+  },
+  {
+    "scope": "independent",
+    "objective": "Challenge the accepted TASK-019 architecture findings and the four compact statistical proposals. Identify the most consequential contradiction, unsupported assumption and missing capability.",
+    "deliverable": "One independent critique with references, one discriminating experiment, and a disposition. Challenge temporal leakage, misleading calibration comparisons or infeasible required evidence before making any adoption claim.",
+    "model": "anthropic/claude-opus-4.6",
+    "endpoint": "amazon-bedrock",
+    "effort": null,
+    "visible_headroom": 2560,
+    "reasoning_headroom": 1536,
+    "facts": [
+      {"id": "architecture-transfer", "statement": "The validated architecture review led to evidence-revision work identity, deterministic experiment comparators and separate time-blocked evaluation. The new continuation does not repeat that architecture review.", "source": "TASK-019 validated architecture review and application record"},
+      {"id": "measured-capability", "statement": "In the previous frozen synthetic exercise, local Qwen research selection rose from three to eight of twelve. Tool-selection accuracy was four of six in both runs. Prospective football accuracy was not measured by that exercise.", "source": "TASK-019 independent synthetic baseline and comparison"},
+      {"id": "safe-admission", "statement": "The four incoming summaries are hypotheses. Promotion needs source-verified evidence, matched evaluation, an audited prospective cohort and owner approval. Restricted provider records and held-out cases are excluded.", "source": "AgentCore research and data use policy"}
+    ]
+  }
+]

@@ -11,6 +11,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 
 from pydantic import SecretStr, TypeAdapter
@@ -19,8 +20,13 @@ from sqlalchemy.orm import sessionmaker
 from agentcore.local.control import private_open, replace_private
 from agentcore.local.openrouter_profiles import PREMIUM
 from agentcore.local.service import database_for
+from agentcore.platform import transfer_continuation as continuation
 from agentcore.platform.events import EventKind, record
 from agentcore.platform.intelligence_transfer import Packet, Plan, Transfer, approve, prepare
+from agentcore.platform.models import PlatformEventRow
+from agentcore.platform.transfer_continuation_execution import GRANT as CONTINUATION_GRANT
+from agentcore.platform.transfer_continuation_execution import Continuation
+from agentcore.platform.transfer_continuation_execution import approve as approve_continuation
 from agentcore.providers.openrouter_premium import OpenRouterPremium
 from agentcore.providers.premium_budget import (
     TRANSFER_EXPERIMENT,
@@ -38,6 +44,22 @@ def subcommands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -
     premium.add_parser("plan", help="Read endpoint metadata and prepare the one-time plan")
     premium.add_parser("status", help="Read the local premium accounting state")
     premium.add_parser("check-key", help="Inspect premium key limits without inference")
+    premium.add_parser("continuation-plan", help="Price the separate TASK-019.2 continuation")
+    continuation_approval = premium.add_parser(
+        "continuation-approve", help="Confirm the separate plan locally"
+    )
+    continuation_approval.add_argument("plan_id")
+    continuation_approval.add_argument("--macos-owner", action="store_true")
+    continuation_run = premium.add_parser(
+        "continuation-run", help="Run one authorized continuation order"
+    )
+    continuation_run.add_argument("scope", choices=(*continuation.STATISTICAL, "independent"))
+    continuation_run.add_argument("--reviewed-summaries", action="store_true")
+    premium.add_parser(
+        "continuation-recover", help="Revalidate a complete local response without new inference"
+    ).add_argument("scope", choices=(*continuation.STATISTICAL, "independent"))
+    premium.add_parser("continuation-reconcile", help="Look up outstanding continuation receipts")
+    premium.add_parser("continuation-close", help="Close the separate grant after settlement")
     approval = premium.add_parser("approve", help="Confirm a reviewed plan from a local terminal")
     approval.add_argument("plan_id")
     approval.add_argument(
@@ -78,7 +100,13 @@ def authenticate_macos_owner() -> None:
         raise BudgetRejected("macos_owner_authentication_required")
 
 
-def confirm(plan: Plan, plan_id: str, settings: Settings, *, macos_owner: bool = False) -> None:
+def confirm(
+    plan: Plan | continuation.Proposal,
+    plan_id: str,
+    settings: Settings,
+    *,
+    macos_owner: bool = False,
+) -> None:
     if plan.fingerprint() != plan_id:
         raise BudgetRejected("plan_digest_mismatch")
     if not sys.stdin.isatty() or not sys.stdout.isatty():
@@ -114,6 +142,102 @@ def handle(
         if args.action == "status":
             with sessions() as db:
                 print(json.dumps(public_status(db, datetime.now(UTC)), indent=2))
+            return
+        if args.action == "continuation-plan":
+            with sessions() as db:
+                if db.get(PlatformEventRow, CONTINUATION_GRANT):
+                    raise BudgetRejected("continuation_already_authorized")
+                status = public_status(db, datetime.now(UTC))
+                previous = status["transfer"]
+                if (
+                    not isinstance(previous, dict)
+                    or previous.get("settled") is not True
+                    or not previous.get("application")
+                    or status["emergency_stop"]
+                    or Decimal(str(status["reserved_usd"])) != 0
+                    or not isinstance(outline := previous.get("plan"), dict)
+                    or not isinstance(parent := outline.get("plan"), str)
+                ):
+                    raise BudgetRejected("closed_transfer_evidence_required")
+            continuation_packets = TypeAdapter(list[continuation.Packet]).validate_json(
+                Path("config/premium/transfer-019-2.json").read_bytes()
+            )
+            proposal = asyncio.run(
+                continuation.prepare(
+                    adapter,
+                    continuation_packets,
+                    parent_plan=parent,
+                    parent_used_usd=Decimal(str(status["actual_usd"])),
+                    today_spent_usd=continuation.DAILY_CAP
+                    - Decimal(str(status["daily_remaining_usd"])),
+                )
+            )
+            replace_private(
+                runtime / "task019-2" / "plan.json", proposal.model_dump_json(indent=2).encode()
+            )
+            print(json.dumps(proposal.outline(), indent=2))
+            return
+        if args.action.startswith("continuation-"):
+            directory = runtime / "task019-2"
+            try:
+                with private_open(directory / "plan.json", os.O_RDONLY, "rb") as stream:
+                    proposal = continuation.Proposal.model_validate_json(stream.read(90_000))
+            except (OSError, ValueError):
+                raise BudgetRejected("continuation_plan_unavailable") from None
+            continuation_packets = TypeAdapter(list[continuation.Packet]).validate_json(
+                Path("config/premium/transfer-019-2.json").read_bytes()
+            )
+            if args.action == "continuation-approve":
+                confirm(proposal, args.plan_id, settings, macos_owner=args.macos_owner)
+                asyncio.run(
+                    approve_continuation(
+                        sessions,
+                        adapter,
+                        proposal,
+                        continuation_packets,
+                        "macos_owner" if args.macos_owner else "operator_token",
+                    )
+                )
+                print("Continuation plan authorized. Ordinary routing remains FREE_ONLY.")
+            else:
+                quarantine = directory / "quarantine"
+                worker = Continuation(
+                    sessions,
+                    adapter,
+                    lambda scope, content: replace_private(
+                        quarantine / f"{proposal.fingerprint()}-{scope}.txt",
+                        content.encode(),
+                    ),
+                )
+                if args.action == "continuation-run":
+                    summaries = None
+                    if args.reviewed_summaries:
+                        try:
+                            path = directory / "independent-summaries.json"
+                            with private_open(path, os.O_RDONLY, "rb") as stream:
+                                summaries = TypeAdapter(
+                                    dict[continuation.Scope, str]
+                                ).validate_json(stream.read(5_000))
+                        except (OSError, ValueError):
+                            raise BudgetRejected("independent_summaries_unavailable") from None
+                    result = asyncio.run(
+                        worker.run(proposal, continuation_packets, args.scope, summaries=summaries)
+                    )
+                    print(json.dumps(result, indent=2))
+                elif args.action == "continuation-recover":
+                    path = quarantine / f"{proposal.fingerprint()}-{args.scope}.txt"
+                    try:
+                        with private_open(path, os.O_RDONLY, "rb") as stream:
+                            visible = stream.read(8_001)
+                    except OSError:
+                        raise BudgetRejected("continuation_review_not_recoverable") from None
+                    worker.recover(proposal, continuation_packets, args.scope, visible)
+                    print("Continuation review recovered without a provider request.")
+                elif args.action == "continuation-reconcile":
+                    print(json.dumps({"reconciled": asyncio.run(worker.reconcile(proposal))}))
+                else:
+                    worker.close(proposal)
+                    print("Continuation closed. Ordinary routing remains FREE_ONLY.")
             return
         if args.action == "plan":
             with sessions() as db:

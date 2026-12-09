@@ -6,7 +6,7 @@ from threading import Barrier
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from agentcore.platform.events import EventKind
 from agentcore.platform.models import PlatformEventRow
@@ -31,6 +31,18 @@ from agentcore.providers.premium_budget import (
     quote,
 )
 from agentcore.providers.router import ModelRouter
+
+
+@pytest.fixture(autouse=True)
+def clean_simulated_receipts(service):
+    yield
+    with service.sessions.begin() as db:
+        db.execute(
+            delete(PlatformEventRow).where(
+                PlatformEventRow.kind == EventKind.PREMIUM,
+                PlatformEventRow.source == "simulated",
+            )
+        )
 
 
 def sample():
