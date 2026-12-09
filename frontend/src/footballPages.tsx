@@ -156,6 +156,43 @@ export function FootballPage({ detail, close, forecast }: PageProps & { forecast
   </>
 }
 
+const statpalFields: Record<string, string> = {
+  fixtures: 'Maç kaydı', stats: 'Ayrıntılı maç', matched: 'Eşleşen maç', unresolved: 'Eşleşme bekleyen maç',
+  regulation: 'Normal süre skoru', half_time: 'İlk yarı skoru', team_stats: 'Takım istatistiği',
+  player_stats: 'Oyuncu istatistiği', referee: 'Hakem', referees: 'Hakem', coaches: 'Teknik direktör',
+  formations: 'Diziliş', events: 'Maç olayları', standings: 'Puan durumu', availability: 'Eksik oyuncu bildirimi',
+  projected_lineups: 'Muhtemel ilk 11', confirmed_lineups: 'Kesin ilk 11', shots: 'Şut',
+  shots_on_target: 'İsabetli şut', corners: 'Korner', yellow_cards: 'Sarı kart', red_cards: 'Kırmızı kart',
+  fouls: 'Faul', match_xg: 'Maç xG', team: 'Takım profili', player: 'Oyuncu profili', coach: 'Teknik direktör profili',
+  sidelined_history: 'Oyuncu eksikliği geçmişi', transfers: 'Transfer geçmişi', attendance: 'Seyirci sayısı',
+  weather_values: 'Sayısal hava tahmini', storylines: 'Maç yorumu',
+}
+
+const temporalPolicies: Record<string, string> = {
+  expanding: 'Tüm geçmiş', rolling_365: 'Son 365 gün', rolling_730: 'Son 730 gün',
+  decay_120: '120 gün yarı ömür', decay_365: '365 gün yarı ömür', league_season: 'Lig ve sezon',
+  change_detection: 'Dönem değişimi', hierarchical: 'Organizasyonlar arası paylaşım',
+}
+
+function StatPalExperiment({ experiment }: { experiment: RecordData }) {
+  const metrics = Object.entries(object(experiment.metrics)).flatMap(([id, value]) => {
+    const result = object(value), selected = string(result.selected_on_validation), heldout = object(result.heldout)
+    return selected ? [{
+      id, selected, start: result.heldout_start,
+      baseline: object(heldout.expanding), candidate: object(heldout[selected]),
+    }] : []
+  })
+  if (!metrics.length) return <p>Karşılaştırma için yeterli sayıda tarih sıralı örnek yok.</p>
+  return <Table rows={metrics} rowKey={row => row.id} columns={[
+    { key: 'target', title: 'Ölçüm', cell: row => label(row.id) },
+    { key: 'method', title: 'Doğrulamada seçilen yöntem', cell: row => temporalPolicies[row.selected] },
+    { key: 'date', title: 'Test başlangıcı', cell: row => dateTime(row.start, 'date') },
+    { key: 'n', title: 'Test maçı', cell: row => num(row.candidate.samples), numeric: true },
+    { key: 'base', title: 'Tüm geçmiş log kaybı', cell: row => num(row.baseline.log_loss, 4), numeric: true },
+    { key: 'loss', title: 'Seçilen yöntem log kaybı', cell: row => num(row.candidate.log_loss, 4), numeric: true },
+  ]} />
+}
+
 export function CoveragePage({ detail, close }: PageProps) {
   const filters = useFilters('coverage')
   const remote = useRemote<RecordData>(endpoint(`${football}/coverage`, filters.values), 35_000)
@@ -163,6 +200,11 @@ export function CoveragePage({ detail, close }: PageProps) {
     <RemoteContent remote={remote}>{data => {
       const canonical = rows(data.canonical), pitch = rows(data.pitch), latest = rows(data.receipts)[0]
       const statpal = object(data.statpal), seconds = numeric(statpal.seconds_left)
+      const progress = object(statpal.progress), acquisition = object(statpal.last_acquisition)
+      const statpalRows = rows(progress.coverage).filter(row =>
+        (!filters.values.competition || row.competition === filters.values.competition)
+        && (!filters.values.season || row.season === filters.values.season))
+      const totals = object(progress.totals), candidates = rows(progress.candidates)
       const statpalStates: Record<string, string> = {
         ready: 'Veri alımına hazır',
         statpal_trial_unverified: 'Hesap koşulları teyit bekliyor',
@@ -184,20 +226,46 @@ export function CoveragePage({ detail, close }: PageProps) {
           <Facts items={[
             ['Son doğrulanmış erişim', dateTime(statpal.authenticated_at)],
             ['Deneme bitişi', statpal.expires_at ? dateTime(statpal.expires_at) : 'Teyit bekleniyor'],
-            ['Kalan süre', seconds === undefined || seconds === null ? '—' : `${Math.floor(seconds / 86400)} gün ${Math.floor(seconds % 86400 / 3600)} saat`],
+            ['Yerel veri alımının duracağı an', dateTime(statpal.stop_at)],
+            ['Çalışma süresi', seconds === undefined ? '—' : `${Math.floor(seconds / 86400)} gün ${Math.floor(seconds % 86400 / 3600)} saat`],
             ['Bugünkü yerel istek', num(statpal.requests)],
-            ['Kalan istek', num(statpal.remaining_requests)],
+            ['Yerel istek kotası / kalan', `${num(statpal.request_limit)} / ${num(statpal.remaining_requests)}`],
+            ['Sağlayıcının son istek sayacı', num(statpal.provider_requests)],
+            ['Yerel sayaç yenilenmesi', dateTime(statpal.next_local_quota_reset)],
             ['İndirilen veri (MB)', num((numeric(statpal.wire_bytes) ?? 0) / 1_000_000, 2)],
-            ['Kalan bant genişliği (MB)', statpal.remaining_wire_bytes == null ? '—' : num((numeric(statpal.remaining_wire_bytes) ?? 0) / 1_000_000, 2)],
+            ['Yerel veri kotası / kalan (MB)', statpal.bandwidth_limit == null ? '—' : `${num((numeric(statpal.bandwidth_limit) ?? 0) / 1_000_000)} / ${num((numeric(statpal.remaining_wire_bytes) ?? 0) / 1_000_000, 2)}`],
+            ['PostgreSQL alanı (MB)', num((numeric(progress.storage_bytes) ?? 0) / 1_000_000, 2)],
+            ['Maç listesi ve puan durumu için kalan başlangıç talepleri', num(progress.seed_pending)],
+            ['Son alım sonunda hazır bekleyen işler', num(acquisition.pending_ready)],
             ['Kaydedilen veri grubu', num(statpal.stored_batches)],
           ]} />
-          <Table rows={rows(statpal.competitions)} rowKey={row => string(row.competition)} columns={[
+          <Table rows={statpalRows} rowKey={row => `${row.competition}:${row.season}`} columns={[
             { key: 'c', title: 'Organizasyon', cell: row => label(row.competition) },
-            { key: 'm', title: 'Maç sezonu', cell: row => num(row.matches_seasons) },
-            { key: 's', title: 'Puan durumu sezonu', cell: row => num(row.standings_seasons) },
-            { key: 'y', title: 'En eski maç sezonu', cell: row => string(row.oldest_match_season) },
-            { key: 'n', title: 'Bu sezon doğrulanan kaynak maçı', cell: row => num(object(object(row.fixtures_sample).current).matches) },
+            { key: 'y', title: 'Sezon', cell: row => string(row.season) },
+            { key: 'listed', title: 'Katalogda', cell: row => row.catalog_fixtures ? 'Maç listesi var' : 'Doğrulanmadı' },
+            ...['fixtures', 'matched', 'unresolved', 'stats', 'player_stats', 'referees', 'corners', 'yellow_cards', 'shots', 'confirmed_lineups'].map(key => ({
+              key, title: statpalFields[key], cell: (row: RecordData) => num(object(row.counts)[key] ?? 0), numeric: true,
+            })),
           ]} />
+          <details className="advanced-filters"><summary>Alan kapsamı ve araştırma adayları</summary>
+            {Object.keys(totals).length ? <Facts items={Object.entries(totals).map(([key, value]) =>
+              [statpalFields[key] ?? label(key), num(value)])} /> : <p>Saklanan lisanslı gözlem henüz yok.</p>}
+            {candidates.length > 0 && <Table rows={candidates} rowKey={row => string(row.id)} columns={[
+              { key: 'factor', title: 'Araştırma adayı', cell: row => label(row.id) },
+              { key: 'support', title: 'Mevcut veri türleri', cell: row => Array.isArray(row.available) ? row.available.map(key => statpalFields[string(key)] ?? label(key)).join(' · ') : '—' },
+              { key: 'missing', title: 'Aranan veri türleri', cell: row => Array.isArray(row.required) ? row.required.map(key => statpalFields[string(key)] ?? label(key)).join(' · ') : '—' },
+            ]} />}
+            {rows(progress.field_samples).length > 0 && <Table rows={rows(progress.field_samples)} rowKey={row => string(row.path)} columns={[
+              { key: 'path', title: 'Gözlenen kaynak alanı', cell: row => string(row.path) },
+              { key: 'count', title: 'Veri grubu', cell: row => num(row.batches), numeric: true },
+            ]} />}
+          </details>
+        </Panel>}
+        {Boolean(statpal.archive_experiment) && <Panel title="Sezonlara göre tarihsel deney" subtitle="Kanonik skorlar ve normal süre PitchAPI verileri">
+          <StatPalExperiment experiment={object(statpal.archive_experiment)} />
+        </Panel>}
+        {Boolean(progress.experiment) && <Panel title="StatPal ile tarihsel deney" subtitle="Eşleşmiş normal süre sonuçları">
+          <StatPalExperiment experiment={object(progress.experiment)} />
         </Panel>}
         <Panel title="Organizasyon kapsamı" subtitle="Başlama, final ve ilk yarı sütunları kanonik kayıtlardan ölçülür."><Table rows={canonical} rowKey={row => `${row.competition}:${row.season}`} columns={[
           { key: 'c', title: 'Organizasyon', cell: row => <LinkRow href={href('coverage', `${row.competition}:${row.season}`)}>{string(object(data.competitions)[string(row.competition)])}</LinkRow> },

@@ -17,9 +17,9 @@ from agentcore.domains.football.repositories import FootballRepository, UsageRow
 from agentcore.domains.football.research.store import ResearchRow, ResearchStore
 from agentcore.domains.football.services import FootballService
 from agentcore.domains.football.statpal_access import Response, StatPalClient, Trial, key_binding
-from agentcore.domains.football.statpal_acquisition import Work, acquire, run_work
+from agentcore.domains.football.statpal_acquisition import Work, acquire, previous_matches, run_work
 from agentcore.domains.football.statpal_catalog import Catalog, League
-from agentcore.domains.football.statpal_lifecycle import notice
+from agentcore.domains.football.statpal_lifecycle import notice, status
 from agentcore.domains.football.statpal_store import StatPalObservationRow, expire, preserve
 from agentcore.platform.models import PlatformEventRow
 
@@ -92,6 +92,12 @@ def test_statpal_budget_is_atomic_and_does_not_persist_query_secrets(service):
     closed = verified(now, expires_at=now + timedelta(minutes=8))
     with pytest.raises(ProviderFault, match="trial_window_closed"):
         StatPalClient(service.sessions, KEY, trial=closed, transport=reply).fetch("usage", {})
+    local_only = verified(
+        now, expires_at=None, local_until=now + timedelta(days=13), no_request_charges=False
+    )
+    assert local_only.expires_at is None and local_only.end_at() == now + timedelta(days=13)
+    with pytest.raises(ProviderFault, match="request_cost_unverified"):
+        StatPalClient(service.sessions, KEY, trial=local_only, transport=reply).fetch("usage", {})
     assert len(sent) == 1
 
 
@@ -149,18 +155,26 @@ def test_statpal_resume_preserves_checkpoints_and_expiry_deletes_only_due_observ
         second = asyncio.run(acquire(localsvc, maximum=2))
     assert first["expired"] == 1 and first["outcomes"] == {"observed": 1}
     assert second["outcomes"] == {"observed": 1}
-    assert calls[1].endswith("injuries-suspensions")
-    assert calls[1] != calls[3]
+    assert calls[1].endswith("matches")
+    assert calls[3].endswith("injuries-suspensions")
     manual = Work("fixtures", "eng_pl", {"league": "3037"}, 1, "2026-2027", "2026-27")
     assert run_work(localsvc, client, manual, {}, {"3037"}) == "observed"
     with service.sessions.begin() as db:
         rows = db.scalars(select(StatPalObservationRow)).all()
-        assert len(rows) == 3 and expire(db) == 0
+        assert len(rows) == 2 and expire(db) == 0
         assert all(row.retain_until == trial.expires_at for row in rows)
-        sample = db.get(StatPalObservationRow, manual.key).payload["matches"][0]
+        batch = next(row for row in rows if row.scope == "fixtures")
+        sample = batch.payload["matches"][0]
         assert sample["phase"] == "post_match"
         assert sample["published_at"] is None and sample["mapping"]["state"] == "unresolved"
         assert KEY.get_secret_value() not in json.dumps(sample)
+        coverage = status(db, now, trial, localsvc.statpal_seasons, tuple(localsvc.enabled))
+        progress = coverage["progress"]
+        assert progress["storage_bytes"] > 0
+        assert progress["totals"]["fixtures"] == 1
+        assert len(progress["coverage"]) == 70
+        assert progress["seasons"][0] == "2020-2021"
+        assert coverage["provider_requests"] == 0
         run = str(uuid4())
         notice(db, trial, run, now)
         notice(db, trial, run, now + timedelta(minutes=1))
@@ -174,6 +188,47 @@ def test_statpal_resume_preserves_checkpoints_and_expiry_deletes_only_due_observ
             )
             == 3
         )
+
+
+@pytest.mark.usefixtures("isolated_statpal")
+def test_statpal_uses_latest_checkpoint_when_a_snapshot_reappears(service):
+    now = datetime.now(UTC)
+    trial = verified(now)
+    football = FootballService(
+        FootballRepository(service.sessions), Path("config/football/catalog.toml")
+    )
+    dates = iter(("08.12.2026", "09.12.2026", "08.12.2026"))
+
+    def reply(_path, _params, _maximum):
+        row = {
+            "main_id": "801",
+            "date": next(dates),
+            "home": {"name": "Synthetic home"},
+            "away": {"name": "Synthetic away"},
+        }
+        body = {"matches": {"match": [row]}}
+        return Response(200, json.dumps(body).encode())
+
+    client = StatPalClient(service.sessions, KEY, trial=trial, transport=reply)
+    for refresh in ("first", "correction", "reversal"):
+        work = Work("fixtures", "eng_pl", {"league": "3037"}, 0, refresh, "2026-27")
+        assert run_work(football, client, work, {}, {"3037"}) == "observed"
+    with service.sessions.begin() as db:
+        saved, _ = previous_matches(db, now, football.statpal_seasons)
+        assert [item.day.isoformat() for item in saved] == ["2026-12-08"]
+        assert len(db.scalars(select(StatPalObservationRow)).all()) == 2
+        preserve(
+            db,
+            "f" * 64,
+            "e" * 64,
+            "temporal_experiment",
+            None,
+            now,
+            now - timedelta(seconds=1),
+            {"mode": "synthetic"},
+        )
+        assert expire(db) == 1
+        assert len(db.scalars(select(StatPalObservationRow)).all()) == 2
 
 
 @pytest.mark.usefixtures("isolated_statpal")

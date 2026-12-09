@@ -30,6 +30,7 @@ from agentcore.domains.football.providers import (
 from agentcore.domains.football.repositories import FootballRepository
 from agentcore.domains.football.research.service import Research
 from agentcore.domains.football.statpal_lifecycle import scheduled as scheduled_statpal
+from agentcore.domains.football.statpal_scope import DEFAULT_FIRST_SEASON, SeasonScope
 
 
 class FootballService:
@@ -48,6 +49,9 @@ class FootballService:
         ):
             raise ValueError("Configure one to ten unique reviewed competitions")
         self.current: str = configuration["current_season"]
+        self.statpal_seasons = SeasonScope.from_config(
+            configuration.get("statpal_first_season", DEFAULT_FIRST_SEASON), self.current
+        )
         self.history: str = configuration["history_season"]
         self.archive_seasons: frozenset[str] = frozenset(
             configuration.get("archive_seasons", [self.history])

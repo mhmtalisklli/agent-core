@@ -513,6 +513,12 @@ class MasterAgent:
                         if data.get("renewal") == "off"
                         else " Sağlayıcı hesabındaki yenileme durumunu kontrol et."
                     )
+                    if data.get("deadline_kind") == "local":
+                        return (
+                            f"StatPal için yerel çalışma süresinin dolmasına {threshold} saatten "
+                            f"az kaldı. Sınır {local} (İstanbul).{renewal}",
+                            NotificationPriority.HIGH,
+                        )
                     return (
                         f"StatPal denemesinin bitmesine {threshold} saatten az kaldı. "
                         f"Bitiş {local} (İstanbul). Veri alımı bitişten önce durur.{renewal}",

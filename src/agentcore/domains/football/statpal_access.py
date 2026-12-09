@@ -23,6 +23,7 @@ from pydantic import (
     AwareDatetime,
     Field,
     SecretStr,
+    TypeAdapter,
     field_validator,
     model_validator,
 )
@@ -38,6 +39,7 @@ from agentcore.security.secret_files import read_private_bytes, read_private_key
 PROVIDER = "statpal"
 KEY_PATH = Path(".agentcore/football-keys/statpal")
 TRIAL_PATH = Path(".agentcore/task020/verified-trial.json")
+LOCAL_CUTOFF_PATH = Path(".agentcore/task020/local-cutoff.json")
 STOP_BUFFER = timedelta(minutes=15)
 WIRE_LIMIT = 4_000_000
 DECODED_LIMIT = 24_000_000
@@ -48,7 +50,8 @@ type FactKind = Literal["observed", "estimate", "interpretation"]
 
 
 class Trial(Contract):
-    expires_at: AwareDatetime
+    expires_at: AwareDatetime | None = None
+    local_until: AwareDatetime | None = None
     verified_at: AwareDatetime
     evidence_reference: str = Field(min_length=4, max_length=200)
     key_binding: str = Field(pattern=r"^[a-f0-9]{64}$")
@@ -76,14 +79,20 @@ class Trial(Contract):
 
     @model_validator(mode="after")
     def coherent_rights(self) -> "Trial":
-        if self.verified_at >= self.expires_at:
-            raise ValueError("Verification must precede trial expiry")
+        if self.verified_at >= self.end_at():
+            raise ValueError("Verification must precede the configured stop")
         if self.training and not self.local_storage:
             raise ValueError("Training requires local storage rights")
         return self
 
+    def end_at(self) -> datetime:
+        deadlines = [stamp for stamp in (self.expires_at, self.local_until) if stamp is not None]
+        if not deadlines:
+            raise ValueError("Expected a verified expiry or a separately specified local cutoff")
+        return min(deadlines)
+
     def stop_at(self) -> datetime:
-        return self.expires_at - STOP_BUFFER
+        return self.end_at() - STOP_BUFFER
 
     def admission(self, now: datetime) -> str:
         if not self.verified_at <= now < self.stop_at():
@@ -103,12 +112,24 @@ def key_binding(credential: SecretStr) -> str:
     return sha256(("statpal:" + credential.get_secret_value()).encode("ascii")).hexdigest()
 
 
+def local_cutoff() -> datetime | None:
+    try:
+        return TypeAdapter(AwareDatetime).validate_json(read_private_bytes(LOCAL_CUTOFF_PATH, 256))
+    except (OSError, ValueError):
+        return None
+
+
 def trial_for(credential: SecretStr, path: Path = TRIAL_PATH) -> Trial | None:
     try:
         trial = Trial.model_validate_json(read_private_bytes(path, 10_000))
     except (OSError, ValueError):
         return None
-    return trial if compare_digest(trial.key_binding, key_binding(credential)) else None
+    if not compare_digest(trial.key_binding, key_binding(credential)):
+        return None
+    cutoff = local_cutoff()
+    if cutoff and (trial.local_until is None or cutoff < trial.local_until):
+        return trial.model_copy(update={"local_until": cutoff})
+    return trial
 
 
 @dataclass(frozen=True)
@@ -159,7 +180,6 @@ ENDPOINTS = {
     "lineups": Endpoint(f"{V2}/team-lineups", ("match_id",)),
     "weather": Endpoint(f"{V2}/weather-forecast", ("match_id",)),
     "storylines": Endpoint(f"{V2}/live-storylines", ("match_id",)),
-    "prediction": Endpoint(f"{V2}/predictions", ("match_id",)),
 }
 
 
@@ -197,8 +217,9 @@ class StatPalClient:
         limit = trial.request_limit if trial else PROBE_LIMIT
         cap = trial.bandwidth_bytes if trial else PROBE_BYTES
         key = f"statpal-attempt:{uuid4().hex}"
+        held = endpoint.max_bytes + 1
         with self.sessions.begin() as db:
-            db.execute(text("SELECT pg_advisory_xact_lock(913790421)"))
+            db.execute(text("SELECT pg_advisory_xact_lock(913790423)"))
             cooldown = db.scalar(
                 select(ResearchRow)
                 .where(
@@ -222,10 +243,10 @@ class StatPalClient:
                 db.add(row)
             if row.requests >= limit:
                 raise ProviderFault("statpal_request_limit")
-            if row.received_bytes + row.held_bytes + endpoint.max_bytes > cap:
+            if row.received_bytes + row.held_bytes + held > cap:
                 raise ProviderFault("statpal_transfer_limit")
             row.requests += 1
-            row.held_bytes += endpoint.max_bytes
+            row.held_bytes += held
             row.last_at = now
             ResearchStore.put(
                 db,
@@ -233,7 +254,7 @@ class StatPalClient:
                 "statpal_dispatched",
                 {
                     "scope": scope,
-                    "max_wire_bytes": endpoint.max_bytes,
+                    "max_wire_bytes": held,
                     "probe": probe,
                     "quota_day": day.isoformat(),
                 },
@@ -247,7 +268,12 @@ class StatPalClient:
         attempt, day = self._reserve(datetime.now(UTC), scope, endpoint, probe=probe)
         started = monotonic()
         response = Response()
-        receipt: Payload = {"scope": scope, "probe": probe, "outcome": "statpal_transport_error"}
+        receipt: Payload = {
+            "scope": scope,
+            "probe": probe,
+            "outcome": "statpal_transport_error",
+            "quota_day": day.isoformat(),
+        }
         try:
             response = self.transport(
                 path, params | {"access_key": self.key.get_secret_value()}, endpoint.max_bytes
@@ -271,6 +297,11 @@ class StatPalClient:
                 }
                 if type(payload.get("request_count")) is int:
                     receipt["provider_requests"] = payload["request_count"]
+                provider_day = payload.get("current_date")
+                if isinstance(provider_day, str) and re.fullmatch(
+                    r"\d{4}-\d{2}-\d{2}", provider_day
+                ):
+                    receipt["provider_day"] = provider_day
             return payload
         except ProviderFault as error:
             receipt["outcome"] = str(error)
@@ -286,11 +317,11 @@ class StatPalClient:
                 else "other",
                 elapsed_ms=round((monotonic() - started) * 1_000),
             )
-            self._settle(attempt, day, endpoint.max_bytes, receipt)
+            self._settle(attempt, day, endpoint.max_bytes + 1, receipt)
 
     def _settle(self, attempt: str, day: date, held: int, receipt: Payload) -> None:
         with self.sessions.begin() as db:
-            db.execute(text("SELECT pg_advisory_xact_lock(913790421)"))
+            db.execute(text("SELECT pg_advisory_xact_lock(913790423)"))
             key = f"{attempt}:receipt"
             if db.get(ResearchRow, key):
                 return

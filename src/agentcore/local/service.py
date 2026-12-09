@@ -17,6 +17,7 @@ from agentcore.communication.models import AccountRow, ConversationRow, MessageR
 from agentcore.domains.football.repositories import FootballRepository
 from agentcore.domains.football.services import FootballService
 from agentcore.domains.football.statpal_access import TRIAL_PATH
+from agentcore.domains.football.statpal_store import StatPalObservationRow
 from agentcore.examples.catalog import load_agents
 from agentcore.local.control import Control
 from agentcore.local.dashboard import serve_dashboard
@@ -68,12 +69,19 @@ def football_for(settings: Settings, engine: Engine) -> FootballService | None:
     )
 
 
-def schedule_plans(settings: Settings) -> dict[str, Schedule]:
+def schedule_plans(settings: Settings, database: Engine) -> dict[str, Schedule]:
     plans = load_schedules(settings.scheduler_catalog)
     if settings.football_enabled:
         football = load_schedules(Path("config/football/schedules.toml"))
         if not TRIAL_PATH.is_file():
-            football.pop("football_statpal_acquisition", None)
+            with sessionmaker(database)() as db:
+                retention_pending = db.scalar(
+                    select(StatPalObservationRow.key)
+                    .where(StatPalObservationRow.retain_until.is_not(None))
+                    .limit(1)
+                )
+            if not retention_pending:
+                football.pop("football_statpal_acquisition", None)
         if plans.keys() & football.keys():
             raise ValueError("Duplicate extension schedule IDs")
         plans.update(football)
@@ -315,7 +323,7 @@ def serve(settings: Settings, control: Control) -> None:
     if specialists:
         scheduler = Scheduler(
             runs,
-            schedule_plans(settings),
+            schedule_plans(settings, database),
             partial(scheduler_owner, settings, database),
             poll_seconds=settings.scheduler_poll_seconds,
             cooldown_seconds=settings.scheduler_cooldown_seconds,

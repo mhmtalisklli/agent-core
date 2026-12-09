@@ -64,7 +64,9 @@ class Coverage:
         except ProviderFault:
             trial = None
         with self.store.snapshot() as db:
-            statpal = statpal_status(db, now, trial)
+            statpal = statpal_status(
+                db, now, trial, football.statpal_seasons, tuple(football.enabled)
+            )
             params = {"scope": self.fixtures.scope, "competition": None, "season": None}
             canonical = [
                 dict(row)

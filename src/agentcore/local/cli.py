@@ -538,7 +538,7 @@ def main() -> None:
             specialists = Specialists(settings, database, dict, model_router(settings, database))
             scheduler = Scheduler(
                 runs_for(settings, database, specialists, football_for(settings, database)),
-                schedule_plans(settings),
+                schedule_plans(settings, database),
                 lambda: owner,
             )
             if arguments.action == "list":

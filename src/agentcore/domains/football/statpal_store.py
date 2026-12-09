@@ -1,8 +1,9 @@
 """Restricted StatPal observations and expiry-scoped maintenance."""
 
 from datetime import datetime
+from typing import Any
 
-from sqlalchemy import DateTime, Index, String, text
+from sqlalchemy import ColumnElement, DateTime, Index, String, or_, text
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
@@ -25,6 +26,13 @@ class StatPalObservationRow(Base):
     retrieved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     retain_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     payload: Mapped[Payload] = mapped_column(JSONB)
+    summary: Mapped[Payload] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+
+
+def retained(now: datetime) -> ColumnElement[bool]:
+    return or_(
+        StatPalObservationRow.retain_until.is_(None), StatPalObservationRow.retain_until > now
+    )
 
 
 def preserve(
@@ -37,19 +45,29 @@ def preserve(
     retain_until: datetime | None,
     payload: Payload,
 ) -> None:
-    db.execute(
-        insert(StatPalObservationRow)
-        .values(
-            key=key,
-            work=work,
-            scope=scope,
-            competition=competition,
-            retrieved_at=when,
-            retain_until=retain_until,
-            payload=payload,
-        )
-        .on_conflict_do_nothing(index_elements=[StatPalObservationRow.key])
+    preserve_many(
+        db,
+        [
+            {
+                "key": key,
+                "work": work,
+                "scope": scope,
+                "competition": competition,
+                "retrieved_at": when,
+                "retain_until": retain_until,
+                "payload": payload,
+            }
+        ],
     )
+
+
+def preserve_many(db: Session, rows: list[dict[str, Any]]) -> None:
+    if rows:
+        db.execute(
+            insert(StatPalObservationRow)
+            .values(rows)
+            .on_conflict_do_nothing(index_elements=[StatPalObservationRow.key])
+        )
 
 
 def expire(db: Session) -> int:

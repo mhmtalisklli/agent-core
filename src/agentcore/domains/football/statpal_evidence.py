@@ -14,23 +14,22 @@ from agentcore.domains.football.pitch_identity import normalized_club
 from agentcore.domains.football.reconciliation import regulation
 from agentcore.domains.football.repositories import identity
 from agentcore.domains.football.statpal_catalog import dictionary, items, native_id, provider_season
+from agentcore.domains.football.statpal_scope import SeasonScope, season_year
 
-MATCH_FIELDS = frozenset(
+MATCH_IDENTITY = frozenset(
     {
-        "venue",
-        "venue_id",
-        "venue_city",
-        "attendance",
-        "coaches",
-        "referee",
-        "match_info",
-        "lineups",
-        "bench",
-        "substitutions",
-        "goals",
-        "team_stats",
-        "player_stats",
-        "event_summary",
+        "main_id",
+        "fallback_id_1",
+        "fallback_id_2",
+        "date",
+        "time",
+        "status",
+        "season",
+        "stage_id",
+        "home",
+        "away",
+        "ht",
+        "ft",
     }
 )
 FINISHED = frozenset({"ft", "full time", "full-time", "finished", "match finished"})
@@ -41,7 +40,8 @@ CLUB_ALIASES = {
     "paris s g": "paris saint germain",
 }
 PRIVATE_FIELD = re.compile(
-    r"access.?key|api.?key|authorization|password|secret|token|(?:email|birthdate|birthplace)|url",
+    r"access.?key|api.?key|authorization|password|secret|token|email|birth.?date|birth.?place|url"
+    r"|(?:^|[_-])(?:odds|prediction|predictions|betting|bookmakers?)(?:$|[_-])",
     re.I,
 )
 
@@ -58,8 +58,10 @@ def source_day(raw: object) -> date | None:
 
 
 def source_timestamp(raw: object) -> datetime | None:
-    if isinstance(raw, str) and re.fullmatch(r"[0-9]{10}", raw):
+    if isinstance(raw, str) and re.fullmatch(r"[0-9]{10}(?:[0-9]{3})?", raw):
         raw = int(raw)
+    if type(raw) is int and 946_684_800_000 <= raw <= 4_102_444_800_000:
+        return datetime.fromtimestamp(raw / 1_000, UTC)
     if type(raw) is int and 946_684_800 <= raw <= 4_102_444_800:
         return datetime.fromtimestamp(raw, UTC)
     return None
@@ -88,6 +90,38 @@ def safe_value(value: Any) -> Any:
     return value
 
 
+def scoped_content(value: Any, seasons: SeasonScope) -> Any:
+    """Keep dated profile periods overlapping the allowed archive."""
+    if isinstance(value, list):
+        return [
+            retained for item in value if (retained := scoped_content(item, seasons)) is not None
+        ]
+    if not isinstance(value, dict):
+        return value
+    season = value.get("season", value.get("season_name"))
+    year = season_year(season)
+    if year is not None and not seasons.contains(season):
+        return None
+    if isinstance(season, str) and re.fullmatch(r"(?:19|20)\d{2}", season):
+        if not seasons.first <= int(season) <= seasons.current + 1:
+            return None
+    end = next(
+        (
+            day
+            for key in ("date_end", "end_date", "to_date", "date")
+            if (day := source_day(value.get(key)))
+        ),
+        None,
+    )
+    if end and end < seasons.first_day:
+        return None
+    return {
+        key: retained
+        for key, item in value.items()
+        if not PRIVATE_FIELD.search(key) and (retained := scoped_content(item, seasons)) is not None
+    }
+
+
 @dataclass(frozen=True)
 class NativeMatch:
     row: dict[str, Any]
@@ -102,11 +136,11 @@ def match_rows(body: dict[str, Any], scope: str) -> list[NativeMatch]:
     collected: list[NativeMatch] = []
 
     def visit(node: dict[str, Any], stage: str | None, season: str | None) -> None:
+        stage = native_id(node.get("stage_id")) or stage
+        season = provider_season(node.get("season")) or season
         if native_id(node.get("main_id")):
             collected.append(NativeMatch(node, stage, season, observed))
             return
-        stage = native_id(node.get("stage_id")) or stage
-        season = provider_season(node.get("season")) or season
         for group in ("tournament", "stage", "group", "round", "week", "match", "matches"):
             for item in items(node.get(group)):
                 visit(item, stage, season)
@@ -246,11 +280,7 @@ def normalize_match(
         available_at=max(now, native.updated_at or now),
         phase=phase,
         mapping=match,
-        details={
-            key: safe_value(row[key])
-            for key in sorted(MATCH_FIELDS & row.keys())
-            if row[key] is not None
-        },
+        details=safe_value({key: value for key, value in row.items() if key not in MATCH_IDENTITY}),
     )
 
 
