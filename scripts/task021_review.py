@@ -4,6 +4,8 @@ import argparse
 import ast
 import asyncio
 import json
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -363,23 +365,47 @@ def request_for(db: Session, order: Order) -> PremiumResearch:
     return order.packet.model_copy(update={"evidence": evidence})
 
 
+@dataclass(frozen=True)
+class ReviewProgram:
+    experiment: str
+    directory: Path
+    instruction: str
+    result_entry: str
+    verify: Callable[[Session, Plan, SecretStr], None]
+    result_key: Callable[[str], str]
+    request_for: Callable[[Session, Order], PremiumResearch]
+
+
+TASK021 = ReviewProgram(
+    REDESIGN_EXPERIMENT,
+    ROOT,
+    INSTRUCTION,
+    "redesign_result",
+    verify_grant,
+    review_key,
+    request_for,
+)
+
+
 async def dispatch(
     adapter: OpenRouterPremium,
     sessions: sessionmaker[Session],
     plan: Plan,
     key: SecretStr,
     scope: Scope,
+    *,
+    program: ReviewProgram = TASK021,
 ) -> None:
     order = next(item for item in plan.orders if item.scope == scope)
-    with single_flight(sessions, digest(REDESIGN_EXPERIMENT)) as held:
+    with single_flight(sessions, digest(program.experiment)) as held:
         if not held:
             raise BudgetRejected("duplicate_in_flight")
         with sessions() as db:
-            verify_grant(db, plan, key)
-            if current := db.get(PlatformEventRow, review_key(scope)):
+            program.verify(db, plan, key)
+            if current := db.get(PlatformEventRow, program.result_key(scope)):
                 print(json.dumps(current.data, indent=2))
                 return
-            request = request_for(db, order)
+            request = program.request_for(db, order)
         route = parse_route(
             await adapter.zdr_catalog(), order.route.model, order.route.tag, datetime.now(UTC)
         )
@@ -391,15 +417,15 @@ async def dispatch(
             or quote(request, route.pricing(), now).maximum_usd > order.maximum_usd
         ):
             raise BudgetRejected("reviewed_route_or_price_changed")
-        body = wire(request, route, order.effort, instruction=INSTRUCTION)
+        body = wire(request, route, order.effort, instruction=program.instruction)
         circuit = digest([PROVIDER, route.model, route.tag, request.kind])
         with sessions() as db:
-            verify_grant(db, plan, key)
+            program.verify(db, plan, key)
             financial_guard(db, account, balance, order.maximum_usd)
             if (until := circuit_open_until(db, circuit, now)) and until > now:
                 raise BudgetRejected("premium_circuit_open")
         auth = Authorization(
-            experiment=REDESIGN_EXPERIMENT,
+            experiment=program.experiment,
             expires_at=plan.expires,
             provider_models=frozenset((PROVIDER, item.route.model) for item in plan.orders),
             limits=Limits(
@@ -435,8 +461,8 @@ async def dispatch(
             review, outcome = None, "token_limit_violation"
         usage = receipt.usage() | {"validation": outcome, "request_sha256": digest(body)}
         result = {
-            "entry": "redesign_result",
-            "experiment": REDESIGN_EXPERIMENT,
+            "entry": program.result_entry,
+            "experiment": program.experiment,
             "scope": scope,
             "plan": plan.fingerprint(),
             "model": route.model,
@@ -451,7 +477,12 @@ async def dispatch(
             )
             if review:
                 record(
-                    db, review_key(scope), EventKind.PREMIUM, PROVIDER, datetime.now(UTC), result
+                    db,
+                    program.result_key(scope),
+                    EventKind.PREMIUM,
+                    PROVIDER,
+                    datetime.now(UTC),
+                    result,
                 )
             record(
                 db,
@@ -468,10 +499,10 @@ async def dispatch(
                 },
             )
         if outcome in {"token_limit_violation", "routing_violation", "byok_detected"}:
-            kill(sessions, "task021-route-violation")
+            kill(sessions, f"{program.experiment}-route-violation")
         if review is None:
             if visible := receipt.content or receipt.incomplete_content:
-                replace_private(ROOT / f"{scope}-quarantine.txt", visible.encode())
+                replace_private(program.directory / f"{scope}-quarantine.txt", visible.encode())
             raise BudgetRejected(outcome)
         print(json.dumps(result | {"usage": usage}, indent=2))
 
