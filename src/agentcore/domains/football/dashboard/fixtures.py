@@ -33,6 +33,8 @@ from agentcore.domains.football.dashboard.forecasts import (
 from agentcore.domains.football.dashboard.research_results import Measurements, ResultReader
 from agentcore.domains.football.dashboard.unified import latest as latest_unified
 from agentcore.domains.football.repositories import ObservationRow
+from agentcore.domains.football.research.context_lifecycle import SHADOW
+from agentcore.domains.football.research.context_runtime import Probe
 from agentcore.domains.football.research.features import label
 from agentcore.domains.football.research.store import ResearchRow
 from agentcore.domains.football.services import FootballService
@@ -269,6 +271,10 @@ def snapshot_row(run: DailyRun, match: DailyMatch, verified: bool) -> dict[str, 
         "mode": run.mode,
         "audited": verified,
         "abstention": match.abstention,
+        "calendar_pressure": match.calendar_pressure.model_dump(mode="json")
+        if match.calendar_pressure
+        else None,
+        "active_context_models": match.context_models,
         "baseline": comparison.reference.model_dump(mode="json")
         if comparison
         else {
@@ -500,7 +506,11 @@ class Fixtures:
         now = datetime.now(UTC)
         with self.store.snapshot() as db:
             saved = db.get(ResearchRow, record)
-            if saved is None or saved.kind not in {"daily_football", "daily_prospective_test"}:
+            if saved is None or saved.kind not in {
+                "daily_football",
+                "daily_prospective_test",
+                "context_validation_preview",
+            }:
                 raise NotFound("Research record not found")
             run = DailyRun.model_validate(saved.data)
             match = next(
@@ -515,7 +525,29 @@ class Fixtures:
                 not match.abstention and (not match.kickoff or run.created_at >= match.kickoff)
             ):
                 raise NotFound("Pre-match research record not found")
-            values = ResultReader(db, match, run.start, run.event_registry).read()
+            reader = ResultReader(db, match, run.start, run.event_registry)
+            values = reader.read()
+            if saved.kind == "context_validation_preview":
+                frozen = db.scalar(
+                    select(ResearchRow)
+                    .where(
+                        ResearchRow.kind == SHADOW,
+                        ResearchRow.data["forecast_record"].astext == record,
+                        ResearchRow.data["fixture"].astext == fixture,
+                    )
+                    .limit(1)
+                )
+                if frozen:
+                    try:
+                        candidate = Probe.model_validate(frozen.data)
+                        if candidate.seal == candidate.digest() and candidate.key() == frozen.key:
+                            values = values.model_copy(
+                                update={
+                                    "outputs": [*values.outputs, *reader.context_shadow(candidate)]
+                                }
+                            )
+                    except ValueError:
+                        pass
             evaluation = next(
                 iter(current_evaluations(db, fixture=fixture, forecast=record, as_of=now)), None
             ) or next(
@@ -582,7 +614,13 @@ class Fixtures:
                 db.scalars(
                     select(ResearchRow)
                     .where(
-                        ResearchRow.kind.in_(("daily_football", "daily_prospective_test")),
+                        ResearchRow.kind.in_(
+                            (
+                                "daily_football",
+                                "daily_prospective_test",
+                                "context_validation_preview",
+                            )
+                        ),
                         ResearchRow.data["rows"].contains([{"fixture": key}]),
                     )
                     .order_by(
@@ -613,6 +651,7 @@ class Fixtures:
             run = run.model_copy(update={"record_key": record.key})
             stored.extend(
                 snapshot_row(run, entry, record.key in confirmed)
+                | {"context_experiment": record.kind == "context_validation_preview"}
                 for entry in run.rows
                 if entry.fixture == key
                 and (entry.abstention or (entry.kickoff and run.created_at < entry.kickoff))
@@ -622,7 +661,7 @@ class Fixtures:
         displayed = original if official or fixture.status == "finished" else None
         if displayed is None and not official:
             displayed = max(
-                stored,
+                (item for item in stored if not item["context_experiment"]),
                 key=lambda item: (
                     item["audited"],
                     item["adaptive"] is not None,

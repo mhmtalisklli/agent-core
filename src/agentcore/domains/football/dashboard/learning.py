@@ -10,6 +10,7 @@ from agentcore.domains.football.daily.error_research import ANALYSIS, FINDING, T
 from agentcore.domains.football.daily.evaluation import Settlement, current_evaluations
 from agentcore.domains.football.daily.learning_summary import learning_summary
 from agentcore.domains.football.research.adaptive_study import PROTOCOL_REVISION, preferred_artifact
+from agentcore.domains.football.research.context_lifecycle import inventory
 from agentcore.domains.football.research.error_study import STUDY_REVISION
 from agentcore.domains.football.research.store import ResearchRow
 
@@ -137,6 +138,7 @@ def snapshot(store: ReadStore) -> dict[str, Any]:
         )
         return {
             "daily_summary": learning_summary(db, now),
+            "context_lifecycle": inventory(db, now),
             "category_scorecards": performance or [],
             "analyses": counts.get(ANALYSIS, 0),
             "completed": completed,

@@ -34,6 +34,7 @@ class EventKind(StrEnum):
     INFERENCE_ATTEMPT = "inference_attempt"
     INFERENCE_CACHE = "inference_cache"
     INFERENCE_DECISION = "inference_decision"
+    FOOTBALL_MODEL = "football_model_lifecycle"
     PREMIUM = "premium_financial_event"
 
 

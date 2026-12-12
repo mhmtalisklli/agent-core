@@ -18,9 +18,12 @@ from agentcore.domains.football.dashboard.forecast_history import (
     History,
     numeric,
     sample_count,
+    scorecard,
 )
 from agentcore.domains.football.research.accountability import PRODUCTION_INPUTS
 from agentcore.domains.football.research.adaptive_evaluation import HALF_MODELS
+from agentcore.domains.football.research.context_model import VERSION
+from agentcore.domains.football.research.context_runtime import Probe
 from agentcore.domains.football.research.events import (
     REFERENCE,
     Definition,
@@ -36,7 +39,15 @@ from agentcore.domains.football.research.forecast_values import (
 from agentcore.domains.football.research.store import ResearchRow
 
 type Lane = Literal[
-    "adaptive", "reference", "joint", "count", "candidate", "count_reference", "candidate_reference"
+    "adaptive",
+    "reference",
+    "joint",
+    "count",
+    "candidate",
+    "count_reference",
+    "candidate_reference",
+    "context_active",
+    "context_shadow",
 ]
 
 
@@ -429,9 +440,65 @@ class ResultReader:
             return "no_fitted_target"
         return "category_not_recorded"
 
+    def managed(self) -> list[Result]:
+        results = []
+        for recorded in self.match.context_models.values():
+            definitions, projected = recorded.law.project(self.registry)
+            factors = set().union(*(set(keys) for keys in recorded.effects.values()))
+            for event, values in projected.items():
+                definition = definitions[event]
+                measured = recorded.metrics.get(event)
+                history = (
+                    scorecard(measured.model_dump(mode="json"), "competition", "independent")
+                    if measured
+                    else None
+                )
+                counts = definition.operation == "count"
+                results.append(
+                    Result(
+                        event=event,
+                        definition=definition,
+                        lane="adaptive"
+                        if (recorded.law.family == "goals" and event in self.registry.goals())
+                        else "context_active",
+                        version=VERSION,
+                        artifact=recorded.ref.artifact,
+                        status="approved",
+                        probabilities=values,
+                        origin="stored_distribution",
+                        expected=expected_goals(values) if counts else None,
+                        interval=count_interval(values) if counts else None,
+                        factor_count=len(factors),
+                        observed_factors=len(factors),
+                        history=history or History(reason="no_event_measurement"),
+                    )
+                )
+        return results
+
+    def context_shadow(self, probe: Probe) -> list[Result]:
+        if probe.law is None:
+            return []
+        catalog, probabilities = probe.law.project(self.registry)
+        return [
+            Result(
+                event=event,
+                definition=catalog[event],
+                lane="context_shadow",
+                version=VERSION,
+                artifact=probe.model.artifact,
+                status="shadow",
+                probabilities=values,
+                origin="stored_distribution",
+                expected=expected_goals(values) if catalog[event].operation == "count" else None,
+                interval=count_interval(values) if catalog[event].operation == "count" else None,
+                history=History(reason="no_event_measurement"),
+            )
+            for event, values in probabilities.items()
+        ]
+
     def read(self) -> Measurements:
-        outputs = []
-        if self.adaptive:
+        outputs = self.managed()
+        if self.adaptive and "goals" not in self.match.context_models:
             outputs.extend(
                 self.goals(self.adaptive.probabilities, "adaptive", forecast=self.adaptive)
             )

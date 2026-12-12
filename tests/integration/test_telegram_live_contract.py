@@ -210,3 +210,79 @@ def test_telegram_commands_recovery_scoped_callback_and_artifact(
     finally:
         worker.stop.set()
         thread.join(10)
+
+
+def test_context_model_notification_reaches_only_the_bound_telegram_chat(settings, service):
+    from datetime import UTC, datetime, timedelta
+
+    from agentcore.contracts import StartRun
+    from agentcore.platform.events import EventKind, record
+    from agentcore.platform.scheduler import Scheduler
+
+    bot = BotIdentity(id=uuid4().int % 10**10 + 10000, username="synthetic_context_bot")
+    account = account_for(bot, None)
+    owner = OperatorIdentity(
+        display_name="Synthetic model operator", capabilities=frozenset(Capability)
+    )
+    provision_operator(
+        service.sessions,
+        account,
+        owner,
+        OperatorBinding(
+            account_id=account.id, operator_id=owner.id, sender_id="4456", recipient_id="4456"
+        ),
+    )
+    owner_run = service.submit(
+        StartRun(workflow_id="deterministic", input={"values": [1]}, idempotency_key=str(uuid4())),
+        owner_id=owner.id,
+    )
+    now = datetime.now(UTC)
+    event_key = f"test-context-notification:{uuid4().hex}"
+    with service.sessions.begin() as db:
+        for _ in range(2):
+            record(
+                db,
+                event_key,
+                EventKind.FOOTBALL_MODEL,
+                "context_test",
+                now,
+                {
+                    "run": str(owner_run.id),
+                    "action": "activated",
+                    "family": "goals",
+                    "matches": 68,
+                    "dates": 16,
+                    "loss_delta": -0.24,
+                },
+                notify=True,
+            )
+
+    outbound = []
+
+    def dispatch(request):
+        if request.url.path.endswith("/sendMessage"):
+            outbound.append(json.loads(request.content))
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 999}})
+        return httpx.Response(200, json={"ok": True, "result": []})
+
+    with TelegramAPI(
+        SecretStr("100001:" + "z" * 25), transport=httpx.MockTransport(dispatch)
+    ) as api:
+        provider = TelegramCommunicationProvider(api, settings, bot, account)
+        engine = CommunicationEngine(
+            service.sessions.kw["bind"],
+            provider,
+            MasterAgent(service, scheduler=Scheduler(service, {}, lambda: owner.id)),
+            send_interval=timedelta(0),
+        )
+        with engine.start():
+            engine.project_notifications()
+            while engine.deliver_next():
+                pass
+            engine.project_notifications()
+            while engine.deliver_next():
+                pass
+    texts = [item for item in outbound if "otomatik olarak etkinleşti" in item.get("text", "")]
+    assert len(texts) == 1
+    assert str(texts[0]["chat_id"]) == "4456"
+    assert "68 doğrulanmış maçta" in texts[0]["text"]

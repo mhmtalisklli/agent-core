@@ -132,7 +132,10 @@ class GoalForecast(Contract):
     training_cutoff: AwareDatetime
     status: Literal["reference", "research", "shadow", "approved"]
     calibration: Literal[
-        "venue-poisson", "training-only-dixon-coles", "validation-count-and-dixon-coles"
+        "venue-poisson",
+        "training-only-dixon-coles",
+        "validation-count-and-dixon-coles",
+        "context-joint-prospective",
     ]
     artifact_record: str | None
     registry: str

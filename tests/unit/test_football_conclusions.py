@@ -39,6 +39,7 @@ def test_conclusion_prefers_validated_skill_over_raw_probability():
         return measured, f"calibration:{league}:{event}", False
 
     match = SimpleNamespace(
+        context_models={},
         competition="eng_pl",
         snapshot=SimpleNamespace(home_games=20, away_games=18),
         probabilities={
@@ -154,6 +155,7 @@ def test_match_event_codes_use_the_correct_saved_probability_and_goal_boundary()
         balanced_accuracy=0.72,
     )
     match = SimpleNamespace(
+        context_models={},
         competition="esp_ll",
         snapshot=SimpleNamespace(home_games=20, away_games=18),
         probabilities={

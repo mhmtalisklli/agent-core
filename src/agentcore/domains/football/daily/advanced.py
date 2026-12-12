@@ -341,6 +341,7 @@ async def advanced(
     )
     from agentcore.domains.football.research.adaptive_study import adaptive_study, artifact
     from agentcore.domains.football.research.challenger import EVENT_MODEL_VERSION, study
+    from agentcore.domains.football.research.context_runtime import cycle as contextual_cycle
     from agentcore.domains.football.research.error_study import open_tasks, process_errors
     from agentcore.domains.football.research.factor_discovery import discover
     from agentcore.domains.football.research.factor_engine import archive_examples
@@ -364,6 +365,7 @@ async def advanced(
             current = datetime.now(UTC)
             calibration = calibrate_results(football, current)
             groups = football.research.rows(Request(), current)
+            contextual = contextual_cycle(football, groups, current, context.run_id)
             archive = list(archive_examples(football, groups, current, adaptive=True))
             investigations = process_errors(football, groups, current, archive=archive)
             model = adaptive_study(football, groups, current, archive=archive)
@@ -377,7 +379,11 @@ async def advanced(
                 model,
                 discoveries,
                 investigations,
-                unified | {"result_calibration": calibration.get("state", "pending")},
+                unified
+                | {
+                    "result_calibration": calibration.get("state", "pending"),
+                    "contextual": contextual,
+                },
             )
 
         model, discoveries, investigations, unified = await to_thread(update)
@@ -396,6 +402,7 @@ async def advanced(
                 if model
                 else "Kronolojik eğitim için doğrulanmış örnekler yetersiz.",
                 f"Birleşik deneysel öğrenme · {unified.get('state', 'pending')}.",
+                "Fikstür bağlamı ve otomatik model terfi koşulları denetlendi.",
                 (
                     "Maç sonucu kalibrasyon adayı gölge ölçümde."
                     if unified.get("result_calibration") == "shadow"

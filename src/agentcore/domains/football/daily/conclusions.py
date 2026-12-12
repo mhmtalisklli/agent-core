@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from agentcore.contracts import Contract, Payload
 from agentcore.domains.football.daily.count_lifecycle import MIN_SHADOW, TITLES, Candidate
 from agentcore.domains.football.daily.math import GOAL_THRESHOLDS, Scores, goal_threshold, valid
+from agentcore.domains.football.research.context_model import TARGETS
 from agentcore.domains.football.research.events import (
     Definition,
     GoalForecast,
@@ -125,6 +126,7 @@ def recorded_event(match: DailyMatch) -> tuple[str, float] | None:
 
 class Validation:
     def __init__(self, db: Session, cutoff: datetime, registry: Registry | None = None) -> None:
+        self.registry = registry
         query = select(ResearchRow).where(
             ResearchRow.kind == "factor_challenger",
             ResearchRow.created_at <= cutoff,
@@ -364,6 +366,10 @@ def select_conclusion(
                     continue
                 definition = forecast.definitions[event]
                 probabilities = forecast.probabilities[event]
+                managed = match.context_models.get("goals")
+                if managed and managed.ref.artifact == forecast.identity.artifact:
+                    measurements = (managed.metrics.get(event), managed.transition, False)
+                    break
                 measurements = validation.exact_score(match.competition, event, forecast)
                 if measurements[0]:
                     break
@@ -383,6 +389,46 @@ def select_conclusion(
             )
         decisions.append(decision)
     for category in (*counts, "player_performance"):
+        managed = next(
+            (
+                model
+                for model in match.context_models.values()
+                if category in TARGETS[model.law.family]
+            ),
+            None,
+        )
+        if managed and policy == POLICY:
+            registry = validation.registry or Registry.load()
+            definitions, values = managed.law.project(registry)
+            managed_threshold = next(
+                (
+                    (event, definition)
+                    for event, definition in definitions.items()
+                    if definition.family == category
+                    and definition.minimum is not None
+                    and event in managed.metrics
+                ),
+                None,
+            )
+            if managed_threshold:
+                event, active_definition = managed_threshold
+                assert active_definition.minimum is not None
+                title = TITLES.get(category, category)
+                decisions.append(
+                    compare(
+                        category,
+                        values[event],
+                        (f"{title} düşük seyredebilir.", f"{title} yüksek seyredebilir."),
+                        managed.metrics[event],
+                        managed.transition,
+                        False,
+                        reliability,
+                        threshold_codes(title, active_definition.minimum),
+                    )
+                )
+            else:
+                decisions.append(Assessment(family=category, status="uncalibrated"))
+            continue
         active = [
             saved for saved in match.count_forecasts if saved.active and saved.category == category
         ]

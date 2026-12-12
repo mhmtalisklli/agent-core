@@ -498,6 +498,41 @@ class MasterAgent:
     def platform_notification(
         self, kind: str, run_id: UUID | None, critical: bool = False, data: Payload | None = None
     ) -> tuple[str, NotificationPriority]:
+        if kind == "football_model_lifecycle" and data:
+            groups = {
+                "goals": "maç sonucu, goller, karşılıklı gol ve devreler",
+                "corners": "kornerler",
+                "shots": "şutlar ve isabetli şutlar",
+                "yellow_cards": "sarı kartlar",
+                "red_cards": "kırmızı kartlar",
+                "fouls": "fauller",
+            }
+            group = groups.get(str(data.get("family")), "futbol modeli")
+            action = data.get("action")
+            matches, days, loss = data.get("matches"), data.get("dates"), data.get("loss_delta")
+            if (
+                action == "activated"
+                and type(matches) is int
+                and type(days) is int
+                and type(loss) is float
+            ):
+                return (
+                    f"Ali, {group} için yeni model otomatik olarak etkinleşti. "
+                    f"{days} farklı gündeki {matches} doğrulanmış maçta tahmin hatası "
+                    f"karşılaştırma ölçümünde ortalama {abs(loss):.3f} puan düştü. "
+                    "Önceki model güvenli dönüş için saklandı.",
+                    NotificationPriority.HIGH,
+                )
+            if action in ("suspended", "rolled_back"):
+                text = (
+                    "Doğrulanmış maçlarda performans düştü."
+                    if type(matches) is int and matches > 0
+                    else "Model bütünlüğü veya kullanılabilir veri denetiminde sorun saptandı."
+                )
+                return (
+                    f"Ali, {group} için önceki güvenli modele dönüldü. {text}",
+                    NotificationPriority.HIGH,
+                )
         if kind == "source_trial_expiring" and data:
             threshold, until = data.get("threshold"), data.get("expires_at")
             if type(threshold) is int and threshold in (72, 48, 24) and isinstance(until, str):

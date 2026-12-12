@@ -77,7 +77,9 @@ from agentcore.domains.football.research.accountability import (
     compare_fixture,
 )
 from agentcore.domains.football.research.adaptive_study import current_adaptive
+from agentcore.domains.football.research.calendar_pressure import Pressure
 from agentcore.domains.football.research.challenger import ResearchModels, freshest
+from agentcore.domains.football.research.context_runtime import Applied, Prepared, apply_comparison
 from agentcore.domains.football.research.events import FixtureComparison, Registry
 from agentcore.domains.football.research.factor_engine import ADAPTIVE_FEATURE_VERSION, live_vectors
 from agentcore.domains.football.research.factor_performance import score_research
@@ -127,6 +129,10 @@ class DailyMatch(Contract):
         default=None, exclude_if=lambda value: value is None
     )
     comparison: FixtureComparison | None = Field(default=None, exclude_if=lambda item: item is None)
+    calendar_pressure: Pressure | None = Field(default=None, exclude_if=lambda item: item is None)
+    context_models: dict[str, Applied] = Field(
+        default_factory=dict, exclude_if=lambda item: not item
+    )
 
 
 class DailyRun(Contract):
@@ -142,7 +148,7 @@ class DailyRun(Contract):
     revision_of: str | None = Field(default=None, exclude_if=lambda value: value is None)
     limitations: list[str] = Field(default_factory=list)
     audit: dict[str, list[str]] = Field(default_factory=dict)
-    evidence_version: Literal[1, 2, 3, 4, 5, 6, 7, 8, 9] = 1
+    evidence_version: Literal[1, 2, 3, 4, 5, 6, 7, 8, 9, 10] = 1
     preparation_required: bool = False
     event_registry: Registry | None = Field(default=None, exclude_if=lambda item: item is None)
 
@@ -597,10 +603,18 @@ class DailyResearch:
         now = clock()
         if context.workflow_id == "football_prospective_test":
             return self.run(
-                request, now, preview_key=f"daily-preview:{context.run_id}", clock=clock
+                request,
+                now,
+                preview_key=f"daily-preview:{context.run_id}",
+                clock=clock,
+                context_run=context.run_id,
             )
         return self.run(
-            self._scheduled_request(context, request), now, require_preparation=True, clock=clock
+            self._scheduled_request(context, request),
+            now,
+            require_preparation=True,
+            clock=clock,
+            context_run=context.run_id,
         )
 
     def _scheduled_request(self, context: AgentContext, request: DailyInput) -> DailyInput:
@@ -664,7 +678,11 @@ class DailyResearch:
         preview_key: str | None = None,
         require_preparation: bool = False,
         clock: Callable[[], datetime] | None = None,
+        context_run: UUID | None = None,
+        context_shadow_only: bool = False,
     ) -> DailyReport:
+        if context_shadow_only and not preview_key:
+            raise ValueError("A shadow-only snapshot requires a separate prospective key")
         if request.reevaluate_day and not preview_key:
             raise ValueError("Use a pre-match workflow to reevaluate an existing cohort")
         day = request.reevaluate_day or request.day or now.astimezone(ISTANBUL).date()
@@ -893,6 +911,42 @@ class DailyResearch:
                     )
                     for match in rows
                 ]
+            pressure = Prepared(db, grouped, start, event_registry)
+            fixtures_by_id = {
+                identity(fixture): fixture for listed in upcoming.values() for fixture in listed
+            }
+            rows = pressure.prepare_rows(
+                fixtures_by_id,
+                rows,
+                created_at,
+                context_run,
+                daily=preview_key is None,
+            )
+            created_at = max(created_at, clock()) if clock else created_at
+            # Generation and persistence must both precede kickoff for every frozen forecast.
+            rows = [
+                match
+                for match in rows
+                if not (match.probabilities and match.kickoff and match.kickoff <= created_at)
+            ]
+            counts = dict.fromkeys(grouped, 0) | dict(Counter(item.competition for item in rows))
+            quarantine = {
+                row.fixture: quarantine[row.fixture] for row in rows if row.fixture in quarantine
+            }
+            for match in rows:
+                pressure.freeze(
+                    fixtures_by_id[match.fixture],
+                    match,
+                    key,
+                    created_at,
+                    daily=preview_key is None,
+                )
+            rows = [
+                match.model_copy(
+                    update={"conclusion": select_conclusion(match, validation, POLICY)}
+                )
+                for match in map(lambda row: apply_comparison(row, event_registry), rows)
+            ]
             run = DailyRun(
                 day=day,
                 start=start,
@@ -905,11 +959,17 @@ class DailyResearch:
                 record_key=key,
                 revision_of=revision_of,
                 limitations=limitations,
-                evidence_version=9,
+                evidence_version=10,
                 preparation_required=require_preparation,
                 event_registry=event_registry,
             )
-            kind = "daily_prospective_test" if preview_key else "daily_football"
+            kind = (
+                "context_validation_preview"
+                if context_shadow_only
+                else "daily_prospective_test"
+                if preview_key
+                else "daily_football"
+            )
             self.store.put(db, key, kind, run.model_dump(mode="json"), created_at)
             return report(run)
 
@@ -998,8 +1058,19 @@ class DailyResearch:
         fresh = prep.get("fresh", []) if prep else []
         pitch = corroborated_kickoffs(self.football, run.start) if run.preparation_required else {}
         failures = dict(run.audit)
+        if run.evidence_version >= 10 and run.event_registry:
+            with self.research.repository.sessions() as db:
+                pressure = Prepared(db, groups, run.start, run.event_registry)
+                for item in run.rows:
+                    if source := evidence.get(item.fixture):
+                        flags = pressure.audit(source, item, run.created_at)
+                        if flags:
+                            failures.setdefault(item.fixture, []).extend(flags)
         for item in run.rows:
-            flags = audit(item, run.start, run.end, run.created_at)
+            flags = [
+                *failures.get(item.fixture, []),
+                *audit(item, run.start, run.end, run.created_at),
+            ]
             if item.fixture not in evidence or any(
                 ref not in evidence for ref in item.snapshot.references
             ):
@@ -1053,10 +1124,6 @@ class DailyResearch:
                     item.kickoff,
                 ):
                     flags.append("unreproducible_multi_factor_evidence")
-            if run.evidence_version >= 9 and item.adaptive_shadow != make_shadow(
-                item, rolling_candidate
-            ):
-                flags.append("unreproducible_rolling_candidate")
             if item.scenario:
                 for team in item.scenario.teams:
                     past = [
@@ -1078,7 +1145,15 @@ class DailyResearch:
                 reproduced = self.conclude(
                     item, validation, run.event_registry, challenger, count_models
                 )
-                expected_conclusion = reproduced.conclusion
+                if run.evidence_version >= 9 and item.adaptive_shadow != make_shadow(
+                    reproduced, rolling_candidate
+                ):
+                    flags.append("unreproducible_rolling_candidate")
+                if run.evidence_version >= 10:
+                    reproduced = apply_comparison(reproduced, run.event_registry)
+                    expected_conclusion = select_conclusion(reproduced, validation, POLICY)
+                else:
+                    expected_conclusion = reproduced.conclusion
                 if reproduced.comparison != item.comparison:
                     flags.append("unreproducible_probability_provenance")
             elif validation:

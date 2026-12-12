@@ -12,7 +12,9 @@
   approval.
 - Document significant architectural decisions. Obtain approval before changing them.
 - Report failures and incomplete work transparently.
-- Require explicit promotion for experimental models and agent configurations.
+- Require explicit promotion authority for experimental models and agent configurations.
+  Apply automatic promotion only within an explicitly owner-approved scope and its
+  documented prospective evidence, integrity, licensing and rollback requirements.
 - Never implement automated betting or payment execution.
 
 ## Git policy

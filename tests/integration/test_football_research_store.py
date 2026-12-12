@@ -870,7 +870,7 @@ async def test_daily_all_competitions_and_independent_audit(service):
         run = DailyRun.model_validate(db.get(ResearchRow, f"daily-v2:{day}").data)
         assert not any(snapshot.day == day for snapshot, _ in audited_matches(db, run.end))
     assert len(run.rows) == 10
-    assert run.evidence_version == 9
+    assert run.evidence_version == 10
     assert all(row.conclusion and len(row.conclusion.assessments) >= 15 for row in run.rows)
     assert all(
         row.factor_review is not None

@@ -74,6 +74,19 @@ def saved_values(
     candidate_thresholds: Mapping[str, int],
 ) -> Iterator[ForecastValue]:
     comparison = match.comparison
+    for family, managed in match.context_models.items():
+        definitions, probabilities = managed.law.project(registry)
+        if family == "goals":
+            # Full-time categories already enter through the active challenger below.
+            keys = probabilities.keys() - registry.goals().keys()
+            probabilities = {key: probabilities[key] for key in sorted(keys)}
+        yield from distributions(
+            probabilities,
+            definitions,
+            "context_active",
+            "football-context-joint-v1",
+            managed.ref.artifact,
+        )
     definitions = registry.goals()
     if comparison and comparison.challenger:
         forecast = comparison.challenger

@@ -9,6 +9,7 @@ import plistlib
 import shutil
 import subprocess
 import sys
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from time import monotonic, sleep
@@ -17,6 +18,7 @@ from uuid import uuid4
 
 from psycopg.conninfo import conninfo_to_dict
 from pydantic import SecretStr
+from sqlalchemy.orm import Session
 
 from agentcore.communication.contracts import Capability, OperatorBinding, OperatorIdentity
 from agentcore.communication.engine import CommunicationEngine, provision_operator
@@ -430,6 +432,9 @@ def main() -> None:
         ],
     )
     football = commands.add_parser("football").add_subparsers(dest="action", required=True)
+    football.add_parser("promotion").add_argument(
+        "operation", choices=["status", "pause", "resume"]
+    )
     football.add_parser("key").add_argument(
         "provider", choices=["football_data", "api_ninjas", "pitchapi", "statpal"]
     )
@@ -465,6 +470,30 @@ def main() -> None:
     arguments = parser.parse_args()
     command = arguments.command
     if command == "football":
+        if arguments.action == "promotion":
+            from agentcore.domains.football.research.context_lifecycle import control, inventory
+            from agentcore.local.premium_program import authenticate_macos_owner
+            from agentcore.providers.premium_budget import BudgetRejected
+
+            if arguments.operation != "status":
+                if not sys.stdin.isatty():
+                    raise SystemExit("Promotion control requires a local interactive terminal")
+                try:
+                    authenticate_macos_owner()
+                except BudgetRejected as error:
+                    raise SystemExit(str(error)) from None
+            engine = database_for(local_settings())
+            try:
+                with Session(engine) as session, session.begin():
+                    now = datetime.now(UTC)
+                    if arguments.operation == "status":
+                        print(json.dumps(inventory(session, now), ensure_ascii=False, indent=2))
+                    else:
+                        control(session, now, arguments.operation == "pause")
+                        print(f"Automatic promotion {arguments.operation} confirmed")
+            finally:
+                engine.dispose()
+            return
         if arguments.action in {
             "enrich",
             "squads",
