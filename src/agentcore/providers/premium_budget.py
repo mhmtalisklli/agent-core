@@ -23,6 +23,20 @@ TRANSFER_EXPERIMENT = "owner-directive-019"
 CONTINUATION_EXPERIMENT = "owner-directive-019-2"
 REDESIGN_EXPERIMENT = "owner-directive-021"
 RECONSTRUCTION_EXPERIMENT = "task-022-intelligence-reconstruction"
+DEEP_TEACHER_EXPERIMENT = "task-022-1-deep-teacher-learning"
+DEEP_TEACHER_ORDERS = (
+    "goals-method",
+    "counts-method",
+    "context-method",
+    "goals-feedback",
+    "counts-feedback",
+    "context-feedback",
+    "calibration-review",
+    "lifecycle-review",
+    "independent-review",
+)
+DEEP_TEACHER_CAP = Decimal("9")
+DEEP_TEACHER_TASKS = frozenset(f"task-022-1-{name}" for name in DEEP_TEACHER_ORDERS)
 RECONSTRUCTION_TASKS = frozenset(
     f"task-022-{name}" for name in ("architecture", "statistics", "independent")
 )
@@ -63,6 +77,7 @@ class Authorization(Contract):
         bounded_tasks = {
             REDESIGN_EXPERIMENT: REDESIGN_TASKS,
             RECONSTRUCTION_EXPERIMENT: RECONSTRUCTION_TASKS,
+            DEEP_TEACHER_EXPERIMENT: DEEP_TEACHER_TASKS,
         }.get(self.experiment)
         if bounded_tasks is not None:
             if (
@@ -72,6 +87,12 @@ class Authorization(Contract):
                 or not set(self.task_models.values()) <= self.provider_models
                 or not all(Decimal(0) < cap <= self.limits.task for cap in self.task_caps.values())
                 or self.limits.total > sum(self.task_caps.values())
+                or (
+                    self.experiment == DEEP_TEACHER_EXPERIMENT
+                    and (
+                        self.limits.total > DEEP_TEACHER_CAP or self.limits.daily > DEEP_TEACHER_CAP
+                    )
+                )
             ):
                 raise ValueError("Invalid redesign budget profile")
             return self
@@ -418,6 +439,7 @@ class PremiumLedger:
                     CONTINUATION_EXPERIMENT,
                     REDESIGN_EXPERIMENT,
                     RECONSTRUCTION_EXPERIMENT,
+                    DEEP_TEACHER_EXPERIMENT,
                 )
                 if continued and auth.task_models.get(request.task) != (
                     request.provider,

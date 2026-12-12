@@ -110,6 +110,9 @@ class SyntheticSummary(Contract):
 
 class Order(Contract):
     scope: Scope
+    slot: str | None = Field(
+        default=None, min_length=1, max_length=64, exclude_if=lambda value: value is None
+    )
     route: Route
     effort: Literal["low", "medium"]
     packet: PremiumResearch
@@ -136,7 +139,7 @@ class Plan(Contract):
             "maximum_for_these_reviews_usd": str(self.maximum),
             "orders": [
                 {
-                    "scope": o.scope,
+                    "scope": o.slot or o.scope,
                     "task": o.packet.objective,
                     "model": o.route.model,
                     "revision": o.route.revision,
@@ -392,11 +395,13 @@ async def dispatch(
     sessions: sessionmaker[Session],
     plan: Plan,
     key: SecretStr,
-    scope: Scope,
+    scope: str,
     *,
     program: ReviewProgram = TASK021,
 ) -> None:
-    order = next(item for item in plan.orders if item.scope == scope)
+    order = next((item for item in plan.orders if (item.slot or item.scope) == scope), None)
+    if order is None:
+        raise BudgetRejected("out_of_scope")
     with single_flight(sessions, digest(program.experiment)) as held:
         if not held:
             raise BudgetRejected("duplicate_in_flight")
