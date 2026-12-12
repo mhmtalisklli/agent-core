@@ -16,6 +16,7 @@ from agentcore.domains.football.research.context_decision import Pair, assess
 from agentcore.domains.football.research.context_lifecycle import (
     OBSERVATION,
     SETTLEMENT,
+    ModelRef,
     active,
     control,
     enroll,
@@ -23,6 +24,7 @@ from agentcore.domains.football.research.context_lifecycle import (
     finish,
     monitor,
     stopped,
+    verified,
 )
 from agentcore.domains.football.research.context_model import OPEN_RIGHTS, Artifact, Law, Rights
 from agentcore.domains.football.research.context_training import ARTIFACT, STUDY, goal_outcome
@@ -300,3 +302,49 @@ def test_daily_forecast_uses_activated_weights_without_rewriting_old_snapshot(se
                 PlatformEventRow.data["action"].astext == "activated",
             )
         )
+
+
+def test_expired_permission_and_emergency_stop_reject_validated_candidate(service):
+    now = BASE + timedelta(days=600)
+    original = artifact(now)
+    expired = artifact(now - timedelta(seconds=1), expired=True)
+    expired = expired.model_copy(
+        update={
+            "rights": (
+                expired.rights[0].model_copy(update={"expires_at": now - timedelta(seconds=1)}),
+            )
+        }
+    )
+    sessions = service.sessions
+    with sessions.begin() as db:
+        save(db, expired)
+        assert verified(db, ModelRef.of(expired), now, REGISTRY, "goals") == (
+            None,
+            "unverified_or_expired_rights",
+        )
+        assert enroll(db, expired, now, REGISTRY) is None
+        promoted = original.model_copy(
+            update={
+                "heads": original.heads
+                | {
+                    "home_goals": original.heads["home_goals"].model_copy(
+                        update={"intercept": 0.51}
+                    )
+                },
+            }
+        )
+        save(db, promoted)
+        existing = active(db, "goals", now)
+        cohort = enroll(db, promoted, now, REGISTRY)
+        assert cohort
+    with sessions.begin() as db:
+        assert control(db, cohort.due, paused=True)
+    sample = pairs(start=now)
+    with sessions.begin() as db:
+        reason = finish(
+            db, cohort, sample, len(sample), ("incumbent",), cohort.due, REGISTRY, None, {}
+        )
+        assert reason and reason.evaluation.status == "rejected"
+        assert reason.evaluation.reasons == ("emergency_promotion_stop",)
+        assert active(db, "goals", cohort.due) == existing
+        assert control(db, cohort.due + timedelta(seconds=1), paused=False)

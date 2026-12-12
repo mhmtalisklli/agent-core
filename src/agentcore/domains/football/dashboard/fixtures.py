@@ -631,6 +631,24 @@ class Fixtures:
                     .limit(60)
                 )
             )
+            previews = {row.key for row in snapshots if row.kind == "context_validation_preview"}
+            audited_previews: set[str] = set()
+            rejected_previews: set[str] = set()
+            if previews:
+                for proof in db.scalars(
+                    select(ResearchRow).where(
+                        ResearchRow.kind == "daily_audit",
+                        ResearchRow.created_at <= now,
+                        ResearchRow.data["record_key"].astext.in_(previews),
+                    )
+                ):
+                    marker = str(proof.data.get("record_key"))
+                    passed, flags = proof.data.get("passed"), proof.data.get("flags")
+                    if isinstance(passed, list) and key in passed:
+                        audited_previews.add(marker)
+                    if isinstance(flags, dict) and key in flags:
+                        rejected_previews.add(marker)
+            audited_previews.difference_update(rejected_previews)
             learning = (
                 db.execute(
                     text("""
@@ -650,7 +668,11 @@ class Fixtures:
             run = DailyRun.model_validate(record.data)
             run = run.model_copy(update={"record_key": record.key})
             stored.extend(
-                snapshot_row(run, entry, record.key in confirmed)
+                snapshot_row(
+                    run,
+                    entry,
+                    record.key in confirmed or record.key in audited_previews,
+                )
                 | {"context_experiment": record.kind == "context_validation_preview"}
                 for entry in run.rows
                 if entry.fixture == key
