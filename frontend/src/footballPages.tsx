@@ -65,6 +65,32 @@ type MatchDetails = RecordData & {
   unified?: { created_at: string; cutoff: string; version: string; upcoming: boolean; measurements: ResearchMeasurements } | null
 }
 
+function CalendarEvidence({ record, home, away }: { record: RecordData; home: string; away: string }) {
+  const evidence = object(record.calendar_pressure)
+  const effects = Object.values(object(record.active_context_models)).flatMap(value =>
+    Object.entries(object(object(value).effects)).flatMap(([target, list]) =>
+      Object.entries(object(list)).filter(([name]) => !name.startsWith('control.')).map(([name, amount]) => ({ target, name, amount }))))
+  return <Panel title="Maç takvimi ve dinlenme">
+    <p className="quiet">Maç sayıları kayıtlı takvimi gösterir. Rotasyon ve oyuncu yorgunluğu doğrulanmış ölçüm bulunmadıkça tahmin edilmez.</p>
+    <Table rows={[[home, 'home'], [away, 'away']].map<RecordData>(([team, side]) => ({ team, ...object(evidence[side]) }))}
+      rowKey={row => string(row.team)} columns={[
+        { key: 'team', title: 'Takım', cell: row => string(row.team) },
+        { key: 'rest', title: 'Önceki maçtan bu maça', cell: row => row.rest_hours != null ? `${num(row.rest_hours, 1)} saat` : row.rest_days != null ? `${num(row.rest_days)} takvim günü` : 'Doğrulanmadı' },
+        { key: 'load', title: 'Son 7 / 14 gün', cell: row => `${num(row.matches_7)} / ${num(row.matches_14)} maç` },
+        { key: 'previous', title: 'Önceki Avrupa maçı', cell: row => row.previous_europe_hours != null ? `${num(row.previous_europe_hours, 1)} saat önce` : row.previous_europe ? string(object(row.previous_europe).day) : 'Kayıtlı değil' },
+        { key: 'next', title: 'Sıradaki Avrupa maçı', cell: row => row.upcoming_europe_hours != null ? `${num(row.upcoming_europe_hours, 1)} saat sonra` : row.upcoming_europe ? string(object(row.upcoming_europe).day) : 'Doğrulanmadı' },
+      ]} />
+    {effects.length > 0 && <details className="inline-detail"><summary>Etkin modelin ölçülen katkıları</summary>
+      <p className="quiet">Her sayı ilgili modelin beklenen olay sayısına uyguladığı logaritmik katkıdır.</p>
+      <Table rows={effects} rowKey={row => `${string(row.target)}:${string(row.name)}`} columns={[
+        { key: 'target', title: 'İstatistik', cell: row => researchName(row.target) },
+        { key: 'name', title: 'Etken', cell: row => label(row.name) },
+        { key: 'amount', title: 'Katkı', cell: row => num(row.amount, 5) },
+      ]} />
+    </details>}
+  </Panel>
+}
+
 function MatchView({ data, initialForecast }: { data: MatchDetails; initialForecast?: string }) {
   const fixture = object(data.fixture), home = object(fixture.home), away = object(fixture.away)
   const snapshots = rows(data.snapshots)
@@ -74,7 +100,7 @@ function MatchView({ data, initialForecast }: { data: MatchDetails; initialForec
   const reported = Array.isArray(data.reported_snapshots) ? data.reported_snapshots : []
   const unified = current === 'unified' ? data.unified : null
   const selected = unified ? undefined : snapshots.find(row => row.record === current) ?? snapshots.find(row => row.record === data.display_record)
-  const forecastOptions: [string, string][] = snapshots.map(row => [string(row.record), `${dateTime(row.created_at)}${row.record === original.record ? ' · İlk model tahmini' : ''}${reported.includes(row.record) ? ' · Telegram raporu' : ''}`])
+  const forecastOptions: [string, string][] = snapshots.map(row => [string(row.record), `${dateTime(row.created_at)}${row.context_experiment ? ' · Takvim deneyi' : ''}${row.record === original.record ? ' · İlk model tahmini' : ''}${reported.includes(row.record) ? ' · Telegram raporu' : ''}`])
   if (data.unified) forecastOptions.unshift(['unified', `${dateTime(data.unified.created_at)} · Birleşik model + StatPal (deneysel)`])
   const measurements = useRemote<ResearchMeasurements>(selected ? endpoint(`${football}/fixtures/${encodeURIComponent(string(data.id))}/research/${encodeURIComponent(string(selected.record))}`) : undefined, 25_000)
   const measured = measurements.data?.outputs.find(output => output.event === 'result')
@@ -119,6 +145,7 @@ function MatchView({ data, initialForecast }: { data: MatchDetails; initialForec
         ]} />
         {Boolean(selected.abstention) && measurements.data?.outputs.length === 0 && <p className="football-note">{missingReason(selected.abstention)}</p>}
       </Panel>
+      {selected.calendar_pressure && <CalendarEvidence record={selected} home={string(home.name)} away={string(away.name)} />}
       <RemoteContent key={string(selected.record)} remote={measurements}>{values => <ForecastSections data={values} observed={observed} />}</RemoteContent>
     </> : <Empty text="Bu maç için gösterilebilecek özgün maç önü tahmini bulunamadı." />}
     <FootballDisclosure title="Teknik kanıtlar ve kaynaklar">

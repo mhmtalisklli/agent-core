@@ -81,7 +81,7 @@ type History = {
 
 type ResearchResult = {
   event: string; definition: { family: string; operation: 'count' | 'class' | 'scoreline' | 'threshold'; minimum: number | null };
-  lane: 'adaptive' | 'reference' | 'joint' | 'count' | 'candidate' | 'count_reference' | 'candidate_reference';
+  lane: 'context_shadow' | 'context_active' | 'adaptive' | 'reference' | 'joint' | 'count' | 'candidate' | 'count_reference' | 'candidate_reference';
   version: string; artifact: string | null; status: string;
   probabilities: number[]; origin: string; expected: number | null; interval: [number, number] | null;
   tail_from: number | null; dispersion: number | null; factor_count: number | null; observed_factors: number | null; history: History;
@@ -96,7 +96,7 @@ type SettlementValue = {
 export type ResearchMeasurements = { outputs: ResearchResult[]; missing: Record<string, string>;
   settlement?: { evaluations: SettlementValue[] } | null }
 
-const sourceNames = { adaptive: 'Çok faktörlü', reference: 'Referans', joint: 'Ortak dağılım', count: 'Sayım modeli',
+const sourceNames = { context_shadow: 'Takvim deneyi', context_active: 'Etkin bağlamsal model', adaptive: 'Çok faktörlü', reference: 'Referans', joint: 'Ortak dağılım', count: 'Sayım modeli',
   candidate: 'Kategori modeli', count_reference: 'Sayım referansı', candidate_reference: 'Kategori referansı' }
 const historyReasons: Record<string, string> = {
   no_bound_artifact: 'Bu kayıtla eşleşen değerlendirme bulunamadı.',

@@ -330,6 +330,79 @@ const learningLabels: Record<string, string> = {
   uncertain: 'Belirsiz',
 }
 
+const lifecycleFamilies: Record<string, string> = {
+  goals: 'Maç sonucu, goller ve devreler', corners: 'Kornerler', shots: 'Şutlar ve isabetli şutlar',
+  yellow_cards: 'Sarı kartlar', red_cards: 'Kırmızı kartlar', fouls: 'Fauller',
+}
+
+function CalendarLearning({ data }: { data: RecordData }) {
+  const research = object(data.study)
+  const families = Object.entries(object(data.families)).map<RecordData>(([id, row]) => ({ id, ...object(row) }))
+  const ablation = Object.entries(object(research.ablation)).map<RecordData>(([id, row]) => ({ id, ...object(row) }))
+  const decisions = rows(data.decisions).map(row => ({ ...row, ...object(row.evaluation) }))
+  const coefficients = Object.entries(object(research.coefficients)).flatMap(([target, list]) =>
+    rows(list).map<RecordData>(entry => ({ ...entry, target })))
+  const reasons: Record<string, string> = {
+    insufficient_independent_population: 'Bağımsız maç ve tarih sayısı yetersiz',
+    insufficient_matched_coverage: 'Aynı maçlarda yeterli doğrulanmış sonuç yok',
+    insufficient_competition_stability: 'Farklı liglerde yeterli örnek yok',
+    paired_practical_improvement_not_established: 'Ölçülebilir iyileşme doğrulanmadı',
+    ongoing_data_rights_and_regulation_labels_unverified: 'Kalıcı kullanım izni veya maç istatistiği doğrulaması eksik',
+    emergency_promotion_stop: 'Otomatik seçim sahip tarafından durduruldu',
+    independent_results_pending: 'Bağımsız maç sonuçları bekleniyor',
+    no_eligible_candidate: 'Uygun aday kaydı yok',
+    paired_prospective_validation_passed: 'İleriye dönük doğrulama tamamlandı',
+    critical_input_coverage_lost: 'Gerekli veri kapsamı düştü',
+    no_eligible_durable_input: 'Güncel kalıcı lisanslı fikstür kapsamı eksik',
+  }
+  const reasonLabel = (reason: unknown) => reasons[string(reason)] ?? label(reason)
+  return <Panel title="Fikstür yükü ve otomatik model seçimi">
+    <p className="quiet">{data.paused ? 'Otomatik etkinleştirme duraklatıldı.' : 'Otomatik etkinleştirme açık. Adaylar yalnız bağımsız doğrulamadan sonra kullanıma alınır.'}</p>
+    <Table rows={families} rowKey={rowId} columns={[
+      { key: 'family', title: 'Kategori', cell: row => lifecycleFamilies[string(row.id)] },
+      { key: 'active', title: 'Kullanılan model', cell: row => row.active ? short(object(row.active).artifact, 30) : 'Mevcut günlük model' },
+      { key: 'previous', title: 'Geri dönüş modeli', cell: row => row.previous ? short(object(row.previous).artifact, 30) : 'Mevcut günlük model' },
+      { key: 'candidate', title: 'Aday', cell: row => row.candidate ? <>{short(object(object(row.candidate).model).artifact, 30)}<small className="cell-sub">{dateTime(object(row.candidate).due)} değerlendirme</small></> : '—' },
+      { key: 'frozen', title: 'Maç öncesi kayıt', cell: row => <>{num(row.frozen)} <small className="cell-sub">{num(row.eligible_frozen)} terfi ölçümüne uygun</small></> },
+      { key: 'reason', title: 'Durum', cell: row => reasonLabel(row.reason) },
+    ]} />
+    <details className="inline-detail"><summary>Arşiv deneyi ve öğrenilen katsayılar</summary>
+      <Facts items={[[ 'Eğitim', num(research.train)], ['Tarihsel sınama', num(research.holdout)], ['Adayın eğitim kapsamı', num(research.prospective_fit)],
+        ['Son eğitim günü', dateTime(research.prospective_fit_through)], ['Aday ağırlık kaydı', short(research.weights, 24)]]} />
+      <Table rows={ablation} rowKey={rowId} columns={[
+        { key: 'id', title: 'Kategori', cell: row => researchName(string(row.id)) },
+        { key: 'count', title: 'Aynı maç', cell: row => num(object(row.candidate).count) },
+        { key: 'before', title: 'Takvim etkisi olmadan', cell: row => num(object(row.champion).log_loss, 4) },
+        { key: 'after', title: 'Takvim etkisiyle', cell: row => num(object(row.candidate).log_loss, 4) },
+        { key: 'uncertainty', title: 'Farkın güven aralığı', cell: row => interval(row.interval) },
+      ]} />
+      <Table rows={coefficients} rowKey={(row, i) => string(row.target) + i} columns={[
+        { key: 'target', title: 'Hedef', cell: row => researchName(string(row.target)) },
+        { key: 'feature', title: 'Etken', cell: row => label(row.feature) },
+        { key: 'coefficient', title: 'Katsayı', cell: row => num(row.coefficient, 5) },
+        { key: 'uncertainty', title: '%95 belirsizlik aralığı', cell: row => interval(row.jackknife_95_interval) },
+      ]} />
+    </details>
+    <details className="inline-detail"><summary>Bağımsız ölçümler, terfi ve geri alma geçmişi</summary>
+      <Table rows={decisions} rowKey={(row, i) => string(row.cohort, String(i))} columns={[
+        { key: 'status', title: 'Karar', cell: row => label(row.status) },
+        { key: 'paired', title: 'Eşlenik maç / farklı tarih', cell: row => `${num(row.paired)} / ${num(row.dates)}` },
+        { key: 'loss', title: 'Hata farkı', cell: row => num(row.family_delta, 4) },
+        { key: 'interval', title: 'Aralık', cell: row => interval(row.interval) },
+        { key: 'reason', title: 'Gerekçe', cell: row => Array.isArray(row.reasons) ? row.reasons.map(reasonLabel).join(' · ') : '—' },
+      ]} />
+      <Table rows={rows(data.history)} rowKey={(row, i) => `${string(row.family)}:${num(row.sequence ?? i)}`} columns={[
+        { key: 'at', title: 'Zaman', cell: row => dateTime(row.at) },
+        { key: 'family', title: 'Kategori', cell: row => lifecycleFamilies[string(row.family)] },
+        { key: 'action', title: 'İşlem', cell: row => ({ activated: 'Etkinleşti', suspended: 'Askıya alındı', rolled_back: 'Geri alındı' })[string(row.action)] ?? '—' },
+        { key: 'before', title: 'Önceki', cell: row => short(object(row.previous).artifact, 24) },
+        { key: 'after', title: 'Yeni', cell: row => short(object(row.current).artifact, 24) },
+        { key: 'reason', title: 'Gerekçe', cell: row => reasonLabel(row.reason) },
+      ]} />
+    </details>
+  </Panel>
+}
+
 function Learning({ data }: { data: RecordData }) {
   const windowNames: Record<string, string> = { train: 'Eğitim', selection: 'Model seçimi',
     calibration: 'Kalibrasyon', held_out: 'Tarihsel sınama', unseen_to_parent: 'Her iki model için yeni',
@@ -342,6 +415,7 @@ function Learning({ data }: { data: RecordData }) {
   const targets = [...new Set(cards.map(row => string(row.event)))]
   const shown = cards.filter(row => row.event === category)
   return <div className="dashboard-stack">
+    {Boolean(data.context_lifecycle) && <CalendarLearning data={object(data.context_lifecycle)} />}
     <Panel title="Gerçek tahmin hatalarından öğrenme"><Facts items={[
       ['İncelenen tahmin kaydı', num(data.analyses)],
       ['İncelemesi tamamlanan görev', num(data.completed)],
