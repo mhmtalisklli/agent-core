@@ -13,6 +13,7 @@ from agentcore.domains.football.daily.math import Scores
 from agentcore.domains.football.research.context_decision import Decision, Pair, assess
 from agentcore.domains.football.research.context_model import (
     FAMILIES,
+    TARGETS,
     VERSION,
     Artifact,
     Family,
@@ -463,29 +464,47 @@ def inventory(db: Session, now: datetime) -> dict[str, object]:
     for family in FAMILIES:
         state = active(db, family, now)
         candidate = pending(db, family, now)
-        probes = (
-            db.scalar(
-                select(func.count())
-                .select_from(ResearchRow)
-                .where(
-                    ResearchRow.kind == SHADOW, ResearchRow.data["cohort"].astext == candidate.key()
-                )
+        complete = 0
+        probes = eligible_frozen = 0
+        blockers: dict[str, int] = {}
+        if candidate:
+            probe = ResearchRow
+            comparator = [
+                probe.data["champion"][target].astext.is_not(None) for target in TARGETS[family]
+            ]
+            conditions = (
+                probe.kind == SHADOW,
+                probe.data["cohort"].astext == candidate.key(),
+                probe.created_at <= now,
             )
-            if candidate
-            else 0
-        )
-        eligible_frozen = (
-            db.scalar(
-                select(func.count())
-                .select_from(ResearchRow)
-                .where(
-                    ResearchRow.kind == SHADOW,
-                    ResearchRow.data["cohort"].astext == candidate.key(),
-                    ResearchRow.data["promotion_eligible"].astext == "true",
+            probes, complete, eligible_frozen = db.execute(
+                select(
+                    func.count(),
+                    func.count().filter(*comparator),
+                    func.count().filter(
+                        *comparator, probe.data["promotion_eligible"].astext == "true"
+                    ),
+                ).where(*conditions)
+            ).one()
+            blocker = probe.data["blocker"].astext.label("blocker_code")
+            blockers = {
+                reason: count
+                for reason, count in db.execute(
+                    select(blocker, func.count())
+                    .where(*conditions, blocker.is_not(None))
+                    .group_by("blocker_code")
                 )
-            )
+            }
+        reason = (
+            "waiting_for_frozen_forecasts"
+            if candidate and not probes
+            else "incomplete_active_comparator"
+            if probes and not complete
+            else "no_eligible_durable_input"
+            if probes and not eligible_frozen
+            else "independent_results_pending"
             if candidate
-            else 0
+            else "no_eligible_candidate"
         )
         status[family] = {
             "active": state.current.model_dump(mode="json") if state and state.current else None,
@@ -495,15 +514,8 @@ def inventory(db: Session, now: datetime) -> dict[str, object]:
             "candidate": candidate.model_dump(mode="json") if candidate else None,
             "frozen": probes,
             "eligible_frozen": eligible_frozen,
-            "reason": "no_eligible_durable_input"
-            if probes and not eligible_frozen
-            else "independent_results_pending"
-            if candidate
-            else (
-                "no_eligible_candidate"
-                if family == "goals"
-                else "ongoing_data_rights_and_regulation_labels_unverified"
-            ),
+            "reason": reason,
+            "identified_blockers": blockers,
         }
     return {
         "paused": stopped(db, now),
@@ -512,5 +524,7 @@ def inventory(db: Session, now: datetime) -> dict[str, object]:
         "decisions": records(DECISION),
         "learning": records(PROGRESS),
         "study": study.data if study else None,
+        "method_studies": [item for item in records(STUDY) if item.get("recipe")],
+        "count_studies": records("durable_count_study")[:1],
         "version": VERSION,
     }

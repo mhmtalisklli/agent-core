@@ -638,10 +638,8 @@ def proofs(
                 or not all(valid(p) for p in probe.champion.values())
             ):
                 raise ValueError("Invalid frozen record")
-            if probe.law:
-                if probe.law.family != family:
-                    raise ValueError("Cross-family forecast")
-                probe.law.project(registry)
+            if probe.law and probe.law.family != family:
+                raise ValueError("Cross-family forecast")
             if probe.kickoff < now:
                 parsed.append(probe)
         except (ValueError, ArithmeticError):
@@ -746,12 +744,16 @@ def proofs(
         )
         if (len(sources) < 2 and not learning) or not set(TARGETS[family]) <= targets.keys():
             continue
+        try:
+            distributions = project(p.law, registry, family)
+        except (ValueError, ArithmeticError):
+            corrupt = True
+            continue
         if len(sources) >= 2:
             eligible += int(p.available)
             if learning and p.law:
                 # A verified outcome can score a new family even before it has a
                 # production comparator. This receipt is outside the admission statistic.
-                distributions = project(p.law, registry, family)
                 observed_counts = {target: targets[target] for target in TARGETS[family]}
                 result_key = fingerprint((p.key(), observed_counts))
                 ResearchStore.put(
@@ -790,7 +792,7 @@ def proofs(
                 p.kickoff.astimezone(ISTANBUL).date(),
                 p.competition,
                 targets,
-                project(p.law, registry, family),
+                distributions,
                 p.champion,
             )
         )

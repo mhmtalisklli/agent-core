@@ -16,12 +16,14 @@ from agentcore.domains.football.research.context_decision import Pair, assess
 from agentcore.domains.football.research.context_lifecycle import (
     OBSERVATION,
     SETTLEMENT,
+    SHADOW,
     ModelRef,
     active,
     control,
     enroll,
     fallback,
     finish,
+    inventory,
     monitor,
     stopped,
     verified,
@@ -348,3 +350,36 @@ def test_expired_permission_and_emergency_stop_reject_validated_candidate(servic
         assert reason.evaluation.reasons == ("emergency_promotion_stop",)
         assert active(db, "goals", cohort.due) == existing
         assert control(db, cohort.due + timedelta(seconds=1), paused=False)
+
+
+def test_inventory_counts_prospective_records_without_an_incumbent_as_unpaired(service):
+    when = BASE + timedelta(days=825)
+    candidate = artifact(when)
+    candidate = candidate.model_copy(
+        update={
+            "family": "fouls",
+            "shares": (),
+            "heads": {
+                "fouls": candidate.heads["home_goals"].model_copy(update={"category": "fouls"})
+            },
+        }
+    )
+    with service.sessions.begin() as db:
+        save(db, candidate)
+        cohort = enroll(db, candidate, when, REGISTRY)
+        assert cohort is not None
+        ResearchStore.put(
+            db,
+            "legacy-synthetic-foul-probe",
+            SHADOW,
+            {
+                "cohort": cohort.key(),
+                "promotion_eligible": True,
+                "champion": {},
+            },
+            when,
+        )
+        item = inventory(db, when)["families"]["fouls"]
+        assert item["frozen"] == 1
+        assert item["eligible_frozen"] == 0
+        assert item["reason"] == "incomplete_active_comparator"
