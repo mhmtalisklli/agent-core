@@ -25,8 +25,11 @@ from agentcore.contracts import (
 )
 from agentcore.persistence.models import ApprovalRow, RunEventRow, RunRow, UsageRow
 from agentcore.persistence.repository import PostgresRepository, Repository
+from agentcore.platform.schedule import RunLane, Schedule
 from agentcore.workflows.mapping import mapped_input
 from agentcore.workflows.registry import WorkflowRegistry
+
+EXECUTION_SLICE_EXPIRED = "execution_slice_expired"
 
 
 class NotFound(Exception):
@@ -287,9 +290,11 @@ class RunService:
             cutoff = datetime.now(UTC) - timedelta(days=days)
             return [RetentionCandidate.model_validate(row) for row in repo.retention(cutoff)]
 
-    def cancel(self, run_id: UUID, actor: str) -> WorkflowRun:
+    def cancel(self, run_id: UUID, actor: str, *, only_queued: bool = False) -> WorkflowRun:
         with self.transaction() as repo:
             row = self._run(repo, run_id, lock=True)
+            if only_queued and row.status != RunStatus.QUEUED:
+                raise Conflict("Run has left the queue")
             if row.status == RunStatus.CANCELLED or row.cancel_requested_at is not None:
                 return WorkflowRun.model_validate(row)
             if row.status in TERMINAL_STATUSES:
@@ -324,18 +329,36 @@ class RunService:
             row.decided_by = actor
             return ApprovalRequest.model_validate(row)
 
-    def claim(self) -> WorkflowRun | None:
+    def claim(self, lane: RunLane | None = None) -> WorkflowRun | None:
         with self.transaction() as repo:
-            row = repo.next_run()
+            row = repo.next_run(lane)
             if row is None:
                 return None
             row.claim_id = uuid4()
             set_status(repo, row, RunStatus.RUNNING, "claimed")
             return WorkflowRun.model_validate(row)
 
-    def reconcile(self) -> None:
+    def execution_budget(self, run: WorkflowRun) -> int | None:
         with self.transaction() as repo:
-            for candidate in repo.runs(RunStatus.RUNNING):
+            policy = repo.schedule_policy(self._run(repo, run.id))
+            return Schedule.model_validate(policy).max_duration_seconds if policy else None
+
+    def defer_claim(self, run: WorkflowRun) -> bool:
+        """Yield at a safe checkpoint while retaining the same run and attempts."""
+        with self.transaction() as repo:
+            row = self.assert_claim(repo, run, allow_cancel=True)
+            policy = repo.schedule_policy(row)
+            if row.cancel_requested_at or not policy:
+                return False
+            slices = sum(item.action == EXECUTION_SLICE_EXPIRED for item in repo.events(run.id))
+            if slices + 1 >= Schedule.model_validate(policy).max_attempts:
+                return False
+            set_status(repo, row, RunStatus.QUEUED, EXECUTION_SLICE_EXPIRED)
+            return True
+
+    def reconcile(self, lane: RunLane | None = None) -> None:
+        with self.transaction() as repo:
+            for candidate in repo.runs(RunStatus.RUNNING, lane):
                 run = self._run(repo, candidate.id, lock=True)
                 for attempt in repo.attempts(run.id):
                     if attempt.status == AttemptStatus.RUNNING:

@@ -13,7 +13,7 @@ from agentcore.contracts import (
 from agentcore.observability.events import execution_event
 from agentcore.persistence.models import AttemptRow
 from agentcore.providers.base import ProviderError
-from agentcore.services.runs import RunService
+from agentcore.services.runs import EXECUTION_SLICE_EXPIRED, RunService
 
 
 class ExecutionFailed(Exception):
@@ -44,6 +44,7 @@ class AgentExecutor:
         node_id: str,
         definition: AgentDefinition,
         payload: Payload,
+        deadline: float | None = None,
     ) -> AgentExecutionResult:
         with self.service.transaction() as repo:
             self.service.assert_claim(repo, run)
@@ -72,7 +73,16 @@ class AgentExecutor:
             while retry_at and (remaining := (retry_at - datetime.now(UTC)).total_seconds()) > 0:
                 with self.service.transaction() as repo:
                     self.service.assert_claim(repo, run)
-                time.sleep(min(remaining, 0.1))
+                delay = min(remaining, 0.1)
+                if deadline is not None:
+                    delay = min(delay, deadline - time.monotonic())
+                if delay <= 0:
+                    raise ExecutionFailed(EXECUTION_SLICE_EXPIRED)
+                time.sleep(delay)
+            timeout = float(definition.policy.timeout_seconds)
+            window = deadline - time.monotonic() if deadline is not None else timeout
+            if window <= 0:
+                raise ExecutionFailed(EXECUTION_SLICE_EXPIRED)
             with self.service.transaction() as repo:
                 self.service.assert_claim(repo, run)
                 repo.add_attempt(
@@ -94,12 +104,15 @@ class AgentExecutor:
                 output = asyncio.run(
                     asyncio.wait_for(
                         agent(context, data),
-                        timeout=definition.policy.timeout_seconds,
+                        timeout=min(window, timeout),
                     )
                 )
                 result = AgentExecutionResult(
                     output=schemas.validate(definition.output_schema, output)
                 )
+            except TimeoutError:
+                error_code = EXECUTION_SLICE_EXPIRED if window < timeout else "timeout"
+                retryable = True
             except Exception as error:
                 error_code, retryable = classify(error)
             duration = int((time.monotonic() - started) * 1000)
@@ -135,6 +148,8 @@ class AgentExecutor:
             )
             if result:
                 return result
+            if error_code == EXECUTION_SLICE_EXPIRED:
+                raise ExecutionFailed(error_code)
             if not retryable or number == definition.policy.max_attempts:
                 raise ExecutionFailed(error_code or "agent_error")
         raise ExecutionFailed(exhausted_code)

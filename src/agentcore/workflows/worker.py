@@ -10,12 +10,20 @@ from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
 from agentcore.contracts import RunStatus
 from agentcore.observability.events import execution_event, worker_event
+from agentcore.platform.schedule import RunLane
 from agentcore.services.execution import ExecutionFailed
-from agentcore.services.runs import CancellationRequested, ClaimLost, RunService
+from agentcore.services.runs import (
+    EXECUTION_SLICE_EXPIRED,
+    CancellationRequested,
+    ClaimLost,
+    RunService,
+)
 from agentcore.settings import Settings
 from agentcore.workflows.graph import WorkflowEngine
 
 WORKER_LOCK = 628_319_497
+CRITICAL_LOCK = 628_319_498
+LANE_COORDINATION_LOCK = 628_319_499
 
 
 @dataclass
@@ -26,6 +34,7 @@ class Worker:
     stop: Event = field(default_factory=Event)
     failed: Event = field(default_factory=Event)
     heartbeat_at: datetime | None = field(default=None, init=False)
+    lane: RunLane | None = None
 
     def run(self) -> None:
         failures = 0
@@ -60,22 +69,30 @@ class Worker:
             autocommit=True,
             connect_timeout=5,
         ) as lock_connection:
+            group_sql = (
+                "SELECT pg_try_advisory_lock_shared(%s)"
+                if self.lane is not None
+                else "SELECT pg_try_advisory_lock(%s)"
+            )
+            group = lock_connection.execute(group_sql, (LANE_COORDINATION_LOCK,)).fetchone()
+            if not group or not group[0]:
+                return
             granted = lock_connection.execute(
                 "SELECT pg_try_advisory_lock(%s)",
-                (WORKER_LOCK,),
+                (CRITICAL_LOCK if self.lane == "critical" else WORKER_LOCK,),
             ).fetchone()
             if not granted or not granted[0]:
                 return
             with PostgresSaver.from_conn_string(self.settings.checkpoint_dsn) as saver:
                 self.service.ready()
                 saver.get_tuple({"configurable": {"thread_id": "readiness-probe"}})
-                self.service.reconcile()
+                self.service.reconcile(self.lane)
                 engine = WorkflowEngine(self.service, saver)
                 self.ready.set()
                 while not self.stop.is_set():
                     lock_connection.execute("SELECT 1")
                     self.heartbeat_at = datetime.now(UTC)
-                    run = self.service.claim()
+                    run = self.service.claim(self.lane)
                     if run is None:
                         self.stop.wait(self.settings.poll_seconds)
                         continue
@@ -83,7 +100,7 @@ class Worker:
                     error_code = None
                     try:
                         with tracing_context(enabled=False):
-                            status, output = engine.execute(run)
+                            status, output = engine.execute(run, self.service.execution_budget(run))
                     except (psycopg.Error, SQLAlchemyError, ClaimLost):
                         raise
                     except CancellationRequested:
@@ -95,6 +112,8 @@ class Worker:
                         )
                     lock_connection.execute("SELECT 1")
                     self.heartbeat_at = datetime.now(UTC)
+                    if error_code == EXECUTION_SLICE_EXPIRED and self.service.defer_claim(run):
+                        continue
                     self.service.settle(run, status, output=output, error_code=error_code)
                     finished = self.service.get(run.id)
                     execution_event(

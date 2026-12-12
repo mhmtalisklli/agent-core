@@ -496,7 +496,7 @@ class MasterAgent:
         return "Ali, başlattığın iş devam etmek için onayını bekliyor."
 
     def platform_notification(
-        self, kind: str, run_id: UUID, critical: bool = False, data: Payload | None = None
+        self, kind: str, run_id: UUID | None, critical: bool = False, data: Payload | None = None
     ) -> tuple[str, NotificationPriority]:
         if kind == "source_trial_expiring" and data:
             threshold, until = data.get("threshold"), data.get("expires_at")
@@ -534,6 +534,19 @@ class MasterAgent:
             ),
             "service_recovered": (
                 "AgentCore sağlık denetimi toparlanmayı doğruladı.",
+                NotificationPriority.HIGH,
+            ),
+            "schedule_missed": (
+                "Öncelikli futbol işi planlanan zaman aralığında başlayamadı.",
+                NotificationPriority.HIGH,
+            ),
+            "workflow_cancelled": ("Zamanlanan iş iptal edildi.", NotificationPriority.NORMAL),
+            "schedule_overdue": (
+                "Öncelikli iş bekleme veya çalışma süresini aştı. Durumunu takip ediyorum.",
+                NotificationPriority.HIGH,
+            ),
+            "scheduled_output_missing": (
+                "Günlük futbol çıktısı eksik. Kurtarma işlemi takip ediliyor.",
                 NotificationPriority.HIGH,
             ),
             "workflow_failed": (

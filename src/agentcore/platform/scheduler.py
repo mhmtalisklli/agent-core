@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from threading import Event
@@ -15,11 +16,24 @@ from agentcore.observability.events import worker_event
 from agentcore.persistence.models import AttemptRow, RunEventRow, RunRow
 from agentcore.platform.events import EventKind, record
 from agentcore.platform.models import OccurrenceRow, PlatformEventRow, ScheduleRow
-from agentcore.platform.schedule import Schedule
-from agentcore.services.runs import Conflict, InvalidInput, NotFound, RunService
+from agentcore.platform.schedule import CRITICAL_PRIORITY, Schedule
+from agentcore.services.runs import (
+    EXECUTION_SLICE_EXPIRED,
+    Conflict,
+    InvalidInput,
+    NotFound,
+    RunService,
+)
 
 NAMESPACE = UUID("a1327894-43fc-4389-a4de-8fd5304a7437")
 LOCK = 912570461
+
+
+@dataclass(frozen=True)
+class MissingOutput:
+    schedule: str
+    due: datetime
+    input: Payload
 
 
 class Scheduler:
@@ -31,10 +45,13 @@ class Scheduler:
         *,
         poll_seconds: float = 2,
         cooldown_seconds: int = 900,
+        missing_output: Callable[[Session, datetime], MissingOutput | None] | None = None,
     ) -> None:
         self.runs, self.plans, self.owner = runs, plans, owner
         self.poll_seconds, self.cooldown = poll_seconds, timedelta(seconds=cooldown_seconds)
         self.ready = Event()
+        self.missing_output = missing_output
+        self._next_output_probe: datetime | None = None
         self.last_tick_ms: float | None = None
         self.heartbeat_at: datetime | None = None
         for plan in plans.values():
@@ -73,7 +90,7 @@ class Scheduler:
 
     def tick(self, now: datetime) -> None:
         owner = self.owner()
-        overdue = []
+        expired_queue = []
         with self.runs.sessions.begin() as db:
             if not db.scalar(text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": LOCK}):
                 return
@@ -104,10 +121,29 @@ class Scheduler:
                         self._dispatch(db, item, owner, now)
                 elif item.run_id:
                     run = db.get(RunRow, item.run_id)
-                    if run and run.status in TERMINAL_STATUSES:
+                    if run is None:
+                        continue
+                    plan = Schedule.model_validate(item.policy)
+                    critical = plan.priority >= CRITICAL_PRIORITY
+                    if critical and db.scalar(
+                        select(RunEventRow.id)
+                        .where(
+                            RunEventRow.run_id == run.id,
+                            RunEventRow.action == EXECUTION_SLICE_EXPIRED,
+                        )
+                        .limit(1)
+                    ):
+                        self._overdue(db, item, run, now, "execution")
+                    if run.status in TERMINAL_STATUSES:
                         self._complete(db, item, run, now)
-                    elif item.deadline and item.deadline <= now:
-                        overdue.append(item.run_id)
+                    elif (
+                        run.status == RunStatus.QUEUED
+                        and run.updated_at + timedelta(seconds=plan.max_queue_seconds) <= now
+                    ):
+                        if critical:
+                            self._overdue(db, item, run, now, "queue")
+                        else:
+                            expired_queue.append(run.id)
             for plan in sorted(self.plans.values(), key=lambda p: (-p.priority, p.id)):
                 row = db.get(ScheduleRow, plan.id)
                 assert row is not None
@@ -134,13 +170,71 @@ class Scheduler:
                             "scheduled_at": due.isoformat(),
                             "workflow": plan.workflow,
                             "status": "skipped",
+                            "owner": str(owner),
+                            "severity": "critical"
+                            if plan.priority >= CRITICAL_PRIORITY
+                            else "normal",
                         },
+                        notify=plan.priority >= CRITICAL_PRIORITY,
                     )
-        for run_id in overdue:
+            if (
+                owner
+                and self.missing_output
+                and (self._next_output_probe is None or self._next_output_probe <= now)
+            ):
+                if missing := self.missing_output(db, now):
+                    self._recover_output(db, missing, owner, now)
+                self._next_output_probe = now + timedelta(minutes=1)
+        for run_id in expired_queue:
             try:
-                self.runs.cancel(run_id, "scheduler")
+                self.runs.cancel(run_id, "scheduler", only_queued=True)
             except Conflict:
                 continue
+
+    def _recover_output(
+        self, db: Session, missing: MissingOutput, owner: UUID, now: datetime
+    ) -> None:
+        plan = self.plans.get(missing.schedule)
+        row = db.get(ScheduleRow, missing.schedule) if plan else None
+        if not plan or not plan.enabled or row is None or row.paused:
+            return
+        key = uuid5(NAMESPACE, f"missing-output:{plan.id}:{missing.due.isoformat()}")
+        if db.get(OccurrenceRow, key) or self._busy(db, plan.id):
+            return
+        run = self._start(
+            db, plan.model_copy(update={"input": missing.input}), key, missing.due, owner, now
+        )
+        record(
+            db,
+            f"missing-output:{key}",
+            EventKind.MISSING_OUTPUT,
+            plan.id,
+            now,
+            {
+                "run": str(run),
+                "severity": "critical",
+                "workflow": plan.workflow,
+                "scheduled_at": missing.due.isoformat(),
+            },
+            notify=True,
+        )
+
+    @staticmethod
+    def _overdue(db: Session, item: OccurrenceRow, run: RunRow, now: datetime, stage: str) -> None:
+        record(
+            db,
+            f"overdue:{item.id}:{stage}",
+            EventKind.OVERDUE,
+            item.schedule_id,
+            now,
+            {
+                "run": str(run.id),
+                "stage": stage,
+                "severity": "critical",
+                "workflow": run.workflow_id,
+            },
+            notify=True,
+        )
 
     @staticmethod
     def _due(
@@ -221,7 +315,7 @@ class Scheduler:
             None,
         )
         item.run_id, item.state = run.id, "active"
-        item.deadline = now + timedelta(seconds=plan.max_duration_seconds)
+        item.deadline = now + timedelta(seconds=plan.max_queue_seconds)
         record(
             db,
             f"trigger:{item.id}:{item.attempt}",
@@ -250,8 +344,13 @@ class Scheduler:
         completed_checkpoint = False
         if timed_out:
             completed = db.scalars(select(AttemptRow).where(AttemptRow.run_id == run.id)).all()
+            # Old, wall-clock cancellations can only prove completion of a terminal graph.
+            nodes = (run.workflow_definition or {}).get("nodes", [])
             completed_checkpoint = (
-                len(completed) == 1
+                len(nodes) == 1
+                and nodes[0].get("terminal") is True
+                and len(completed) == 1
+                and completed[0].node_id == nodes[0].get("id")
                 and completed[0].status == "succeeded"
                 and completed[0].output is not None
             )
@@ -263,19 +362,34 @@ class Scheduler:
             item.ready_at = now + timedelta(seconds=plan.retry_seconds)
         else:
             item.state = run.status
+        critical = plan.priority >= CRITICAL_PRIORITY
+        if critical and run.error_code == EXECUTION_SLICE_EXPIRED:
+            self._overdue(db, item, run, now, "execution")
+        terminal_kind = (
+            EventKind.COMPLETED
+            if succeeded
+            else (EventKind.CANCELLED if run.status == RunStatus.CANCELLED else EventKind.FAILED)
+        )
         record(
             db,
             f"terminal:{run.id}",
-            EventKind.COMPLETED if succeeded else EventKind.FAILED,
+            terminal_kind,
             plan.id,
             now,
             {
                 "run": str(run.id),
                 "owner": str(run.owner_id),
+                "workflow": run.workflow_id,
+                "status": run.status,
+                "severity": "critical" if critical and not succeeded else "normal",
                 "scheduler_deadline": timed_out,
                 "completed_checkpoint": completed_checkpoint,
             },
-            notify=run.status == RunStatus.FAILED and item.attempt > 1 and item.state != "retry",
+            notify=(
+                not succeeded
+                and item.state != "retry"
+                and (terminal_kind == EventKind.CANCELLED or critical or item.attempt > 1)
+            ),
         )
         if succeeded and run.output:
             fingerprint = run.output.get("fingerprint") if plan.notify_on_change else None

@@ -536,12 +536,23 @@ class CommunicationRepository:
 
     def platform_notifications(
         self, account_id: UUID
-    ) -> Sequence[tuple[PlatformEventRow, RunRow, ConversationRow]]:
+    ) -> Sequence[tuple[PlatformEventRow, RunRow | None, ConversationRow]]:
         outbox = aliased(MessageRow)
         query = (
             select(PlatformEventRow, RunRow, ConversationRow)
-            .join(RunRow, RunRow.id.cast(String) == PlatformEventRow.data["run"].astext)
-            .join(ConversationRow, ConversationRow.operator_id == RunRow.owner_id)
+            .outerjoin(RunRow, RunRow.id.cast(String) == PlatformEventRow.data["run"].astext)
+            .join(
+                ConversationRow,
+                (ConversationRow.operator_id == RunRow.owner_id)
+                | (
+                    RunRow.id.is_(None)
+                    & (PlatformEventRow.kind == "schedule_missed")
+                    & (
+                        ConversationRow.operator_id.cast(String)
+                        == PlatformEventRow.data["owner"].astext
+                    )
+                ),
+            )
             .join(OperatorRow, OperatorRow.id == ConversationRow.operator_id)
             .where(
                 PlatformEventRow.notify.is_(True),

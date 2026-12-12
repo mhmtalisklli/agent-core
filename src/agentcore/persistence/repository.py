@@ -3,12 +3,15 @@ from datetime import datetime
 from typing import Protocol
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import Integer, and_, cast, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
+from sqlalchemy.sql import Select
 
-from agentcore.contracts import TERMINAL_STATUSES, AttemptStatus, RunStatus
+from agentcore.contracts import TERMINAL_STATUSES, AttemptStatus, Payload, RunStatus
 from agentcore.persistence.models import ApprovalRow, AttemptRow, RunEventRow, RunRow, UsageRow
+from agentcore.platform.models import OccurrenceRow
+from agentcore.platform.schedule import CRITICAL_PRIORITY, RunLane
 
 
 class Repository(Protocol):
@@ -22,8 +25,11 @@ class Repository(Protocol):
     def events(self, run_id: UUID) -> Sequence[RunEventRow]: ...
     def retention(self, cutoff: datetime) -> Sequence[RunRow]: ...
     def run(self, run_id: UUID, *, lock: bool = False) -> RunRow | None: ...
-    def runs(self, status: RunStatus | None = None) -> Sequence[RunRow]: ...
-    def next_run(self) -> RunRow | None: ...
+    def runs(
+        self, status: RunStatus | None = None, lane: RunLane | None = None
+    ) -> Sequence[RunRow]: ...
+    def next_run(self, lane: RunLane | None = None) -> RunRow | None: ...
+    def schedule_policy(self, run: RunRow) -> Payload | None: ...
     def attempts(self, run_id: UUID, node_id: str | None = None) -> Sequence[AttemptRow]: ...
     def interrupted_attempts(self) -> Sequence[AttemptRow]: ...
     def add_attempt(self, attempt: AttemptRow) -> None: ...
@@ -117,21 +123,50 @@ class PostgresRepository:
         statement = select(RunRow).where(RunRow.id == run_id)
         return self.session.scalar(statement.with_for_update() if lock else statement)
 
-    def runs(self, status: RunStatus | None = None) -> Sequence[RunRow]:
-        statement = select(RunRow).order_by(RunRow.created_at.desc(), RunRow.id)
+    @staticmethod
+    def _prioritized(statement: Select[RunRow], lane: RunLane | None) -> Select[RunRow]:
+        priority = func.coalesce(cast(OccurrenceRow.policy["priority"].astext, Integer), 20)
+        statement = statement.outerjoin(
+            OccurrenceRow,
+            and_(
+                OccurrenceRow.id == RunRow.correlation_id,
+                OccurrenceRow.run_id == RunRow.id,
+            ),
+        )
+        if lane is not None:
+            statement = statement.where(
+                priority >= CRITICAL_PRIORITY
+                if lane == "critical"
+                else priority < CRITICAL_PRIORITY
+            )
+        return statement.order_by(priority.desc())
+
+    def runs(
+        self, status: RunStatus | None = None, lane: RunLane | None = None
+    ) -> Sequence[RunRow]:
+        statement = select(RunRow)
+        if lane is not None:
+            statement = self._prioritized(statement, lane)
+        statement = statement.order_by(RunRow.created_at.desc(), RunRow.id)
         if status is not None:
             statement = statement.where(RunRow.status == status)
         else:
             statement = statement.limit(100)
         return self.session.scalars(statement).all()
 
-    def next_run(self) -> RunRow | None:
+    def next_run(self, lane: RunLane | None = None) -> RunRow | None:
         return self.session.scalar(
-            select(RunRow)
-            .where(RunRow.status == RunStatus.QUEUED)
+            self._prioritized(select(RunRow).where(RunRow.status == RunStatus.QUEUED), lane)
             .order_by(RunRow.created_at, RunRow.id)
             .limit(1)
-            .with_for_update(skip_locked=True)
+            .with_for_update(of=RunRow, skip_locked=True)
+        )
+
+    def schedule_policy(self, run: RunRow) -> Payload | None:
+        return self.session.scalar(
+            select(OccurrenceRow.policy).where(
+                OccurrenceRow.id == run.correlation_id, OccurrenceRow.run_id == run.id
+            )
         )
 
     def attempts(self, run_id: UUID, node_id: str | None = None) -> Sequence[AttemptRow]:

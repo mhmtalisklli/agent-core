@@ -5,7 +5,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import Engine, text
@@ -512,7 +512,7 @@ class CommunicationEngine:
                 waiting = status == RunStatus.WAITING
                 priority = (
                     NotificationPriority.HIGH
-                    if waiting or status == RunStatus.FAILED
+                    if waiting or status in (RunStatus.FAILED, RunStatus.CANCELLED)
                     else NotificationPriority.NORMAL
                 )
                 identity = repo.identity(conversation.id)
@@ -589,10 +589,10 @@ class CommunicationEngine:
                         suppressed=suppressed,
                     )
             platform = repo.platform_notifications(self.account_id) if self.master.scheduler else ()
-            for platform_event, run, conversation in platform:
+            for platform_event, event_run, conversation in platform:
                 details, priority = self.master.platform_notification(
                     platform_event.kind,
-                    run.id,
+                    event_run.id if event_run else None,
                     platform_event.data.get("severity") == "critical",
                     platform_event.data,
                 )
@@ -603,8 +603,8 @@ class CommunicationEngine:
                     or priority < repo.preference(conversation.operator_id)
                 )
                 football = (
-                    self.master.football_messages(run.workflow_id, run.output)
-                    if platform_event.kind == "report_completed"
+                    self.master.football_messages(event_run.workflow_id, event_run.output)
+                    if event_run and platform_event.kind == "report_completed"
                     else []
                 )
                 for index, page in enumerate(football or [details]):
@@ -614,15 +614,17 @@ class CommunicationEngine:
                         NotificationIntent(
                             event_key=key if index == 0 else f"{key}:{index}",
                             conversation_id=conversation.id,
-                            correlation_id=run.correlation_id,
+                            correlation_id=event_run.correlation_id
+                            if event_run
+                            else uuid5(NAMESPACE_URL, key),
                             priority=priority,
-                            run_id=run.id,
+                            run_id=event_run.id if event_run else None,
                             content=MessageContent(
                                 text=page,
                                 artifacts=()
-                                if suppressed or football
+                                if suppressed or football or not event_run
                                 else self.master.platform_attachment(
-                                    platform_event.kind, run.id, conversation.operator_id
+                                    platform_event.kind, event_run.id, conversation.operator_id
                                 ),
                             ),
                             required_capability=Capability.RUNS,

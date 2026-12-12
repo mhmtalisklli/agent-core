@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from time import monotonic
 from typing import TypedDict
 
 from langchain_core.runnables import RunnableConfig, RunnableLambda
@@ -31,6 +32,7 @@ class WorkflowEngine:
     def _graph(
         self,
         run: WorkflowRun,
+        deadline: float | None,
     ) -> CompiledStateGraph[GraphState, None, GraphState, GraphState]:
         workflow = run.workflow_definition
         if workflow is None or (workflow.id, workflow.version) != (
@@ -59,7 +61,11 @@ class WorkflowEngine:
                     payload = mapped_input(node, run.input, state.get("output", {}))
                 except ValueError:
                     raise ExecutionFailed("input_mapping_invalid") from None
-                result = self.executor.execute(run, node.id, definition, payload)
+                result = (
+                    self.executor.execute(run, node.id, definition, payload)
+                    if deadline is None
+                    else self.executor.execute(run, node.id, definition, payload, deadline)
+                )
                 return {"output": result.output, "done": node.terminal}
 
             return invoke
@@ -96,8 +102,11 @@ class WorkflowEngine:
                 builder.add_edge(node.id, node.next or END)
         return builder.compile(checkpointer=self.saver)
 
-    def execute(self, run: WorkflowRun) -> tuple[RunStatus, Payload | None]:
-        graph = self._graph(run)
+    def execute(
+        self, run: WorkflowRun, seconds: int | None = None
+    ) -> tuple[RunStatus, Payload | None]:
+        deadline = monotonic() + seconds if seconds is not None else None
+        graph = self._graph(run, deadline)
         config: RunnableConfig = {"configurable": {"thread_id": str(run.id)}}
         snapshot = graph.get_state(config)
         if snapshot.interrupts:

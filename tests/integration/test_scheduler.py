@@ -162,3 +162,124 @@ def test_report_fingerprint_notifies_only_on_change(service):
             .order_by(PlatformEventRow.created_at)
         ).all()
         assert [row.data["fingerprint"] for row in reports] == ["one", "two"]
+
+
+def test_sleep_during_research_preserves_verification_and_checkpoint(settings, service):
+    from langgraph.checkpoint.postgres import PostgresSaver
+
+    from agentcore.contracts import RunStatus
+    from agentcore.persistence.models import RunRow
+    from agentcore.services.execution import AgentExecutor
+    from agentcore.workflows.graph import WorkflowEngine
+
+    owner = uuid4()
+    plan = schedule().model_copy(update={"priority": 40, "max_attempts": 2})
+    scheduler = Scheduler(service, {plan.id: plan}, lambda: owner)
+    run_id = scheduler.control(plan.id, "run", owner, uuid4())
+    run = service.claim("critical")
+    assert run and str(run.id) in run_id
+    assert run.workflow_definition
+    research = run.workflow_definition.nodes[0]
+    agent = next(
+        definition for definition in run.agent_definitions if definition.id == research.agent
+    )
+    AgentExecutor(service).execute(run, research.id, agent, run.input)
+    parked = datetime(2026, 12, 10, 5, 3, 8, tzinfo=UTC)
+    with service.sessions.begin() as db:
+        db.get(RunRow, run.id).updated_at = parked
+        item = db.get(OccurrenceRow, run.correlation_id)
+        item.deadline = parked + timedelta(seconds=30)
+    after_resume = parked + timedelta(seconds=997)
+    scheduler.tick(after_resume)
+    assert service.get(run.id).cancel_requested_at is None
+    assert service.defer_claim(run)
+    replacement = service.claim("critical")
+    assert replacement and replacement.id == run.id and replacement.claim_id != run.claim_id
+    with PostgresSaver.from_conn_string(settings.checkpoint_dsn) as saver:
+        status, output = WorkflowEngine(service, saver).execute(replacement, 190)
+    assert (status, output) == (RunStatus.SUCCEEDED, {"total": 3, "count": 2})
+    service.settle(replacement, status, output=output)
+    scheduler.tick(after_resume + timedelta(seconds=1))
+    attempts = service.attempts(run.id)
+    assert len(attempts) == len(run.workflow_definition.nodes)
+    assert all(a.status == "succeeded" for a in attempts)
+    with service.sessions() as db:
+        overdue = db.scalar(
+            select(PlatformEventRow).where(
+                PlatformEventRow.kind == EventKind.OVERDUE, PlatformEventRow.source == plan.id
+            )
+        )
+        assert overdue and overdue.notify and overdue.data["stage"] == "execution"
+
+
+def test_queue_sla_and_reserved_slot_do_not_cancel_claimed_work(service):
+    from agentcore.contracts import RunStatus
+    from agentcore.persistence.models import RunRow
+
+    owner = uuid4()
+    manual = {"interval_seconds": None, "manual_only": True}
+    standard = schedule().model_copy(update=manual)
+    critical = schedule().model_copy(update=manual | {"priority": 40, "max_queue_seconds": 30})
+    scheduler = Scheduler(service, {standard.id: standard, critical.id: critical}, lambda: owner)
+    scheduler.control(standard.id, "run", owner, uuid4())
+    scheduler.control(critical.id, "run", owner, uuid4())
+    now = datetime.now(UTC)
+    scheduler.tick(now + timedelta(seconds=31))
+    first = service.claim("critical")
+    assert first and first.status == RunStatus.RUNNING
+    service.reconcile("standard")
+    assert service.get(first.id).status == RunStatus.RUNNING
+    scheduler.tick(now + timedelta(seconds=500))
+    assert service.get(first.id).cancel_requested_at is None
+    scheduler.tick(now + timedelta(seconds=502))
+    with service.sessions() as db:
+        states = {
+            item.schedule_id: item.state
+            for item in db.scalars(
+                select(OccurrenceRow).where(
+                    OccurrenceRow.schedule_id.in_((standard.id, critical.id))
+                )
+            )
+        }
+        notices = set(
+            db.scalars(
+                select(PlatformEventRow.kind).where(
+                    PlatformEventRow.source.in_(states), PlatformEventRow.notify.is_(True)
+                )
+            )
+        )
+        assert states[critical.id] == "active" and states[standard.id] == "cancelled"
+        assert {EventKind.OVERDUE, EventKind.CANCELLED} <= notices
+        assert db.get(RunRow, first.id).claim_id == first.claim_id
+    service.settle(first, RunStatus.SUCCEEDED, output={"total": 3, "count": 2})
+
+
+def test_missing_business_output_runs_once_and_alerts(settings, service):
+    from agentcore.platform.scheduler import MissingOutput
+
+    owner = uuid4()
+    now = datetime.now(UTC)
+    plan = schedule().model_copy(
+        update={"priority": 40, "interval_seconds": None, "manual_only": True}
+    )
+    action = MissingOutput(plan.id, now - timedelta(hours=1), plan.input)
+    scheduler = Scheduler(service, {plan.id: plan}, lambda: owner, missing_output=lambda *_: action)
+    scheduler.tick(now)
+    claimed = service.claim("critical")
+    assert claimed
+    from agentcore.contracts import RunStatus
+
+    service.settle(claimed, RunStatus.SUCCEEDED, output={"total": 3, "count": 2})
+    scheduler.tick(now + timedelta(minutes=2))
+    with service.sessions() as db:
+        assert (
+            len(db.scalars(select(OccurrenceRow).where(OccurrenceRow.schedule_id == plan.id)).all())
+            == 1
+        )
+        notice = db.scalar(
+            select(PlatformEventRow).where(
+                PlatformEventRow.source == plan.id,
+                PlatformEventRow.kind == EventKind.MISSING_OUTPUT,
+            )
+        )
+        assert notice and notice.notify and notice.data["severity"] == "critical"

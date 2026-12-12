@@ -10,6 +10,10 @@ from pydantic import AwareDatetime, Field, TypeAdapter, model_validator
 
 from agentcore.contracts import Contract, Payload
 
+CRITICAL_PRIORITY = 30
+DEFAULT_QUEUE_SECONDS = 300
+type RunLane = Literal["standard", "critical"]
+
 
 class Schedule(Contract):
     id: str = Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")
@@ -26,6 +30,7 @@ class Schedule(Contract):
     missed: Literal["skip", "latest", "catch_up"] = "latest"
     catch_up_limit: int = Field(default=10, ge=1, le=30)
     grace_seconds: int = Field(default=60, ge=1, le=3600)
+    max_queue_seconds: int = Field(default=DEFAULT_QUEUE_SECONDS, ge=5, le=86400)
     max_duration_seconds: int = Field(default=120, ge=5, le=3600)
     max_attempts: int = Field(default=1, ge=1, le=3)
     retry_seconds: int = Field(default=60, ge=5, le=3600)
@@ -73,6 +78,8 @@ class Schedule(Contract):
 
     def fingerprint(self) -> str:
         omit = {"catch_up_limit"} if self.missed != "catch_up" else set()
+        if self.max_queue_seconds == DEFAULT_QUEUE_SECONDS:
+            omit.add("max_queue_seconds")
         if not self.resume_after_deadline:
             omit.add("resume_after_deadline")
         if not self.notify_on_success:
