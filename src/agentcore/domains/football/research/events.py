@@ -165,6 +165,7 @@ def goal_forecast(
     inputs: dict[str, tuple[str, ...]] | None = None,
     missing: dict[str, tuple[str, ...]] | None = None,
     validated_count_calibration: bool = False,
+    matrix: list[list[float]] | None = None,
 ) -> GoalForecast:
     definitions = registry.goals()
     return GoalForecast(
@@ -183,7 +184,7 @@ def goal_forecast(
         definitions=definitions,
         rates=goal_rates,
         rho=rho,
-        probabilities=project_goals(grid(*goal_rates, rho), definitions),
+        probabilities=project_goals(matrix or grid(*goal_rates, rho), definitions),
         observed_inputs=inputs or {},
         missing_inputs=missing or {},
     )

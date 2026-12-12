@@ -21,7 +21,15 @@ from agentcore.domains.football.daily.reasoning import (
 )
 from agentcore.domains.football.research.service import Research
 from agentcore.domains.football.research.store import ResearchRow, ResearchStore
+from agentcore.platform.intelligence_transfer import Evidence, Packet
+from agentcore.platform.on_demand_review import ReviewJob
+from agentcore.platform.standing_review import StandingReview
 from agentcore.providers.efficiency import digest
+from agentcore.providers.premium_budget import (
+    STANDING_EXPERIMENT,
+    BudgetRejected,
+    financial_rows,
+)
 from agentcore.providers.quota import moment
 
 KIND = "football_ai_backlog"
@@ -310,10 +318,133 @@ def states(db: Session) -> dict[str, Payload]:
     return jobs
 
 
-async def drain(research: Research, owner: UUID, correlation: UUID) -> Payload:
+METHODS = {category: question for _, category, question in FOCUS if category != "total_goals"} | {
+    "total_goals": "league and era shift, regularized interactions, and venue calibration",
+    "result": "coherent score-grid calibration, shrinkage, and category-level drift",
+    "fouls": "definition mismatches, referee effects and match-level overdispersion",
+    "red_cards": "rare counts, red-card definitions, and sampling uncertainty",
+}
+SCOPES = {name: category for name, category, _ in FOCUS}
+QUALITY_FAILURES = {
+    "invalid_output": "A free review did not meet the structured response contract.",
+    "comparison_unverified": "A free review supplied no independently verifiable comparator.",
+    "no_progress": "Free reviews repeatedly failed to supply a testable next experiment.",
+}
+
+
+def standing_job(job: Payload, result: Payload) -> ReviewJob | None:
+    scope, reason = job.get("scope"), result.get("reason")
+    if (
+        result.get("state") != "stopped"
+        or not isinstance(scope, str)
+        or not isinstance(reason, str)
+        or reason not in QUALITY_FAILURES
+        or (
+            reason == "no_progress"
+            and (type(result.get("attempt")) is not int or int(str(result["attempt"])) < 2)
+        )
+    ):
+        return None
+    category = SCOPES.get(scope, scope)
+    if category not in METHODS:
+        return None
+    # Keep this packet independent of database values, restricted datasets and conversations.
+    return ReviewJob(
+        evidence_kind="public",
+        reason=QUALITY_FAILURES[reason],
+        packet=Packet(
+            version="transfer-019-v1",
+            scope="statistics",
+            objective=f"Design one power-aware, falsifiable sequential experiment for {category}.",
+            deliverable=(
+                "Return an executable experiment specification with chronological splits, "
+                "a named active-model comparator, a proper scoring rule, an uncertainty method, "
+                "a stopping criterion, and a failure interpretation."
+            ),
+            facts=(
+                Evidence(
+                    id="method",
+                    statement=METHODS[category],
+                    source="AgentCore public methodology",
+                ),
+                Evidence(
+                    id="contract",
+                    statement="Identical as-of fixtures, sealed predictions and regulation labels.",
+                    source="AgentCore public evaluation policy",
+                ),
+                Evidence(
+                    id="gap",
+                    statement=QUALITY_FAILURES[reason],
+                    source="Generic free-review quality classification",
+                ),
+            ),
+        ),
+    )
+
+
+async def escalate(research: Research, reviewer: StandingReview, now: datetime) -> Payload:
+    with research.repository.sessions() as db:
+        latest = states(db)
+        visited = {
+            row.data["task"]
+            for row in financial_rows(db, "reservation", STANDING_EXPERIMENT)
+            if row.data["state"] != "cancelled"
+        }
+        candidates = list(
+            db.scalars(
+                select(ResearchRow)
+                .where(
+                    ResearchRow.kind == KIND,
+                    ResearchRow.created_at > now - timedelta(days=7),
+                )
+                .order_by(
+                    cast(ResearchRow.data["priority"].astext, Integer),
+                    ResearchRow.created_at,
+                    ResearchRow.key,
+                )
+            )
+        )
+        selected = next(
+            (
+                (row.key, job)
+                for row in candidates
+                if (job := standing_job(row.data, latest.get(row.key, {})))
+                and f"standing-review-{job.identity()}" not in visited
+            ),
+            None,
+        )
+    if selected is None:
+        return {}
+    key, job = selected
+    try:
+        result = await reviewer.run(job, objective_identity=job.identity())
+    except BudgetRejected as exc:
+        return {"state": exc.reason}
+    if result.get("dispatched"):
+        with research.repository.sessions.begin() as db:
+            ResearchStore.put(
+                db,
+                f"{key}:standing-review",
+                "football_standing_review",
+                {"job": key, "review": dict(result)},
+                datetime.now(UTC),
+            )
+    return result
+
+
+async def drain(
+    research: Research, owner: UUID, correlation: UUID, *, reviewer: StandingReview | None = None
+) -> Payload:
     now = datetime.now(UTC)
     if not research.router or now.astimezone(ZoneInfo("Europe/Istanbul")).hour in {7, 8}:
         return {"completed": 0, "processed": 0}
+    premium = await escalate(research, reviewer, now) if reviewer else {}
+    if premium.get("dispatched"):
+        return {
+            "completed": int(premium.get("state") == "validated"),
+            "processed": 1,
+            "premium": premium,
+        }
     processed = completed = 0
     while datetime.now(UTC) < now + timedelta(seconds=65):
         when = datetime.now(UTC)
@@ -447,4 +578,6 @@ async def drain(research: Research, owner: UUID, correlation: UUID) -> Payload:
             if states(db).get(key, {}).get("lease") == lease:
                 ResearchStore.put(db, f"{key}:settled:{number}", STATE, update, datetime.now(UTC))
         completed += int(completion)
-    return {"completed": completed, "processed": processed}
+    return {"completed": completed, "processed": processed} | (
+        {"premium": premium} if reviewer else {}
+    )

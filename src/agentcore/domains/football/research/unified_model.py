@@ -13,7 +13,6 @@ from numpy.typing import NDArray
 from pydantic import Field, model_validator
 
 from agentcore.contracts import Contract
-from agentcore.domains.football.daily.advanced import nll
 from agentcore.domains.football.research.factor_models import Fitted, Point, fit
 
 VERSION = "football-unified-joint-v2"
@@ -121,6 +120,8 @@ class JointModel(Contract):
 def count_head(
     train: Sequence[TrainingRow], validation: Sequence[TrainingRow], target: str
 ) -> CountHead | None:
+    from agentcore.domains.football.daily.advanced import nll
+
     local = [row for row in train if target in row.targets]
     selected = [row for row in validation if target in row.targets]
     if min(len(local), len(selected)) < MIN_SUPPORTED:

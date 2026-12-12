@@ -18,6 +18,7 @@ from agentcore.domains.football.research.evaluation import Evaluation, evaluate
 from agentcore.domains.football.research.features import Feature, FeatureState, replay
 from agentcore.domains.football.research.models import MODEL_VERSION, grid, outcome, rates
 from agentcore.domains.football.research.store import ResearchRow, ResearchStore
+from agentcore.platform.standing_review import StandingReview
 from agentcore.providers.router import ModelRouter
 
 
@@ -118,6 +119,7 @@ class Research:
         self.repository, self.competitions = repository, competitions
         self.store = ResearchStore(repository.sessions)
         self.router: ModelRouter | None = None
+        self.standing_review: StandingReview | None = None
         self.current_season: str | None = None
 
     def rows(self, request: Request, as_of: datetime | None = None) -> dict[str, list[Fixture]]:

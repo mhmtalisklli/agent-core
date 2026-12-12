@@ -23,21 +23,23 @@ from agentcore.domains.football.research.calendar_pressure import (
     archive_cutoff,
     calendar_digest,
     coverage,
-    open_fixture,
     values,
 )
 from agentcore.domains.football.research.context_decision import Pair, measure
 from agentcore.domains.football.research.context_model import (
     GOALS,
     HEADS,
-    OPEN_RIGHTS,
     VERSION,
     Artifact,
     Rights,
     fingerprint,
+    with_factors,
 )
+from agentcore.domains.football.research.data_rights import LICENSES, OPEN_RIGHTS, RIGHTS_VERSION
+from agentcore.domains.football.research.durable_fixtures import durable_fixture, fixture_sources
 from agentcore.domains.football.research.events import Registry
 from agentcore.domains.football.research.factor_models import Fitted, Point, fit
+from agentcore.domains.football.research.factor_registry import DiscoveredFactor
 from agentcore.domains.football.research.features import Feature, FeatureState, label
 from agentcore.domains.football.research.models import rates
 from agentcore.domains.football.research.store import ResearchRow, ResearchStore
@@ -73,7 +75,7 @@ def goal_outcome(score: tuple[int, int], half: tuple[int, int] | None) -> dict[s
 
 def open_groups(groups: Mapping[str, list[Fixture]]) -> dict[str, list[Fixture]]:
     return {
-        key: [eligible for item in fixtures if (eligible := open_fixture(item)) is not None]
+        key: [eligible for item in fixtures if (eligible := durable_fixture(item)) is not None]
         for key, fixtures in groups.items()
     }
 
@@ -125,13 +127,25 @@ def goal_offsets(feature: Feature) -> dict[str, float]:
     return dict(zip(HEADS["goals"], rates(feature), strict=True))
 
 
-def points(rows: list[Example], *, context: bool) -> dict[str, list[Point]]:
+def points(
+    rows: list[Example], *, context: bool, factors: tuple[DiscoveredFactor, ...] = ()
+) -> dict[str, list[Point]]:
     output: dict[str, list[Point]] = defaultdict(list)
     for row in rows:
         inputs = predictors(row.feature, row.pressure if context else None)
         offsets = goal_offsets(row.feature)
         for name, offset in offsets.items():
-            output[name].append(Point(row.item.competition, inputs, row.outcome[name], offset))
+            applicable = tuple(
+                factor for factor in factors if not factor.targets or name in factor.targets
+            )
+            output[name].append(
+                Point(
+                    row.item.competition,
+                    with_factors(inputs, applicable, row.item.competition),
+                    row.outcome[name],
+                    offset,
+                )
+            )
     return output
 
 
@@ -233,7 +247,7 @@ def previous_study(db: Session) -> ResearchRow | None:
     row = ResearchRow
     return db.scalar(
         select(row)
-        .where(row.kind == STUDY)
+        .where(row.kind == STUDY, row.data["family"].astext.is_(None))
         .order_by(row.created_at.desc(), row.key.desc())
         .limit(1)
     )
@@ -247,21 +261,27 @@ def learn(
     registry: Registry,
     *,
     force: bool = False,
+    eligible_groups: Mapping[str, list[Fixture]] | None = None,
 ) -> Payload:
     # Do not hold the lifecycle lock during training. A second worker skips an in-flight fit.
     if not db.scalar(text("SELECT pg_try_advisory_xact_lock(913790470)")):
         return {"state": "training_in_progress"}
     prior = previous_study(db)
-    if prior and now - prior.created_at < timedelta(days=1) and not force:
+    if (
+        prior
+        and prior.data.get("rights_version") == RIGHTS_VERSION
+        and now - prior.created_at < timedelta(days=1)
+        and not force
+    ):
         return prior.data
-    eligible = open_groups(groups)
+    eligible = eligible_groups if eligible_groups is not None else open_groups(groups)
     finished = [
         item
         for items in eligible.values()
         for item in items
         if item.status == "finished" and item.source_date + ARCHIVE_LAG <= now.date()
     ]
-    historical = [(seen, item) for seen, item in versions if open_fixture(item) is not None]
+    historical = [(seen, item) for seen, item in versions if durable_fixture(item) is not None]
     version_digests = [
         (seen.isoformat(), calendar_digest(item))
         for seen, item in historical
@@ -270,6 +290,7 @@ def learn(
     dataset = fingerprint(
         (
             VERSION,
+            RIGHTS_VERSION,
             registry.fingerprint(),
             sorted(calendar_digest(item) for item in finished),
             sorted(version_digests),
@@ -281,8 +302,11 @@ def learn(
     calendar = Calendar(finished, versions, durable_only=True)
     rows = sorted(examples(eligible, calendar, now), key=lambda row: row.cutoff)
     days = sorted({row.cutoff for row in rows})
+    source_rights = sorted(set().union(*(fixture_sources(item) for item in finished)))
     evidence: Payload = {
         "dataset": dataset,
+        "rights_version": RIGHTS_VERSION,
+        "rights_sources": list(source_rights),
         "state": "insufficient_chronological_support",
         "coverage": dict(coverage(row.pressure for row in rows)),
         "competitions": dict(Counter(row.item.competition for row in rows)),
@@ -308,8 +332,9 @@ def learn(
                 training_through=training[-1].cutoff,
                 registry=registry.fingerprint(),
                 shares=splits(training),
-                rights=(
-                    Rights(source=OPEN_RIGHTS, license="CC0-1.0", ongoing_training_and_use=True),
+                rights=tuple(
+                    Rights(source=source, license=LICENSES[source], ongoing_training_and_use=True)
+                    for source in source_rights
                 ),
             )
             holdout_model = Artifact.model_validate(shared | {"heads": trained})
@@ -346,7 +371,6 @@ def learn(
                     holdout_context=dict(coverage(row.pressure for row in test)),
                     ablation=compare(test, reference, holdout_model, registry),
                     coefficients=coefficient_ranges(rows, all_points, final),
-                    counts_status="ongoing_data_rights_and_regulation_labels_unverified",
                 )
     ResearchStore.put(db, key, STUDY, evidence, now)
     return evidence

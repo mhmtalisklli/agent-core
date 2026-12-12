@@ -22,6 +22,10 @@ MILLION = Decimal(1_000_000)
 TRANSFER_EXPERIMENT = "owner-directive-019"
 CONTINUATION_EXPERIMENT = "owner-directive-019-2"
 ON_DEMAND_EXPERIMENT = "owner-approved-conditional-review"
+STANDING_EXPERIMENT = "task-024-standing-statistical-review"
+STANDING_LIMITS = (Decimal("4"), Decimal("0.50"), Decimal("0.15"))
+STANDING_DURATION = timedelta(days=14)
+STANDING_CHANGES = ("claim", "unconfirmed", "receipt", "cancel")
 type PremiumMode = Literal["FREE_ONLY", "FREE_FIRST"]
 REDESIGN_EXPERIMENT = "owner-directive-021"
 RECONSTRUCTION_EXPERIMENT = "task-022-intelligence-reconstruction"
@@ -77,8 +81,19 @@ class Authorization(Contract):
 
     @model_validator(mode="after")
     def validate_limits(self) -> "Authorization":
-        if (self.experiment == ON_DEMAND_EXPERIMENT) != (self.approval is not None):
+        if (self.experiment in {ON_DEMAND_EXPERIMENT, STANDING_EXPERIMENT}) != (
+            self.approval is not None
+        ):
             raise ValueError("Conditional review requires its local approval fingerprint")
+        if self.experiment == STANDING_EXPERIMENT and (
+            (self.limits.total, self.limits.daily, self.limits.task) != STANDING_LIMITS
+            or self.tracks
+            or self.task_caps
+            or self.task_models
+            or len(self.provider_models) != 1
+            or any(provider != "openrouter-premium" for provider, _ in self.provider_models)
+        ):
+            raise ValueError("Invalid standing research limits")
         bounded_tasks = {
             REDESIGN_EXPERIMENT: REDESIGN_TASKS,
             RECONSTRUCTION_EXPERIMENT: RECONSTRUCTION_TASKS,
@@ -215,7 +230,64 @@ def financial_rows(
     )
     if experiment is not None:
         query = query.where(PlatformEventRow.data["experiment"].astext == experiment)
-    return list(db.scalars(query))
+    rows = list(db.scalars(query))
+    if entry != "reservation":
+        return rows
+    standing_keys = [
+        f"{row.key}:{change}"
+        for row in rows
+        if row.data.get("experiment") == STANDING_EXPERIMENT
+        for change in STANDING_CHANGES
+    ]
+    updates = (
+        {
+            row.key: row
+            for row in db.scalars(
+                select(PlatformEventRow).where(PlatformEventRow.key.in_(standing_keys))
+            )
+        }
+        if standing_keys
+        else {}
+    )
+    return [effective(row, updates) for row in rows]
+
+
+def effective(row: PlatformEventRow, updates: dict[str, PlatformEventRow]) -> PlatformEventRow:
+    if row.data.get("experiment") != STANDING_EXPERIMENT:
+        return row
+    data = dict(row.data)
+    for change in STANDING_CHANGES:
+        if (item := updates.get(f"{row.key}:{change}")) and item.kind == EventKind.PREMIUM:
+            data.update(item.data)
+    return PlatformEventRow(
+        key=row.key,
+        kind=row.kind,
+        source=row.source,
+        created_at=row.created_at,
+        notify=row.notify,
+        data=data,
+    )
+
+
+def reservation(db: Session, key: str) -> PlatformEventRow | None:
+    row = db.get(PlatformEventRow, key)
+    if row and row.data.get("experiment") == STANDING_EXPERIMENT:
+        changes = {
+            item.key: item
+            for change in STANDING_CHANGES
+            if (item := db.get(PlatformEventRow, f"{key}:{change}"))
+        }
+        return effective(row, changes)
+    return row
+
+
+def change_reservation(
+    db: Session, row: PlatformEventRow, change: str, data: Payload, now: datetime
+) -> None:
+    if row.data.get("experiment") == STANDING_EXPERIMENT:
+        record(db, f"{row.key}:{change}", EventKind.PREMIUM, row.source, now, data)
+    else:
+        row.data = row.data | data
 
 
 def cost_totals(rows: list[PlatformEventRow]) -> tuple[Decimal, Decimal]:
@@ -251,7 +323,13 @@ def kill(sessions: sessionmaker[Session], actor: str) -> None:
         )
         for row in financial_rows(db, "reservation"):
             if row.data.get("state") == "reserved":
-                row.data = row.data | {"state": "cancelled", "reason": "emergency_stop"}
+                change_reservation(
+                    db,
+                    row,
+                    "cancel",
+                    {"state": "cancelled", "reason": "emergency_stop"},
+                    datetime.now(UTC),
+                )
 
 
 def continuation_status(db: Session, now: datetime, stopped: bool) -> Payload | None:
@@ -325,6 +403,8 @@ def set_premium_mode(db: Session, mode: PremiumMode) -> bool:
 
 
 def public_status(db: Session, now: datetime) -> Payload:
+    from agentcore.platform.standing_review import status as standing_status
+
     limits = Limits()
     all_rows = financial_rows(db, "reservation")
     today = [row for row in all_rows if row.data["day"] == now.date().isoformat()]
@@ -426,6 +506,7 @@ def public_status(db: Session, now: datetime) -> Payload:
         "emergency_stop": stopped,
         "transfer": transfer,
         "continuation": continuation_status(db, now, stopped),
+        "standing_review": standing_status(db, now),
         "limits": limits.model_dump(mode="json"),
         "day_utc": now.date().isoformat(),
         "actual_usd": str(paid),
@@ -462,6 +543,25 @@ def require_conditional_grant(
         raise BudgetRejected("conditional_review_not_authorized")
 
 
+def require_standing_grant(db: Session, auth: Authorization, model: str, now: datetime) -> None:
+    if auth.experiment != STANDING_EXPERIMENT:
+        return
+    grant = db.get(PlatformEventRow, f"premium:standing-grant:{auth.approval}")
+    if (
+        premium_mode(db) != "FREE_FIRST"
+        or not grant
+        or grant.kind != EventKind.PREMIUM
+        or grant.source != "local-operator"
+        or grant.data.get("entry") != "standing_grant"
+        or grant.data.get("experiment") != STANDING_EXPERIMENT
+        or not grant.created_at <= now < auth.expires_at
+        or auth.expires_at != grant.created_at + STANDING_DURATION
+        or grant.data.get("expires_at") != auth.expires_at.isoformat()
+        or grant.data.get("model") != model
+    ):
+        raise BudgetRejected("standing_review_not_authorized")
+
+
 class PremiumLedger:
     def __init__(self, sessions: sessionmaker[Session], authorization: Authorization | None = None):
         self.sessions = sessions
@@ -488,6 +588,14 @@ class PremiumLedger:
                 if (request.provider, request.model) not in auth.provider_models:
                     raise BudgetRejected("model_not_authorized")
                 on_demand = auth.experiment == ON_DEMAND_EXPERIMENT
+                standing = auth.experiment == STANDING_EXPERIMENT
+                require_standing_grant(db, auth, request.model, now)
+                if standing and (
+                    request.agent != "football_research"
+                    or request.kind != "statistical_investigation"
+                    or not request.task.startswith("standing-review-")
+                ):
+                    raise BudgetRejected("out_of_scope")
                 require_conditional_grant(db, auth, request.task, request.model, now)
                 if equivalent_result:
                     raise BudgetRejected("reusable_result")
@@ -525,10 +633,21 @@ class PremiumLedger:
                     if row.data["state"] == "reserved" and row.created_at <= now - timedelta(
                         minutes=2
                     ):
-                        row.data = row.data | {
-                            "state": "cancelled",
-                            "reason": "expired_before_dispatch",
-                        }
+                        data: Payload = {"state": "cancelled", "reason": "expired_before_dispatch"}
+                        change_reservation(db, row, "cancel", data, now)
+                        if standing:
+                            row.data = row.data | data
+                all_rows = financial_rows(db, "reservation")
+                if any(
+                    (
+                        row.data["state"] == "dispatched"
+                        or row.data["state"] == "reserved"
+                        and (row.created_at > now - timedelta(minutes=2))
+                    )
+                    and (standing or row.data.get("experiment") == STANDING_EXPERIMENT)
+                    for row in all_rows
+                ):
+                    raise BudgetRejected("unreconciled_premium_request")
                 if any(
                     row.data["objective"] == signal
                     and row.data["state"]
@@ -542,11 +661,11 @@ class PremiumLedger:
                     raise BudgetRejected("duplicate_objective")
                 day = now.astimezone(UTC).date().isoformat()
                 task_rows = [row for row in rows if row.data["task"] == request.task]
-                if (auth.tracks or continued or on_demand) and any(
+                if (auth.tracks or continued or on_demand or standing) and any(
                     row.data["state"] != "cancelled" for row in task_rows
                 ):
                     raise BudgetRejected("work_order_already_attempted")
-                daily_rows = financial_rows(db, "reservation") if continued or on_demand else rows
+                daily_rows = all_rows if continued or on_demand else rows
                 if on_demand and any(row.data["state"] == "dispatched" for row in daily_rows):
                     raise BudgetRejected("unreconciled_premium_request")
                 by_scope = [
@@ -624,7 +743,7 @@ class PremiumLedger:
         with self.sessions.begin() as db:
             lock(db)
             auth = self.authorization
-            row = db.get(PlatformEventRow, key)
+            row = reservation(db, key)
             if db.get(PlatformEventRow, STOP):
                 raise BudgetRejected("emergency_stop")
             if not (
@@ -641,6 +760,10 @@ class PremiumLedger:
                     str(row.data["model"]),
                     now,
                 )
+            if auth.experiment == STANDING_EXPERIMENT:
+                if row.data.get("approval") != auth.approval:
+                    raise BudgetRejected("standing_review_not_authorized")
+                require_standing_grant(db, auth, str(row.data["model"]), now)
             verified_at = datetime.fromisoformat(str(row.data["pricing_verified_at"]))
             if not now - timedelta(hours=24) <= verified_at <= now:
                 raise BudgetRejected("pricing_stale")
@@ -650,7 +773,9 @@ class PremiumLedger:
                 or row.created_at <= now - timedelta(minutes=2)
             ):
                 raise BudgetRejected("invalid_reservation")
-            row.data = row.data | {"state": "dispatched", "dispatched_at": now.isoformat()}
+            change_reservation(
+                db, row, "claim", {"state": "dispatched", "dispatched_at": now.isoformat()}, now
+            )
 
     def reconcile(
         self,
@@ -674,18 +799,29 @@ class PremiumLedger:
         valid: bool = False,
     ) -> None:
         """Write under the ledger lock, optionally in the same commit as a validated result."""
-        row = db.get(PlatformEventRow, key)
+        row = reservation(db, key)
         if not row or row.data["state"] != "dispatched":
             return
+        now = datetime.now(UTC)
         if actual_usd is None or not actual_usd.is_finite() or actual_usd < 0:
-            row.data = row.data | {"receipt": "cost_unconfirmed", "usage": usage or {}}
+            data: Payload = {"receipt": "cost_unconfirmed", "usage": usage or {}}
+            if row.data.get("experiment") == STANDING_EXPERIMENT:
+                record(db, f"{row.key}:unconfirmed", EventKind.PREMIUM, row.source, now, data)
+            else:
+                row.data = row.data | data
             return
-        row.data = row.data | {
-            "actual_usd": str(actual_usd),
-            "state": "validated" if valid else "reconciled",
-            "receipt": "provider_reported",
-            "usage": usage or {},
-        }
+        change_reservation(
+            db,
+            row,
+            "receipt",
+            {
+                "actual_usd": str(actual_usd),
+                "state": "validated" if valid else "reconciled",
+                "receipt": "provider_reported",
+                "usage": usage or {},
+            },
+            now,
+        )
         if actual_usd > Decimal(str(row.data["maximum_usd"])):
             record(
                 db,

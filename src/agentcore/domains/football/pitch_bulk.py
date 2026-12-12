@@ -1100,12 +1100,14 @@ async def scheduled_bulk(
 ) -> IngestionReport:
     context.require("football:pitch-acquire")
     from agentcore.domains.football.daily.outcomes import ingest_recent_outcomes, record_settlements
+    from agentcore.domains.football.research.cup_calendar import refresh as cup_calendar
     from agentcore.domains.football.research.repair import recover_turkish_archive
 
     try:
         result = await pitch_bulk(football, maximum=220, incremental=True, operation=context.run_id)
     except ProviderFault as error:
         result = {"status": str(error)}
+    cup = await cup_calendar(football)
     repair = (
         recover_turkish_archive(football, datetime.now(UTC)) if result["status"] == "ready" else {}
     )
@@ -1119,6 +1121,7 @@ async def scheduled_bulk(
         season=football.current,
         observed=result.get("targeted", 0),
         lines=[
+            f"DFB Pokal takvimi · {cup['state']} · {cup.get('fixtures', 0)} maç",
             f"PitchAPI · {result['status']} · HTTP {result.get('requests', 0)}",
             f"Kuyruk başlangıcı: {result.get('pending_at_start', 'bilinmiyor')}",
             f"Kota: {result.get('quota', {})}",

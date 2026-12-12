@@ -130,13 +130,17 @@ def verified(
         if reason := model.check(now, registry.fingerprint()):
             return None, reason
         provenance = db.get(ResearchRow, f"context-study:{model.dataset}")
+        if provenance is None or provenance.kind != STUDY or provenance.created_at > now:
+            return None, "missing_training_provenance"
+        sources = provenance.data.get(
+            "rights_sources", [provenance.data.get("verified_ongoing_rights")]
+        )
         if (
-            provenance is None
-            or provenance.kind != STUDY
-            or provenance.created_at > now
-            or provenance.data.get("artifact") != ref.artifact
+            provenance.data.get("artifact") != ref.artifact
             or provenance.data.get("weights") != ref.weights
-            or provenance.data.get("verified_ongoing_rights") != model.rights[0].source
+            or not isinstance(sources, list)
+            or not all(isinstance(source, str) for source in sources)
+            or set(sources) != {right.source for right in model.rights}
         ):
             return None, "missing_training_provenance"
     except (ValidationError, ValueError):
@@ -271,6 +275,50 @@ def enroll(db: Session, artifact: Artifact, now: datetime, registry: Registry) -
     )
     ResearchStore.put(db, cohort.key(), COHORT, cohort.model_dump(mode="json"), now)
     return cohort
+
+
+def supersede_unusable_open_cohort(db: Session, artifact: Artifact, now: datetime) -> bool:
+    """Allow a new rights-eligible cohort without rescoring or editing old forecasts."""
+    lock(db)
+    old = pending(db, artifact.family, now)
+    if not old or old.model.artifact == artifact.key():
+        return False
+    row = db.get(ResearchRow, old.model.artifact)
+    if row is None:
+        return False
+    old_model = Artifact.model_validate(row.data)
+    if set(rule.source for rule in old_model.rights) >= set(
+        rule.source for rule in artifact.rights
+    ):
+        return False
+    count = db.scalar(
+        select(func.count())
+        .select_from(ResearchRow)
+        .where(
+            ResearchRow.kind == SHADOW,
+            ResearchRow.data["cohort"].astext == old.key(),
+            ResearchRow.data["promotion_eligible"].astext == "true",
+        )
+    )
+    if count:
+        return False
+    ResearchStore.put(
+        db,
+        f"context-review:{old.key()}",
+        DECISION,
+        {
+            "family": old.family,
+            "cohort": old.key(),
+            "evaluation": {
+                "status": "rejected",
+                "reasons": ["rights_expansion_replaced_empty_cohort"],
+                "paired": 0,
+                "eligible": 0,
+            },
+        },
+        now,
+    )
+    return True
 
 
 def finish(

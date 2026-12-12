@@ -42,6 +42,7 @@ KEYS = {
     "corners": "corners",
     "yellow_cards": "yellow_cards",
     "red_cards": "red_cards",
+    "fouls": "fouls",
     "shots": "total_shots",
     "shots_on_target": "ShotsOnTarget",
 }
@@ -349,9 +350,28 @@ async def advanced(
     from agentcore.domains.football.research.unified_lifecycle import cycle as unified_cycle
 
     if request.research_only:
+        from agentcore.platform.models import OccurrenceRow
+
         with football.repository.sessions() as db:
             owner = db.scalar(select(RunRow.owner_id).where(RunRow.id == context.run_id))
-        result = await drain(football.research, owner, context.correlation_id) if owner else {}
+            scheduled = db.scalar(
+                select(OccurrenceRow.id)
+                .where(
+                    OccurrenceRow.run_id == context.run_id,
+                    OccurrenceRow.schedule_id == "football_research_backlog",
+                )
+                .limit(1)
+            )
+        result = (
+            await drain(
+                football.research,
+                owner,
+                context.correlation_id,
+                reviewer=football.research.standing_review if scheduled else None,
+            )
+            if owner
+            else {}
+        )
         return DailyReport(
             title="Futbol araştırma sırası",
             lines=[f"Tamamlanan inceleme {result.get('completed', 0)}."],

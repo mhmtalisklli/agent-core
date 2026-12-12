@@ -13,9 +13,16 @@ from pydantic import AwareDatetime, Field, model_validator
 from agentcore.contracts import Contract
 from agentcore.domains.football.daily.math import valid
 from agentcore.domains.football.research.calendar_pressure import SCHEMA
+from agentcore.domains.football.research.data_rights import LICENSES
+from agentcore.domains.football.research.data_rights import OPEN_RIGHTS as OPEN_RIGHTS
 from agentcore.domains.football.research.events import Definition, Registry, project_goals
 from agentcore.domains.football.research.factor_models import Fitted
+from agentcore.domains.football.research.factor_registry import DiscoveredFactor
 from agentcore.domains.football.research.models import grid
+from agentcore.domains.football.research.unified_model import (
+    Fraction,
+    conversion_log_probability,
+)
 
 type Family = Literal["goals", "corners", "shots", "yellow_cards", "red_cards", "fouls"]
 FAMILIES: tuple[Family, ...] = get_args(Family.__value__)
@@ -52,7 +59,20 @@ HEADS: dict[Family, tuple[str, ...]] = {
     "fouls": ("fouls",),
 }
 VERSION: Literal["football-context-joint-v1"] = "football-context-joint-v1"
-OPEN_RIGHTS = "openfootball_cc0_v1"
+type Shift = tuple[float, float, float, float, float]
+ZERO_SHIFT: Shift = (0.0, 0.0, 0.0, 0.0, 0.0)
+
+
+class CountPrior(Contract):
+    pooled: float = Field(gt=0, le=100)
+    by_competition: dict[str, float]
+
+    def mean(self, league: str) -> float:
+        return self.by_competition.get(league, self.pooled)
+
+
+def valid_shift(shift: Shift) -> bool:
+    return all(isfinite(value) and abs(value) <= 5 for value in shift)
 
 
 def fingerprint(value: object) -> str:
@@ -71,7 +91,7 @@ class Rights(Contract):
         return (
             self.ongoing_training_and_use
             and self.expires_at is None
-            and (self.source, self.license) == (OPEN_RIGHTS, "CC0-1.0")
+            and LICENSES.get(self.source) == self.license
         )
 
 
@@ -103,11 +123,41 @@ def count_mass(rate: float) -> list[float]:
     return [*cells, max(0.0, 1 - fsum(cells))]
 
 
+def conditional_counts(
+    base: list[float],
+    rate: float,
+    share: float,
+    dispersion: float,
+    concentration: float,
+) -> list[float]:
+    from agentcore.domains.football.research.forecast_values import count_distribution
+
+    if not concentration:
+        # Binomial thinning preserves the Poisson or gamma-Poisson family.
+        return count_distribution(rate * share, dispersion)
+    output = [0.0] * len(base)
+    for trials, mass in enumerate(base):
+        if not mass:
+            continue
+        value = exp(conversion_log_probability(trials, 0, share, concentration))
+        alpha, beta = share * concentration, (1 - share) * concentration
+        for hits in range(trials + 1):
+            output[hits] += mass * value
+            if hits < trials:
+                value *= (
+                    (trials - hits) * (hits + alpha) / ((hits + 1) * (trials - hits - 1 + beta))
+                )
+    return output
+
+
 class Law(Contract):
     family: Family
     rates: tuple[float, ...]
     shares: tuple[float, ...] = ()
     rho: float = 0.0
+    shift: Shift = Field(default=ZERO_SHIFT, exclude_if=lambda x: x == ZERO_SHIFT)
+    dispersion: tuple[float, ...] = Field(default=(), exclude_if=lambda x: not x)
+    concentration: tuple[float, ...] = Field(default=(), exclude_if=lambda x: not x)
 
     @model_validator(mode="after")
     def physical(self) -> Law:
@@ -123,11 +173,53 @@ class Law(Contract):
             raise ValueError("Invalid conditional allocation")
         if not -0.2 <= self.rho <= 0.2 or (self.family != "goals" and self.rho):
             raise ValueError("Invalid joint score correction")
+        if (
+            not valid_shift(self.shift)
+            or self.family != "goals"
+            and self.shift != ZERO_SHIFT
+            or self.dispersion
+            and (
+                self.family == "goals"
+                or len(self.dispersion) != len(self.rates)
+                or any(not isfinite(value) or not 0 <= value <= 5 for value in self.dispersion)
+            )
+            or self.concentration
+            and (
+                self.family != "shots"
+                or not self.dispersion
+                or len(self.concentration) != 2
+                or any(not isfinite(value) or not 0 <= value <= 128 for value in self.concentration)
+            )
+        ):
+            raise ValueError("Invalid coherent calibration parameters")
         return self
+
+    def goal_matrix(self) -> list[list[float]]:
+        if self.family != "goals":
+            raise ValueError("Only a goals model defines a score grid")
+        matrix = grid(self.rates[0], self.rates[1], self.rho)
+        if self.shift == ZERO_SHIFT:
+            return matrix
+        win, draw, location, both, tail = self.shift
+        weighted = [
+            [
+                p
+                * exp(
+                    (win if h > a else draw if h == a else 0.0)
+                    + location * min(4.0, (h + a) / 3)
+                    + both * (h > 0 and a > 0)
+                    + tail * (h + a >= 4)
+                )
+                for a, p in enumerate(row)
+            ]
+            for h, row in enumerate(matrix)
+        ]
+        mass = fsum(map(fsum, weighted))
+        return [[value / mass for value in row] for row in weighted]
 
     def project(self, registry: Registry) -> tuple[dict[str, Definition], dict[str, list[float]]]:
         if self.family == "goals":
-            matrix = grid(self.rates[0], self.rates[1], self.rho)
+            matrix = self.goal_matrix()
             definitions = registry.goals()
             probabilities = project_goals(matrix, definitions)
             # Allocate each team's regulation score to either half. The score grid is shared
@@ -148,13 +240,35 @@ class Law(Contract):
         else:
             definitions = {}
             probabilities = {}
-            heads = dict(zip(HEADS[self.family], map(count_mass, self.rates), strict=True))
+            if self.dispersion:
+                from agentcore.domains.football.research.forecast_values import count_distribution
+
+                parents = [
+                    count_distribution(rate, spread)
+                    for rate, spread in zip(self.rates, self.dispersion, strict=True)
+                ]
+            else:
+                parents = list(map(count_mass, self.rates))
+            heads = dict(zip(HEADS[self.family], parents, strict=True))
             if self.family in {"corners", "shots"}:
                 children = list(heads.values())
                 heads[self.family] = convolution(*children)
                 if self.family == "shots":
-                    on_home = subset(children[0], self.shares[0])
-                    on_away = subset(children[1], self.shares[1])
+                    if self.dispersion:
+                        on_home, on_away = (
+                            conditional_counts(*terms)
+                            for terms in zip(
+                                children,
+                                self.rates,
+                                self.shares,
+                                self.dispersion,
+                                self.concentration or (0.0, 0.0),
+                                strict=True,
+                            )
+                        )
+                    else:
+                        on_home = subset(children[0], self.shares[0])
+                        on_away = subset(children[1], self.shares[1])
                     heads.update(
                         home_shots_on_target=on_home,
                         away_shots_on_target=on_away,
@@ -188,6 +302,20 @@ class Artifact(Contract):
     registry: str = Field(pattern=r"^[a-f0-9]{64}$")
     heads: dict[str, Fitted]
     shares: tuple[float, ...] = ()
+    recipe: Literal[
+        "context",
+        "rolling-365",
+        "result-shrinkage",
+        "coherent-calibration",
+        "unified-count",
+        "shot-volume-conversion",
+        "factor-discovery",
+    ] = Field(default="context", exclude_if=lambda x: x == "context")
+    factors: tuple[DiscoveredFactor, ...] = Field(default=(), exclude_if=lambda x: not x)
+    goal_calibration: dict[str, Shift] = Field(default_factory=dict, exclude_if=lambda x: not x)
+    count_priors: dict[str, CountPrior] = Field(default_factory=dict, exclude_if=lambda x: not x)
+    allocations: tuple[Fraction, ...] = Field(default=(), exclude_if=lambda x: not x)
+    conversion: tuple[float, ...] = Field(default=(), exclude_if=lambda x: not x)
 
     def weight_hash(self) -> str:
         return fingerprint(
@@ -195,6 +323,16 @@ class Artifact(Contract):
                 "heads": {k: v.model_dump(mode="json") for k, v in self.heads.items()},
                 "shares": self.shares,
             }
+            | self.model_dump(
+                mode="json",
+                include={
+                    "goal_calibration",
+                    "count_priors",
+                    "allocations",
+                    "conversion",
+                    "factors",
+                },
+            )
         )
 
     def key(self) -> str:
@@ -209,6 +347,36 @@ class Artifact(Contract):
             return "feature_or_event_schema_changed"
         if self.heads.keys() != set(HEADS[self.family]):
             return "missing_family_components"
+        if (
+            self.goal_calibration
+            and (
+                self.family != "goals"
+                or "" not in self.goal_calibration
+                or not all(map(valid_shift, self.goal_calibration.values()))
+            )
+            or self.count_priors
+            and (
+                self.family == "goals"
+                or self.count_priors.keys() != self.heads.keys()
+                or any(
+                    not 0 < value <= 100
+                    for prior in self.count_priors.values()
+                    for value in prior.by_competition.values()
+                )
+            )
+            or self.allocations
+            and (
+                self.family != "shots"
+                or not self.count_priors
+                or len(self.allocations) != 2
+                or any(
+                    not 0 < value < 1
+                    for part in self.allocations
+                    for value in part.competition.values()
+                )
+            )
+        ):
+            return "invalid_family_calibration"
         try:
             for name, fit in self.heads.items():
                 width = len(fit.names)
@@ -224,7 +392,15 @@ class Artifact(Contract):
                     return "invalid_coefficients"
                 fit.predict({}, "", 1.0)
             self.weight_hash()
-            Law(family=self.family, rates=(1.0,) * len(self.heads), shares=self.shares)
+            Law(
+                family=self.family,
+                rates=(1.0,) * len(self.heads),
+                shares=tuple(part.pooled for part in self.allocations) or self.shares,
+                dispersion=tuple(self.heads[k].dispersion for k in HEADS[self.family])
+                if self.count_priors
+                else (),
+                concentration=self.conversion,
+            )
         except (ArithmeticError, ValueError):
             return "corrupted_or_incoherent_artifact"
         return None
@@ -232,16 +408,28 @@ class Artifact(Contract):
     def predict(
         self, league: str, values: Mapping[str, float], offsets: Mapping[str, float]
     ) -> Law:
+        calculated = with_factors(values, self.factors, league)
         return Law(
             family=self.family,
             rates=tuple(
-                self.heads[k].predict(values, league, offsets[k]) for k in HEADS[self.family]
+                self.heads[k].predict(
+                    calculated,
+                    league,
+                    self.count_priors[k].mean(league) if self.count_priors else offsets[k],
+                )
+                for k in HEADS[self.family]
             ),
-            shares=self.shares,
+            shares=tuple(part.probability(league) for part in self.allocations) or self.shares,
+            shift=self.goal_calibration.get(league, self.goal_calibration.get("", ZERO_SHIFT)),
+            dispersion=tuple(self.heads[k].dispersion for k in HEADS[self.family])
+            if self.count_priors
+            else (),
+            concentration=self.conversion,
         )
 
     def effects(self, values: Mapping[str, float], league: str) -> dict[str, dict[str, float]]:
         # Units are changes in log intensity before final model clipping.
+        values = with_factors(values, self.factors, league)
         return {
             name: {
                 feature: float(
@@ -256,3 +444,17 @@ class Artifact(Contract):
             }
             for name, fit in self.heads.items()
         }
+
+
+def with_factors(
+    values: Mapping[str, float], factors: tuple[DiscoveredFactor, ...], league: str
+) -> Mapping[str, float]:
+    if not factors:
+        return values
+    return dict(values) | {
+        factor.column: factor.value(values[factor.left], values[factor.right])
+        for factor in factors
+        if (not factor.competitions or league in factor.competitions)
+        and factor.left in values
+        and factor.right in values
+    }

@@ -18,7 +18,7 @@ from agentcore.contracts import Contract, Payload
 from agentcore.domains.football.canonical import field_source
 from agentcore.domains.football.contracts import Fixture
 from agentcore.domains.football.daily.math import Scores, goal_threshold, score, valid
-from agentcore.domains.football.repositories import ObservationRow
+from agentcore.domains.football.repositories import ObservationRow, identity
 from agentcore.domains.football.research.calendar_pressure import (
     UEFA,
     Calendar,
@@ -42,6 +42,7 @@ from agentcore.domains.football.research.context_lifecycle import (
     latest,
     monitor,
     pending,
+    supersede_unusable_open_cohort,
     verified,
 )
 from agentcore.domains.football.research.context_model import (
@@ -57,9 +58,9 @@ from agentcore.domains.football.research.context_training import (
     goal_offsets,
     goal_outcome,
     learn,
-    open_groups,
     predictors,
 )
+from agentcore.domains.football.research.durable_fixtures import durable_groups
 from agentcore.domains.football.research.events import (
     Definition,
     GoalForecast,
@@ -100,6 +101,7 @@ class Applied(Contract):
             artifact_record=self.ref.artifact,
             status="approved",
             rho=self.law.rho,
+            matrix=self.law.goal_matrix(),
             inputs={k: tuple(v) for k, v in self.effects.items()},
         ).model_copy(update={"calibration": "context-joint-prospective"})
 
@@ -118,6 +120,7 @@ class Probe(Contract):
     available: bool
     promotion_eligible: bool = False
     law: Law | None = None
+    blocker: str | None = Field(default=None, exclude_if=lambda x: x is None)
     champion: dict[str, list[float]] = {}
     seal: str = Field(default="", exclude_if=lambda x: not x)
 
@@ -234,24 +237,41 @@ class Prepared:
         groups: Mapping[str, list[Fixture]],
         cutoff: datetime,
         registry: Registry,
+        *,
+        football: FootballService | None = None,
     ) -> None:
         self.db, self.cutoff, self.registry = db, cutoff, registry
         self.operational_groups = groups
         self.active = {key: active(db, key, cutoff) for key in FAMILIES}
         self.candidates = {key: pending(db, key, cutoff) for key in FAMILIES}
-        self.open = (
-            open_groups(groups)
-            if any(self.active.values()) or any(self.candidates.values())
-            else {}
+        self.open, pitch_versions, _ = (
+            durable_groups(db, groups, cutoff)
+            if (any(self.active.values()) or any(self.candidates.values()))
+            else ({}, [], {})
         )
-        versions = europe_versions(db, cutoff)
-        self.calendar = Calendar((item for items in groups.values() for item in items), versions)
+        self.durable_ids = {identity(item): item for batch in self.open.values() for item in batch}
+        versions = europe_versions(db, cutoff, full_calendar=football is not None)
+        items = {identity(item): item for batch in groups.values() for item in batch}
+        from agentcore.domains.football.research.player_evidence import prepare as players_at
+
+        players = players_at(football, db, items, cutoff) if football else None
+        self.calendar = Calendar(items.values(), versions, players=players)
         self.open_calendar = Calendar(
             (item for items in self.open.values() for item in items),
-            versions,
+            sorted([*versions, *pitch_versions], key=lambda row: row[0]),
             durable_only=True,
         )
         self.states: dict[tuple[str, bool], FeatureState] = {}
+
+    def fixture_blocker(self, fixture: Fixture) -> str | None:
+        item = self.durable_ids.get(identity(fixture))
+        if not item:
+            return "durable_match_mapping_missing"
+        if not item.kickoff or item.kickoff != fixture.kickoff:
+            return "durable_kickoff_missing_or_conflicting"
+        if item.status not in {"scheduled", "listed"}:
+            return "durable_schedule_status_unverified"
+        return None
 
     def data(self, fixture: Fixture, *, durable: bool) -> tuple[Feature, Pressure] | None:
         from agentcore.domains.football.daily.service import pregame_state
@@ -259,6 +279,8 @@ class Prepared:
         league = fixture.competition
         groups = self.open if durable else self.operational_groups
         if league in UEFA or league not in groups:
+            return None
+        if durable and self.fixture_blocker(fixture):
             return None
         scope = (league, durable)
         if scope not in self.states:
@@ -531,6 +553,14 @@ class Prepared:
                 comparator = project(result[0] if result else None, self.registry, family)
         except (ValueError, ArithmeticError):
             law = None
+        blocker = None
+        comparable = set(TARGETS[family]) <= comparator.keys()
+        if not promoting:
+            blocker = self.fixture_blocker(fixture) or "durable_prior_form_or_calendar_missing"
+        elif law is None:
+            blocker = "invalid_model_distribution"
+        elif not comparable:
+            blocker = "incomplete_active_comparator"
         assert match.kickoff
         Probe(
             fixture=match.fixture,
@@ -545,7 +575,8 @@ class Prepared:
             comparator=name,
             law=law,
             available=bool(comparator),
-            promotion_eligible=promoting and law is not None,
+            promotion_eligible=promoting and law is not None and comparable,
+            blocker=blocker,
             champion=comparator,
         ).record(self.db)
 
@@ -715,7 +746,37 @@ def proofs(
         )
         if (len(sources) < 2 and not learning) or not set(TARGETS[family]) <= targets.keys():
             continue
-        eligible += int(p.available)
+        if len(sources) >= 2:
+            eligible += int(p.available)
+            if learning and p.law:
+                # A verified outcome can score a new family even before it has a
+                # production comparator. This receipt is outside the admission statistic.
+                distributions = project(p.law, registry, family)
+                observed_counts = {target: targets[target] for target in TARGETS[family]}
+                result_key = fingerprint((p.key(), observed_counts))
+                ResearchStore.put(
+                    db,
+                    f"context-observation:{result_key}",
+                    "context_outcome_observation",
+                    {
+                        "artifact": p.model.artifact,
+                        "family": family,
+                        "fixture": p.fixture,
+                        "forecast": p.key(),
+                        "cohort": p.cohort,
+                        "sources": list(sorted(sources)),
+                        "admission_comparator": set(TARGETS[family]) <= p.champion.keys(),
+                        "actual": {target: value for target, value in observed_counts.items()},
+                        "scores": {
+                            target: score(
+                                [(distributions[target], value)],
+                                count=target not in {"result", "both_score"},
+                            ).model_dump(mode="json")
+                            for target, value in observed_counts.items()
+                        },
+                    },
+                    now,
+                )
         if (
             (not learning and not p.promotion_eligible)
             or not p.law
@@ -804,8 +865,21 @@ def cycle(
 ) -> Payload:
     registry = Registry.load()
     sessions = football.repository.sessions
+    from agentcore.domains.football.research.durable_counts import learn_counts
+    from agentcore.domains.football.research.durable_variants import stage_goal_variants
+
     with sessions.begin() as db:
-        reached = learn(db, groups, europe_versions(db, now), now, registry, force=force_training)
+        permitted, pitch_versions, input_receipt = durable_groups(db, groups, now)
+        versions = sorted([*europe_versions(db, now), *pitch_versions], key=lambda row: row[0])
+        reached = learn(
+            db, groups, versions, now, registry, force=force_training, eligible_groups=permitted
+        )
+        trainers = learn_counts(football, db, permitted, versions, now, registry)
+        variants: list[Payload] = []
+        if isinstance(key := reached.get("artifact"), str) and (source := db.get(ResearchRow, key)):
+            variants = stage_goal_variants(
+                db, Artifact.model_validate(source.data), permitted, versions, now, registry
+            )
     operations: dict[str, str] = {}
     with sessions.begin() as db:
         for family in FAMILIES:
@@ -886,13 +960,36 @@ def cycle(
                                 registry,
                                 run,
                             )
-        if isinstance(artifact_key := reached.get("artifact"), str) and (
-            row := db.get(ResearchRow, artifact_key)
-        ):
-            try:
-                artifact = Artifact.model_validate(row.data)
-                if candidate := enroll(db, artifact, now, registry):
-                    operations[candidate.family] = "shadow"
-            except ValueError:
-                operations["goals"] = "artifact_invalid"
-    return {"state": str(reached.get("state", "pending")), "operations": dict(operations)}
+        # Previously measured methods remain in the queue even when a new base is fitted.
+        # Each specification must pass the historical screen and then use the same independent
+        # prospective gate against the model actually deployed at forecast time.
+        queued = db.scalars(
+            select(ResearchRow)
+            .where(
+                ResearchRow.kind == "context_calendar_study",
+                ResearchRow.data["state"].astext == "ready_for_shadow",
+                ResearchRow.created_at >= now - timedelta(days=100),
+            )
+            .order_by(ResearchRow.created_at.desc(), ResearchRow.key)
+        )
+        staged = [entry.data for entry in queued]
+        for proof in [*staged, reached, *trainers]:
+            if proof.get("state") not in {"trained", "ready_for_shadow"}:
+                continue
+            if isinstance(artifact_key := proof.get("artifact"), str) and (
+                row := db.get(ResearchRow, artifact_key)
+            ):
+                try:
+                    artifact = Artifact.model_validate(row.data)
+                    if artifact.family == "goals":
+                        supersede_unusable_open_cohort(db, artifact, now)
+                    if candidate := enroll(db, artifact, now, registry):
+                        operations[candidate.family] = "shadow"
+                except ValueError:
+                    operations["artifact"] = "artifact_invalid"
+    return {
+        "state": str(reached.get("state", "pending")),
+        "operations": dict(operations),
+        "inputs": dict(input_receipt),
+        "method_candidates": len(variants) + sum(bool(item.get("recipe")) for item in trainers),
+    }

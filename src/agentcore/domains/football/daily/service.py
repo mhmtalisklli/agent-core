@@ -148,7 +148,7 @@ class DailyRun(Contract):
     revision_of: str | None = Field(default=None, exclude_if=lambda value: value is None)
     limitations: list[str] = Field(default_factory=list)
     audit: dict[str, list[str]] = Field(default_factory=dict)
-    evidence_version: Literal[1, 2, 3, 4, 5, 6, 7, 8, 9, 10] = 1
+    evidence_version: Literal[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] = 1
     preparation_required: bool = False
     event_registry: Registry | None = Field(default=None, exclude_if=lambda item: item is None)
 
@@ -911,7 +911,7 @@ class DailyResearch:
                     )
                     for match in rows
                 ]
-            pressure = Prepared(db, grouped, start, event_registry)
+            pressure = Prepared(db, grouped, start, event_registry, football=self.football)
             fixtures_by_id = {
                 identity(fixture): fixture for listed in upcoming.values() for fixture in listed
             }
@@ -959,7 +959,7 @@ class DailyResearch:
                 record_key=key,
                 revision_of=revision_of,
                 limitations=limitations,
-                evidence_version=10,
+                evidence_version=11,
                 preparation_required=require_preparation,
                 event_registry=event_registry,
             )
@@ -1060,7 +1060,13 @@ class DailyResearch:
         failures = dict(run.audit)
         if run.evidence_version >= 10 and run.event_registry:
             with self.research.repository.sessions() as db:
-                pressure = Prepared(db, groups, run.start, run.event_registry)
+                pressure = Prepared(
+                    db,
+                    groups,
+                    run.start,
+                    run.event_registry,
+                    football=self.football if run.evidence_version >= 11 else None,
+                )
                 for item in run.rows:
                     if source := evidence.get(item.fixture):
                         flags = pressure.audit(source, item, run.created_at)

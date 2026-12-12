@@ -47,6 +47,10 @@ from agentcore.settings import Settings
 def subcommands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     premium = commands.add_parser("premium").add_subparsers(dest="action", required=True)
     premium.add_parser("plan", help="Read endpoint metadata and prepare the one-time plan")
+    premium.add_parser("standing-plan", help="Prepare bounded scheduled research without inference")
+    standing = premium.add_parser("standing-approve", help="Authorize scheduled research locally")
+    standing.add_argument("plan_id")
+    premium.add_parser("standing-reconcile", help="Read outstanding scheduled research receipts")
     premium.add_parser("status", help="Read the local premium accounting state")
     policy = premium.add_parser("policy", help="Choose the local inference policy")
     policy.add_argument("mode", choices=("FREE_ONLY", "FREE_FIRST"))
@@ -158,6 +162,28 @@ def handle(
     database = database_for(settings)
     sessions = sessionmaker(database)
     try:
+        if args.action in {"standing-plan", "standing-approve", "standing-reconcile"}:
+            from agentcore.platform.standing_review import Plan as StandingPlan
+            from agentcore.platform.standing_review import StandingReview
+
+            standing_review = StandingReview(sessions, adapter)
+            path = runtime / "task024" / "standing-plan.json"
+            if args.action == "standing-plan":
+                standing_plan = asyncio.run(standing_review.prepare())
+                replace_private(path, standing_plan.model_dump_json().encode())
+                print(json.dumps(standing_plan.outline(), indent=2))
+            elif args.action == "standing-approve":
+                try:
+                    with private_open(path, os.O_RDONLY, "rb") as stream:
+                        standing_plan = StandingPlan.model_validate_json(stream.read(16001))
+                except (OSError, ValueError):
+                    raise BudgetRejected("standing_plan_unavailable") from None
+                confirm(standing_plan, args.plan_id, settings, macos_owner=True)
+                expiry = asyncio.run(standing_review.authorize(standing_plan))
+                print(f"Standing research authorization recorded. Expires {expiry.isoformat()}.")
+            else:
+                print(f"Standing receipts recovered: {asyncio.run(standing_review.reconcile())}")
+            return
         if args.action == "policy":
             with sessions.begin() as db:
                 set_premium_mode(db, args.mode)

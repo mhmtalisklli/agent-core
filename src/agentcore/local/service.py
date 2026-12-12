@@ -315,7 +315,14 @@ def serve(settings: Settings, control: Control) -> None:
     )
     football = football_for(settings, database)
     if football and settings.football_public_analysis:
+        from agentcore.platform.standing_review import StandingReview
+        from agentcore.providers.openrouter_premium import OpenRouterPremium
+
         football.research.router = router
+        football.research.standing_review = StandingReview(
+            football.repository.sessions,
+            OpenRouterPremium(control.directory / "model-keys" / "openrouter-premium"),
+        )
     runs = runs_for(settings, database, specialists, football)
     worker = Worker(settings, runs, lane="standard" if specialists else None)
     workers = [worker]

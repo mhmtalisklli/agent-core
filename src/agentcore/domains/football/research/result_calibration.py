@@ -84,8 +84,16 @@ def raw_result(match: DailyMatch) -> list[float]:
 
 
 def offset(rows: list[Example], prior: Vector, penalty: float) -> Vector:
-    base = np.log(np.maximum(1e-12, np.array([raw_result(row.match) for row in rows])))
-    target = np.bincount([row.result for row in rows], minlength=3)
+    return fit_offsets(
+        [raw_result(row.match) for row in rows], [row.result for row in rows], prior, penalty
+    )
+
+
+def fit_offsets(
+    probabilities: list[list[float]], actual: list[int], prior: Vector, penalty: float
+) -> Vector:
+    base = np.log(np.maximum(1e-12, np.array(probabilities)))
+    target = np.bincount(actual, minlength=3)
     center = np.array(prior, dtype=float)
     estimate = center.copy()
     for _ in range(25):
