@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 import httpx
-from sqlalchemy import func, literal_column, select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import distinct_on
 
 from agentcore.contracts import AgentContext, Payload
@@ -518,26 +518,42 @@ def statistics_match_count(football: "FootballService") -> int:
 def detail_metadata(
     football: "FootballService", *, measure_fields: bool = True, include_time: bool = False
 ) -> list[dict[str, Any]]:
-    keys = ("match", "field", "fixture_state", "competition", "season", "status")
-    with football.repository.sessions() as db:
-        query = select(*(ResearchRow.data[key].astext.label(key) for key in keys)).where(
-            ResearchRow.kind == "pitch_detail"
-        )
-        if include_time:
-            query = query.add_columns(ResearchRow.created_at)
-        if measure_fields:
-            query = query.add_columns(
-                literal_column("""CASE WHEN data->>'field'='shots'
-                THEN jsonb_path_exists(data,
-                    '$.data.periods[*].shots[*].expected_goals ? (@.type() == "number")')
-                ELSE false END""").label("has_xg"),
-                literal_column("""CASE WHEN data->>'field'='lineups'
-                    AND jsonb_typeof(data#>'{data,confirmed,home,starters}') = 'array'
-                    AND jsonb_typeof(data#>'{data,confirmed,away,starters}') = 'array'
-                THEN jsonb_array_length(data#>'{data,confirmed,home,starters}') = 11
-                    AND jsonb_array_length(data#>'{data,confirmed,away,starters}') = 11
-                ELSE false END""").label("confirmed_lineup"),
+    fields = [
+        "detail.match",
+        "detail.field",
+        "detail.fixture_state",
+        "detail.competition",
+        "detail.season",
+        "detail.status",
+    ]
+    if include_time:
+        fields.append("receipt.created_at")
+    if measure_fields:
+        fields.extend(
+            (
+                """CASE WHEN detail.field='shots' THEN COALESCE(jsonb_path_exists(detail.data,
+                '$.periods[*].shots[*].expected_goals ? (@.type() == "number")'), false)
+                ELSE false END AS has_xg""",
+                """CASE WHEN detail.field='lineups'
+                AND jsonb_typeof(detail.data#>'{confirmed,home,starters}') = 'array'
+                AND jsonb_typeof(detail.data#>'{confirmed,away,starters}') = 'array'
+            THEN jsonb_array_length(detail.data#>'{confirmed,home,starters}') = 11
+                AND jsonb_array_length(detail.data#>'{confirmed,away,starters}') = 11
+            ELSE false END AS confirmed_lineup""",
             )
+        )
+    # Project all metadata in one pass through the compressed provider record.
+    body = ", data jsonb" if measure_fields else ""
+    query = text(f"""
+        SELECT {", ".join(fields)}
+        FROM football.research receipt
+        CROSS JOIN LATERAL jsonb_to_record(receipt.data) AS detail(
+            match text, field text, fixture_state text, competition text, season text, status text
+            {body}
+        )
+        WHERE receipt.kind='pitch_detail'
+    """)
+    with football.repository.sessions() as db:
         return [dict(row) for row in db.execute(query).mappings()]
 
 

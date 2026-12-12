@@ -568,7 +568,13 @@ async def test_pitch_checkpoint_and_point_in_time_read(service):
     from datetime import timedelta
     from pathlib import Path
 
-    from agentcore.domains.football.pitch_bulk import collect, coverage, match_evidence, record
+    from agentcore.domains.football.pitch_bulk import (
+        collect,
+        coverage,
+        detail_metadata,
+        match_evidence,
+        record,
+    )
     from agentcore.domains.football.repositories import FootballRepository
     from agentcore.domains.football.research.inventory import inventory
     from agentcore.domains.football.services import FootballService
@@ -608,21 +614,48 @@ async def test_pitch_checkpoint_and_point_in_time_read(service):
     assert data["stats"]["available_at"]
     assert data["stats"]["phase"] == "post_match"
     with service.sessions.begin() as db:
+        base = {
+            "competition": "test",
+            "season": football.current,
+            "match": match,
+            "fixture_state": "finished",
+            "status": "observed",
+        }
         record(
             db,
             f"pitch-detail:{match}:shots",
             "pitch_detail",
-            {
-                "competition": "test",
-                "season": football.current,
-                "match": match,
+            base
+            | {
                 "field": "shots",
-                "fixture_state": "finished",
-                "status": "observed",
                 "data": {"periods": [{"shots": [{"expected_goals": 0.0}]}]},
             },
-            datetime.now(UTC),
+            now,
         )
+        record(
+            db,
+            f"pitch-detail:{match}:lineups",
+            "pitch_detail",
+            base
+            | {
+                "field": "lineups",
+                "data": {
+                    "confirmed": {
+                        "home": {"starters": list(range(11))},
+                        "away": {"starters": list(range(11))},
+                    }
+                },
+            },
+            now,
+        )
+    meta = {
+        item["field"]: item
+        for item in detail_metadata(football, include_time=True)
+        if item["match"] == match
+    }
+    assert meta["shots"]["has_xg"] is True and meta["shots"]["created_at"] == now
+    assert meta["lineups"]["confirmed_lineup"] is True and meta["lineups"]["has_xg"] is False
+    assert all("data" not in row for row in meta.values())
     scope = coverage(football, snapshots)["scopes"][f"test:{football.current}"]
     assert scope["details"]["xg"] >= 1
     report = inventory(football, {}, datetime.now(UTC))
