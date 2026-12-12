@@ -1,18 +1,30 @@
+from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from typing import Any, Literal
 
 from pydantic import Field
 from sqlalchemy import select, text
+from sqlalchemy.engine import RowMapping
+from sqlalchemy.orm import Session
 
 from agentcore.dashboard.contracts import PageQuery, Period
 from agentcore.dashboard.privacy import clean_url, safe_json
 from agentcore.dashboard.read import ReadStore, like, object_of, today, utc_range
 from agentcore.domains.football.contracts import Fixture
 from agentcore.domains.football.daily.advanced import labels
-from agentcore.domains.football.daily.evaluation import Settlement, current_evaluations
+from agentcore.domains.football.daily.evaluation import (
+    KIND,
+    RECOVERY_KIND,
+    Outcome,
+    Settlement,
+    collect_outcome,
+    current_evaluations,
+)
 from agentcore.domains.football.daily.forecast_reports import available_reports
+from agentcore.domains.football.daily.historical_recovery import MANIFEST
 from agentcore.domains.football.daily.outcomes import SettledForecast
 from agentcore.domains.football.daily.service import DailyMatch, DailyRun, audited_matches
+from agentcore.domains.football.dashboard.fixture_board import board, prediction_values
 from agentcore.domains.football.dashboard.forecasts import (
     evaluate_events,
     evaluate_result,
@@ -107,8 +119,11 @@ GRID = f"""
         ORDER BY s.fixture, s.audited DESC,
                  (jsonb_typeof(s.match->'comparison'->'challenger')='object') DESC NULLS LAST,
                  s.created_at DESC, s.key DESC
-    ), conflicts AS (SELECT DISTINCT data->>'fixture' AS fixture FROM football.research
-                     WHERE kind='outcome_conflict'),
+    ), conflicts AS (
+        SELECT data->>'fixture' AS fixture, MAX(created_at) AS created_at
+        FROM football.research WHERE kind='outcome_conflict' AND created_at <= CURRENT_TIMESTAMP
+        GROUP BY data->>'fixture'
+    ),
     cards AS (
       SELECT f.identity AS id, f.competition, f.season, f.observed_at, f.provider,
           CAST(f.payload->>'kickoff' AS timestamptz) AS kickoff,
@@ -116,10 +131,13 @@ GRID = f"""
           f.payload->'home'->>'name' AS home, f.payload->'away'->>'name' AS away,
           f.payload->>'status' AS status,
           f.payload->'result' AS result, f.payload->'statistics' AS statistics,
+          f.payload AS canonical,
           s.key AS record, s.created_at AS researched_at, s.cutoff AS cutoff,
           s.mode AS mode, s.audited AS audited, COALESCE(o.fact->>'forecast', originals.key) AS
               original_record,
           o.fact->'score' AS settled_score, o.fact->'half_time' AS settled_half,
+          CAST(o.fact->>'kickoff' AS timestamptz) AS settled_kickoff,
+          conflicts.created_at AS score_conflict,
           COALESCE(s.match->'comparison'->'challenger'->'identity'->>'version',
                CASE WHEN o.fact IS NULL AND
                    jsonb_typeof(s.match->'factor_review'->'joint_goals'->'result')='array'
@@ -176,6 +194,40 @@ MATCH_FILTER = """
       AND (CAST(:model AS text) IS NULL OR record IS NOT NULL)
       AND (CAST(:category AS text) IS NULL OR record IS NOT NULL)
       AND (:empty OR home ILIKE :term OR away ILIKE :term OR competition ILIKE :term)
+"""
+
+PAGE_ORIGINALS = f"""
+    WITH wanted AS (
+        SELECT * FROM unnest(CAST(:fixtures AS text[]), CAST(:kickoffs AS timestamptz[]))
+            AS wanted(fixture, kickoff)
+    )
+    SELECT DISTINCT ON (w.fixture) w.fixture, r.key, m.value AS match
+    FROM football.research r
+    CROSS JOIN LATERAL jsonb_array_elements(r.data->'rows') m
+    JOIN wanted w ON w.fixture=m.value->>'fixture'
+        AND w.kickoff=CAST(m.value->>'kickoff' AS timestamptz)
+    WHERE r.kind IN ('daily_football','daily_prospective_test')
+      AND r.created_at <= :now AND r.created_at < w.kickoff
+      AND CAST(r.data->>'start' AS timestamptz) < w.kickoff
+      AND m.value->>'abstention' IS NULL
+      AND jsonb_typeof(m.value->'probabilities'->'result')='array'
+      AND (
+        (EXISTS (
+            SELECT 1 FROM football.research proof
+            WHERE proof.kind='daily_audit' AND proof.data->>'record_key'=r.key
+              AND proof.created_at <= :now AND jsonb_exists(proof.data->'passed', w.fixture)
+        ) AND NOT EXISTS (
+            SELECT 1 FROM football.research proof
+            WHERE proof.kind='daily_audit' AND proof.data->>'record_key'=r.key
+              AND proof.created_at <= :now AND jsonb_exists(proof.data->'flags', w.fixture)
+        ))
+        OR EXISTS (
+            SELECT 1 FROM football.research proof
+            WHERE proof.kind='{MANIFEST}' AND proof.data->>'forecast'=r.key
+              AND proof.created_at <= :now AND jsonb_exists(proof.data->'eligible', w.fixture)
+        )
+      )
+    ORDER BY w.fixture, r.created_at, r.key
 """
 
 
@@ -261,6 +313,81 @@ def snapshot_row(run: DailyRun, match: DailyMatch, verified: bool) -> dict[str, 
     }
 
 
+def page_originals(
+    db: Session, rows: Sequence[RowMapping], now: datetime
+) -> dict[str, tuple[str, DailyMatch]]:
+    scheduled = {row["id"]: row["kickoff"] for row in rows if row["kickoff"]}
+    if not scheduled:
+        return {}
+    proofs = db.execute(
+        text(PAGE_ORIGINALS),
+        {"fixtures": list(scheduled), "kickoffs": list(scheduled.values()), "now": now},
+    ).mappings()
+    return {
+        proof["fixture"]: (proof["key"], DailyMatch.model_validate(proof["match"]))
+        for proof in proofs
+    }
+
+
+def page_outcomes(
+    db: Session, rows: Sequence[RowMapping], original_keys: dict[str, str], now: datetime
+) -> dict[str, Outcome]:
+    finished = {
+        row["id"]: row
+        for row in rows
+        if row["status"] == "finished" and row["kickoff"] and row["kickoff"] < now
+    }
+    if not finished:
+        return {}
+    settled_keys = {
+        fixture: original_keys[fixture] for fixture in finished if fixture in original_keys
+    }
+    outcomes: dict[str, Outcome] = {}
+    if settled_keys:
+        proofs = db.execute(
+            text("""
+                WITH wanted AS (
+                    SELECT * FROM unnest(CAST(:fixtures AS text[]), CAST(:forecasts AS text[]))
+                        AS wanted(fixture, forecast)
+                )
+                SELECT DISTINCT ON (w.fixture) w.fixture, r.created_at,
+                    CAST(r.data->>'kickoff' AS timestamptz) AS kickoff, r.data->'outcome' AS outcome
+                FROM football.research r JOIN wanted w
+                    ON r.data->>'fixture'=w.fixture AND r.data->>'forecast'=w.forecast
+                WHERE r.kind IN (:evaluated, :recovered) AND r.created_at <= :now
+                ORDER BY w.fixture, r.created_at DESC,
+                    COALESCE(CAST(r.data->>'revision' AS integer),0) DESC, r.key DESC
+            """),
+            {
+                "evaluated": KIND,
+                "recovered": RECOVERY_KIND,
+                "now": now,
+                "fixtures": list(settled_keys),
+                "forecasts": list(settled_keys.values()),
+            },
+        ).mappings()
+        for proof in proofs:
+            row = finished[proof["fixture"]]
+            if proof["kickoff"] != row["kickoff"]:
+                continue
+            conflict = row["score_conflict"]
+            if not conflict or proof["created_at"] > conflict:
+                outcomes[proof["fixture"]] = Outcome.model_validate(proof["outcome"])
+    for key, row in finished.items():
+        if key in outcomes:
+            continue
+        # A still-current canonical regulation result is usable even without a model record.
+        fixture = Fixture.model_validate(row["canonical"])
+        outcome = collect_outcome(fixture, row["kickoff"], now, {}, conflict=row["score_conflict"])
+        if outcome.state == "settled":
+            score = row["settled_score"]
+            if score is None or (
+                tuple(score) == outcome.score and row["settled_kickoff"] == row["kickoff"]
+            ):
+                outcomes[key] = outcome
+    return outcomes
+
+
 class Fixtures:
     def __init__(self, store: ReadStore, football: FootballService) -> None:
         self.store, self.football = store, football
@@ -295,9 +422,9 @@ class Fixtures:
                 db.execute(
                     text(f"""{GRID}
                 SELECT id, competition, season, home, away, kickoff, source_date, status,
-                    provider, observed_at, result, record, researched_at, cutoff, audited,
-                        original_record,
-                    settled_score, settled_half, model, artifact,
+                    provider, observed_at, result, canonical, record, researched_at, cutoff,
+                    audited, original_record, score_conflict,
+                    settled_score, settled_half, settled_kickoff, model, artifact,
                     stored_probabilities->'result' AS probabilities,
                     stored_probabilities->'home_goals' AS home_goals,
                     stored_probabilities->'away_goals' AS away_goals,
@@ -319,6 +446,10 @@ class Fixtures:
                 else db.scalar(text(f"{GRID} SELECT count(*) FROM cards {MATCH_FILTER}"), params)
                 if opts.offset
                 else 0
+            )
+            originals = page_originals(db, results, now)
+            outcomes = page_outcomes(
+                db, results, {fixture: original[0] for fixture, original in originals.items()}, now
             )
             unified = (
                 latest_unified(
@@ -342,6 +473,14 @@ class Fixtures:
             item["expected_home_goals"] = goal_mean(item.pop("home_goals"))
             item["expected_away_goals"] = goal_mean(item.pop("away_goals"))
             item["conclusion_text"] = safe_json(item["conclusion_text"])
+            item.pop("settled_kickoff")
+            item.pop("canonical")
+            item.pop("score_conflict")
+            item["frozen_record"], forecast = originals.get(row["id"], (None, None))
+            probabilities, counts = prediction_values(forecast)
+            item["board"] = board(probabilities, counts, outcomes.get(row["id"])).model_dump(
+                mode="json"
+            )
             actual = row["settled_score"]
             item["result_evaluation"] = (
                 evaluate_result(row["probabilities"], (actual[0], actual[1])) if actual else None
@@ -358,6 +497,7 @@ class Fixtures:
         }
 
     def research(self, fixture: str, record: str) -> Measurements:
+        now = datetime.now(UTC)
         with self.store.snapshot() as db:
             saved = db.get(ResearchRow, record)
             if saved is None or saved.kind not in {"daily_football", "daily_prospective_test"}:
@@ -376,7 +516,16 @@ class Fixtures:
             ):
                 raise NotFound("Pre-match research record not found")
             values = ResultReader(db, match, run.start, run.event_registry).read()
-            evaluation = next(iter(current_evaluations(db, fixture=fixture, forecast=record)), None)
+            evaluation = next(
+                iter(current_evaluations(db, fixture=fixture, forecast=record, as_of=now)), None
+            ) or next(
+                iter(
+                    current_evaluations(
+                        db, fixture=fixture, forecast=record, as_of=now, recovery=True
+                    )
+                ),
+                None,
+            )
             return values.model_copy(
                 update={
                     "settlement": Settlement.model_validate(evaluation.data) if evaluation else None

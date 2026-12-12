@@ -67,37 +67,6 @@ function recordedChance(value: unknown) {
   return amount !== undefined && amount > 0 && amount < 0.0005 ? '<%0,1' : percent(value, true)
 }
 
-export function FixtureForecast({ row }: { row: RecordData }) {
-  const unified = object(row.unified)
-  const experimental = Boolean(unified.researched_at)
-  const forecast = experimental ? unified : row
-  if (!row.record && !experimental) return <span className="muted-text">Tahmin kaydı yok</span>
-  const values = Array.isArray(forecast.probabilities) ? forecast.probabilities : []
-  const expected = numeric(forecast.expected_home_goals) !== undefined && numeric(forecast.expected_away_goals) !== undefined
-  const counts = object(forecast.count_preview)
-  const highlights = [
-    ['corners', 'Korner'], ['yellow_cards', 'Sarı kart'], ['red_cards', 'Kırmızı kart'],
-    ['shots', 'Şut'], ['shots_on_target', 'İsabetli şut'],
-  ]
-    .filter(([key]) => numeric(counts[key]) !== undefined)
-  return <div className="fixture-forecast">
-    {values.length === 3 && <div className="fixture-chances" aria-label="Kayıtlı maç sonucu olasılıkları">
-      {outcomes.map((name, index) => <span key={name}>{name} <b>{recordedChance(values[index])}</b></span>)}
-    </div>}
-    {(expected || numeric(forecast.both_score) !== undefined) && <div className="fixture-forecast-summary">
-      {expected && <span>Beklenen gol <b>{num(forecast.expected_home_goals, 2)} – {num(forecast.expected_away_goals, 2)}</b></span>}
-      {numeric(forecast.both_score) !== undefined && <span>Karşılıklı gol <b>{recordedChance(forecast.both_score)}</b></span>}
-    </div>}
-    {highlights.length > 0 && <div className="fixture-forecast-summary" aria-label="Beklenen sayılar">
-      {highlights.map(([key, title]) => <span key={key}>{title} <b>{num(counts[key], 2)}</b></span>)}
-    </div>}
-    {!values.length && !highlights.length && <span className="fixture-finding">{missingReason(row.abstention)}</span>}
-    <div className="fixture-model"><ModelStatus value={experimental ? 'research' : values.length ? row.model_status : highlights.length ? 'research' : 'unavailable'} />
-      <span title={dateTime(forecast.researched_at, 'precise')}>{experimental ? 'Birleşik model + StatPal' : values.length ? string(row.model) : ''}</span>
-      {values.length === 3 && Math.max(...values) < 0.5 && <span title="Üç sonuçtan hiçbiri yüzde elliye ulaşmıyor.">Maç sonucu belirsiz</span>}</div>
-  </div>
-}
-
 const groups = [
   ['result', 'Maç sonucu dağılımı'], ['goals', 'Goller ve kesin skor'],
   ['first_half', 'İlk yarı'], ['second_half', 'İkinci yarı'], ['corners', 'Kornerler'],

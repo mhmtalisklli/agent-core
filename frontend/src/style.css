@@ -203,20 +203,31 @@ th.numeric, td.numeric { text-align: right; font-variant-numeric: tabular-nums; 
 .steps { margin: 0; padding: 0 16px 12px; list-style: none; display: grid; gap: 6px; }
 .steps li { border-left: 2px solid var(--blue-bright); padding: 5px 7px; display: grid; grid-template-columns: 1fr auto; gap: 5px; align-items: center; }
 .steps small { color: var(--quiet); }
-.fixtures-grid td { vertical-align: middle; }
-.fixtures-grid td:nth-child(3) { min-width: 165px; }
-.fixtures-grid td:nth-child(4) { min-width: 305px; }
+.fixtures-grid table { min-width: 850px; }
+.fixtures-grid td { vertical-align: middle; padding-top: 7px; padding-bottom: 7px; }
+.fixtures-grid td:nth-child(3) { min-width: 201px; }
+.fixtures-grid td:nth-child(4) { min-width: 204px; }
 .fixtures-grid .row-link { white-space: normal; }
-.fixture-forecast, .fixture-check { display: grid; justify-items: start; gap: 5px; }
-.fixture-chances, .fixture-forecast-summary, .fixture-model { display: flex; gap: 4px 10px; flex-wrap: wrap; align-items: center; }
-.fixture-chances { display: grid; grid-template-columns: repeat(3, max-content); column-gap: 19px; color: var(--quiet); font-size: 11px; }
-.fixture-chances span { display: grid; gap: 2px; white-space: nowrap; }
-.fixture-chances b { color: var(--text); font-size: 13px; font-variant-numeric: tabular-nums; }
-.fixture-forecast-summary { color: var(--quiet); font-size: 11.5px; }
-.fixture-forecast-summary b { color: var(--text); }
-.fixture-finding { font-size: 11px; color: var(--quiet); white-space: normal; }
-.fixture-model { font-size: 10px; color: var(--quiet); overflow-wrap: anywhere; }
+.fixture-match, .fixture-check { display: grid; justify-items: start; gap: 4px; }
+.fixture-match .row-link { line-height: 1.3; }
+.fixture-chances { display: flex; gap: 4px; white-space: nowrap; }
+.fixture-chances span { background: var(--soft); border-radius: 4px; padding: 3px 5px; color: var(--quiet); font-size: 10px; }
+.fixture-chances span b { margin-left: 3px; color: var(--text); font-size: 11px; font-variant-numeric: tabular-nums; }
+.fixture-chances span.actual { background: var(--green-bg); color: var(--green); }
+.fixture-chances span.actual b { color: var(--green); }
+.fixture-expected, .fixture-check { color: var(--quiet); font-size: 11px; }
+.fixture-expected b, .fixture-check b { color: var(--text); font-variant-numeric: tabular-nums; }
+.fixture-categories { display: grid; gap: 2px; }
+.fixture-category { display: grid; grid-template-columns: minmax(54px, 1fr) 48px 26px 14px; min-height: 16px; gap: 6px; align-items: center; font-size: 11px; line-height: 1.2; white-space: nowrap; }
+.fixture-category > span:nth-child(2), .fixture-category > span:nth-child(3) { text-align: right; font-variant-numeric: tabular-nums; }
+.fixture-category > span:first-child { color: var(--quiet); }
+.fixture-category > span:nth-child(2) { font-weight: 650; }
+.fixture-mark { display: inline-flex; place-content: center; vertical-align: middle; color: var(--quiet); }
+.fixture-mark[data-mark='yes'] { color: var(--green); }
+.fixture-mark[data-mark='no'] { color: var(--red); }
 .fixture-score { font-size: 15px; font-variant-numeric: tabular-nums; }
+.fixture-score-block { display: grid; justify-items: end; gap: 2px; }
+.fixture-score-block small { font-size: 10px; color: var(--quiet); white-space: nowrap; }
 .match-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
 .match-title { padding: 7px 1px; min-width: 0; }
 .match-title h3 { font-size: 23px; font-weight: 670; line-height: 1.2; overflow-wrap: anywhere; }

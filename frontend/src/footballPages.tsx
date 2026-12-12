@@ -7,7 +7,8 @@ import { dateTime, num, scoreline, short } from './format'
 import { Badge } from './components'
 import { label } from './labels'
 import type { PageProps } from './corePages'
-import { FixtureForecast, FootballDisclosure, ForecastSections, HistoricalEvaluation, missingReason, modelName, ModelStatus, researchName, VerdictBadge, type ResearchMeasurements } from './footballForecasts'
+import { FootballDisclosure, ForecastSections, HistoricalEvaluation, missingReason, modelName, ModelStatus, researchName, type ResearchMeasurements } from './footballForecasts'
+import { CategoryPreview, MatchPreview, VerifiedScore, VerificationPreview } from './fixtureBoard'
 
 const football = '/football'
 const href = (page: string, detail: unknown) => `#${page}?detail=${encodeURIComponent(string(detail, ''))}`
@@ -15,7 +16,6 @@ const rowId = (row: RecordData, index: number) => string(row.id ?? row.key, Stri
 const options = (value: string[]): [string, string][] => value.map(key => [key, label(key)])
 const optionsFrom = (value: unknown): [string, string][] => Object.entries(object(value)).map(([key, name]) => [key, string(name)])
 const modelOptions = (models: RecordData[]) => models.map(row => [string(row.key), `${label(row.version)} · ${short(row.key, 23)}`] as [string, string])
-const dataCoverage: Record<string, string> = { complete: 'Tam veri', partial: 'Kısmi veri', missing: 'Eksik veri' }
 
 function EvaluationStatus({ value }: { value: unknown }) {
   if (value === 'settled') return <Badge value="settled">Sonuç doğrulandı</Badge>
@@ -142,14 +142,15 @@ export function FootballPage({ detail, close, forecast }: PageProps & { forecast
     { key: 'kickoff', title: 'Başlama · TSİ', sortable: true, cell: row => <><b>{row.kickoff ? dateTime(row.kickoff, 'time') : 'Saat eksik'}</b>
       <small className="cell-sub">{dateTime(row.kickoff ?? row.source_date, 'date')}</small></> },
     { key: 'competition', title: 'Organizasyon', sortable: true, cell: row => <>{label(row.competition)}<small className="cell-sub">{string(row.season)}</small></> },
-    { key: 'home', title: 'Maç', sortable: true, cell: row => <LinkRow href={href('football', row.id)}>{string(row.home)} – {string(row.away)}</LinkRow> },
-    { key: 'research', title: 'Kayıtlı model tahmini', sortable: true, cell: row => <FixtureForecast row={row} /> },
-    { key: 'result', title: 'Gerçekleşen skor', numeric: true, cell: row => <><b className="fixture-score">{scoreline(row.settled_score ?? object(row.result).regulation ?? row.result)}</b>
-      {(row.settled_half ?? object(row.result).half_time) ? <small className="cell-sub">İlk yarı {scoreline(row.settled_half ?? object(row.result).half_time)}</small> : null}</> },
-    { key: 'evaluation', title: 'Sonuç doğrulama', sortable: true, cell: row => <div className="fixture-check"><EvaluationStatus value={row.evaluation} />
-        {row.result_evaluation ? <VerdictBadge value={object(row.result_evaluation).correct} /> : null}</div> },
-    { key: 'status', title: 'Maç durumu', sortable: true, cell: row => <div className="fixture-check"><Badge value={row.status} />
-      <small className="muted-text">{dataCoverage[string(row.completeness)] ?? 'Veri bilinmiyor'}</small></div> },
+    { key: 'home', title: 'Maç · MS 1/X/2', sortable: true, cell: row => <MatchPreview board={object(row.board)}>
+      <LinkRow href={href('football', row.id) + (row.frozen_record ? `&forecast=${encodeURIComponent(string(row.frozen_record))}` : '')}>
+        {string(row.home)} – {string(row.away)}
+      </LinkRow>
+    </MatchPreview> },
+    { key: 'research', title: 'Kategori · Tahmin / Gerçek', sortable: true, cell: row => <CategoryPreview board={object(row.board)} /> },
+    { key: 'result', title: 'Skor', numeric: true, cell: row => <VerifiedScore board={object(row.board)} /> },
+    { key: 'evaluation', title: 'Sonuç doğrulama', sortable: true, cell: row => <VerificationPreview board={object(row.board)} status={row.status} evaluation={row.evaluation} /> },
+    { key: 'status', title: 'Maç durumu', sortable: true, cell: row => <Badge value={row.status} /> },
   ]
   return <><PageTitle title="Futbol" detail="Maç takvimi, kayıtlı model tahminleri ve gerçekleşen sonuçlar" actions={<Live asOf={remote.asOf} stale={Boolean(remote.error)} refresh={remote.refresh} />} />
     <Tabs active={period} change={setPeriod} name="Maç dönemi" items={[[ 'today', 'Bugünün maçları'], ['yesterday', 'Dünün maçları'], ['all', 'Tarihsel maçlar']]} />

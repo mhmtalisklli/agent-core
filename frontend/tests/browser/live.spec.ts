@@ -82,8 +82,10 @@ test('a failed refresh leaves the last measurement visible and marks it stale', 
 })
 
 test('football shows saved probabilities, category evidence and the original result evaluation', async ({ page, request }) => {
-  type FixtureRow = { id: string; home: string; away: string; probabilities?: number[]; both_score?: number;
-    result_evaluation?: { correct: boolean }; settled_score?: [number, number] }
+  type FixtureRow = { id: string; home: string; away: string; frozen_record?: string; board: {
+    result_probabilities?: number[]; result_correct?: boolean; score?: [number, number];
+    categories: { key: string; actual: number | null; mark: string | null }[];
+  } }
   const headers = { 'X-AgentCore-Client': 'dashboard' }
   const football = '/api/control/football/fixtures'
   const fixtures = async (view: string): Promise<FixtureRow[]> => {
@@ -91,17 +93,22 @@ test('football shows saved probabilities, category evidence and the original res
     expect(response.ok()).toBeTruthy()
     return (await response.json()).items
   }
-  const recent = (await fixtures('today')).find(row => row.probabilities?.length === 3)
-  const settled = (await fixtures('yesterday')).find(row => row.result_evaluation && row.settled_score)
+  const recent = (await fixtures('today')).find(row => row.board.result_probabilities?.length === 3)
+  const settled = (await fixtures('yesterday')).find(row => typeof row.board.result_correct === 'boolean' && row.board.score)
   test.skip(!recent || !settled, 'The operational database has no saved current and settled previous day fixture pair')
   const match = (row: FixtureRow) => `${row.home} – ${row.away}`
   const percent = new Intl.NumberFormat('tr-TR', { maximumFractionDigits: 1 })
   await page.goto('/#football')
   const todayMatch = page.getByRole('row').filter({ hasText: match(recent!) })
-  const result = todayMatch.getByLabel('Kayıtlı maç sonucu olasılıkları')
-  for (const probability of recent!.probabilities!) await expect(result).toContainText(`%${percent.format(probability * 100)}`)
-  if (recent!.both_score !== null && recent!.both_score !== undefined) await expect(todayMatch).toContainText('Karşılıklı gol')
+  const result = todayMatch.getByLabel('Maç öncesi sonuç olasılıkları')
+  for (const probability of recent!.board.result_probabilities!) await expect(result).toContainText(`%${percent.format(probability * 100)}`)
+  const categoryLabels = ['KG Var', '2,5 Üst', '3,5 Üst', 'Korner', 'Sarı Kart']
+  await expect(todayMatch.locator('.fixture-category > span:first-child')).toHaveText(categoryLabels)
+  if (!recent!.board.score) await expect(todayMatch.locator('.fixture-mark')).toHaveCount(0)
   await expect(todayMatch).not.toContainText('Güvenilir bir sonuç seçmek için kanıt yetersiz')
+  await expect(todayMatch.getByRole('link', { name: match(recent!) })).toHaveAttribute(
+    'href', new RegExp(`forecast=${encodeURIComponent(recent!.frozen_record!)}$`),
+  )
   await todayMatch.getByRole('link', { name: match(recent!) }).click()
   const detail = page.getByRole('dialog')
   await expect(detail).toContainText('Tahminde kullanılan son veri zamanı')
@@ -135,8 +142,14 @@ test('football shows saved probabilities, category evidence and the original res
   await page.getByRole('button', { name: 'Ayrıntıyı kapat' }).click()
   await page.getByRole('tab', { name: 'Dünün maçları' }).click()
   const yesterdayMatch = page.getByRole('row').filter({ hasText: match(settled!) })
-  await expect(yesterdayMatch).toContainText(settled!.settled_score!.join('–'))
-  await expect(yesterdayMatch.getByText(settled!.result_evaluation!.correct ? 'Doğru' : 'Yanlış', { exact: true })).toBeVisible()
+  await expect(yesterdayMatch).toContainText(settled!.board.score!.join('–'))
+  await expect(yesterdayMatch.getByText(settled!.board.result_correct ? 'Doğru' : 'Yanlış', { exact: true })).toBeVisible()
+  await expect(yesterdayMatch.locator('.fixture-category > span:first-child')).toHaveText(categoryLabels)
+  await expect(yesterdayMatch.locator('.fixture-chances .actual')).toHaveCount(1)
+  for (const row of settled!.board.categories) {
+    const category = yesterdayMatch.locator(`[data-category="${row.key}"]`)
+    await expect(category.locator('.fixture-mark')).toHaveAttribute('data-mark', row.mark ?? 'unavailable')
+  }
   await yesterdayMatch.getByRole('link', { name: match(settled!) }).click()
   await expect(detail.getByRole('heading', { name: 'İlk model tahmini ve gerçekleşen sonuç' })).toBeVisible()
   await expect(detail.getByRole('columnheader', { name: /Log kaybı/ })).toBeVisible()

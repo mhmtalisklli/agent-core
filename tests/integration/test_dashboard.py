@@ -11,6 +11,7 @@ from agentcore.communication.models import OperatorRow
 from agentcore.contracts import StartRun
 from agentcore.dashboard.read import ReadStore, reader
 from agentcore.domains.football.contracts import Fixture, MatchResult, SourceObservation, Team
+from agentcore.domains.football.daily.evaluation import KIND, Outcome, Settlement
 from agentcore.domains.football.daily.math import categories
 from agentcore.domains.football.daily.outcomes import SettledForecast
 from agentcore.domains.football.daily.service import DailyMatch, DailyRun
@@ -393,6 +394,25 @@ def test_dashboard_preserves_the_settled_forecast_and_exposes_its_distributions(
         ResearchStore.put(
             db, f"outcome:{tag}", "daily_outcome", settlement.model_dump(mode="json"), now
         )
+        reviewed = Settlement(
+            fixture=key,
+            competition="eng_pl",
+            forecast=original,
+            forecast_at=timestamp,
+            cutoff=timestamp - timedelta(minutes=5),
+            kickoff=kickoff,
+            outcome=Outcome(
+                score=(1, 2),
+                first_half=(0, 1),
+                counts={"corners": 11},
+                state="settled",
+                statistics_at=now,
+            ),
+            evaluations=[],
+        )
+        ResearchStore.put(
+            db, f"dashboard-verified:{tag}", KIND, reviewed.model_dump(mode="json"), now
+        )
 
     engine = reader(settings)
     app = app_for(settings, service, None, lambda: {}, ReadStore(engine), Path("frontend/dist"))
@@ -413,6 +433,23 @@ def test_dashboard_preserves_the_settled_forecast_and_exposes_its_distributions(
             assert row["expected_home_goals"] > row["expected_away_goals"]
             assert 0 < row["both_score"] < 1
             assert row["result_evaluation"]["correct"] is False
+            board = row["board"]
+            assert row["frozen_record"] == original
+            assert "canonical" not in row and "score_conflict" not in row
+            assert board["result_probabilities"] == row["probabilities"]
+            assert board["score"] == [1, 2] and board["half_time"] == [0, 1]
+            assert board["actual_result"] == 2 and board["result_correct"] is False
+            assert [
+                (item["key"], item["actual"], item["mark"]) for item in board["categories"]
+            ] == [
+                ("both_score", 1, "yes"),
+                ("over_2_5", 3, "yes"),
+                ("over_3_5", 3, "no"),
+                ("corners", 11, None),
+                ("yellow_cards", None, None),
+            ]
+            assert (board["positive_realized"], board["positive_eligible"]) == (2, 3)
+            assert board["count_eligible"] == 0
             assert client.get(endpoint, params=filters | {"model": "later"}).json()["total"] == 0
             detail = client.get(f"{endpoint}/{key}").raise_for_status().json()
             assert detail["original"]["record"] == detail["display_record"] == original

@@ -40,3 +40,9 @@ settlement links the shadow to the independently reconciled outcome of the origi
 The two conversion candidates use the existing restricted unified study, versioned training
 signature and expiry. Their prospective results are scored separately against the joint arm.
 Both sets of candidates require fresh paired evidence and owner approval to enter production.
+
+The football fixture list reads the earliest verified pre-kickoff prediction for the current
+kickoff, including records supported by an explicit historical recovery manifest. It pairs that
+snapshot with verified regulation and halftime scores and reviewed count statistics. Positive
+event realization, expected-count exceedance and the correctness of the most likely direction
+are separate measures. Other versions, full distributions and evidence remain in the details.
