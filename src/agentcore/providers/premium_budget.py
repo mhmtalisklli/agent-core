@@ -21,6 +21,8 @@ CENT_PRECISION = Decimal("0.000001")
 MILLION = Decimal(1_000_000)
 TRANSFER_EXPERIMENT = "owner-directive-019"
 CONTINUATION_EXPERIMENT = "owner-directive-019-2"
+ON_DEMAND_EXPERIMENT = "owner-approved-conditional-review"
+type PremiumMode = Literal["FREE_ONLY", "FREE_FIRST"]
 REDESIGN_EXPERIMENT = "owner-directive-021"
 RECONSTRUCTION_EXPERIMENT = "task-022-intelligence-reconstruction"
 DEEP_TEACHER_EXPERIMENT = "task-022-1-deep-teacher-learning"
@@ -71,9 +73,12 @@ class Authorization(Contract):
     tracks: dict[Track, Decimal] = Field(default_factory=dict)
     task_caps: dict[str, Decimal] = Field(default_factory=dict)
     task_models: dict[str, tuple[str, str]] = Field(default_factory=dict)
+    approval: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
     @model_validator(mode="after")
     def validate_limits(self) -> "Authorization":
+        if (self.experiment == ON_DEMAND_EXPERIMENT) != (self.approval is not None):
+            raise ValueError("Conditional review requires its local approval fingerprint")
         bounded_tasks = {
             REDESIGN_EXPERIMENT: REDESIGN_TASKS,
             RECONSTRUCTION_EXPERIMENT: RECONSTRUCTION_TASKS,
@@ -291,6 +296,34 @@ def continuation_status(db: Session, now: datetime, stopped: bool) -> Payload | 
     }
 
 
+def premium_mode(db: Session) -> PremiumMode:
+    mode = db.scalar(
+        select(PlatformEventRow.data["mode"].astext)
+        .where(
+            PlatformEventRow.kind == EventKind.PREMIUM,
+            PlatformEventRow.data["entry"].astext == "routing_policy",
+        )
+        .order_by(PlatformEventRow.created_at.desc(), PlatformEventRow.key.desc())
+        .limit(1)
+    )
+    return "FREE_FIRST" if mode == "FREE_FIRST" else "FREE_ONLY"
+
+
+def set_premium_mode(db: Session, mode: PremiumMode) -> bool:
+    lock(db)
+    if premium_mode(db) == mode:
+        return False
+    record(
+        db,
+        f"premium:policy:{uuid4()}",
+        EventKind.PREMIUM,
+        "local-operator",
+        datetime.now(UTC),
+        {"entry": "routing_policy", "mode": mode},
+    )
+    return True
+
+
 def public_status(db: Session, now: datetime) -> Payload:
     limits = Limits()
     all_rows = financial_rows(db, "reservation")
@@ -387,7 +420,8 @@ def public_status(db: Session, now: datetime) -> Payload:
         "tracks": tracks,
     }
     return {
-        "mode": "FREE_ONLY",
+        "mode": premium_mode(db),
+        "ordinary_route": "FREE_ONLY",
         "premium_enabled": active,
         "emergency_stop": stopped,
         "transfer": transfer,
@@ -400,6 +434,32 @@ def public_status(db: Session, now: datetime) -> Payload:
         "daily_remaining_usd": str(max(Decimal(0), limits.daily - daily_paid - daily_reserved)),
         "rejected": {key: value for key, value in rejected.items()},
     }
+
+
+def require_conditional_grant(
+    db: Session,
+    auth: Authorization,
+    task: str,
+    model: str,
+    now: datetime,
+) -> None:
+    if auth.experiment != ON_DEMAND_EXPERIMENT:
+        return
+    if premium_mode(db) != "FREE_FIRST":
+        raise BudgetRejected("conditional_premium_disabled")
+    grant = db.get(PlatformEventRow, f"premium:conditional-grant:{auth.approval}")
+    if (
+        not grant
+        or grant.kind != EventKind.PREMIUM
+        or grant.data.get("entry") != "conditional_grant"
+        or grant.data.get("experiment") != auth.experiment
+        or grant.created_at > now
+        or grant.data.get("task") != task
+        or grant.data.get("model") != model
+        or grant.data.get("expires_at") != auth.expires_at.isoformat()
+        or grant.data.get("maximum_usd") != str(auth.limits.task)
+    ):
+        raise BudgetRejected("conditional_review_not_authorized")
 
 
 class PremiumLedger:
@@ -427,6 +487,8 @@ class PremiumLedger:
                     raise BudgetRejected("premium_disabled")
                 if (request.provider, request.model) not in auth.provider_models:
                     raise BudgetRejected("model_not_authorized")
+                on_demand = auth.experiment == ON_DEMAND_EXPERIMENT
+                require_conditional_grant(db, auth, request.task, request.model, now)
                 if equivalent_result:
                     raise BudgetRejected("reusable_result")
                 if (request.track is None) != (not auth.tracks):
@@ -480,11 +542,13 @@ class PremiumLedger:
                     raise BudgetRejected("duplicate_objective")
                 day = now.astimezone(UTC).date().isoformat()
                 task_rows = [row for row in rows if row.data["task"] == request.task]
-                if (auth.tracks or continued) and any(
+                if (auth.tracks or continued or on_demand) and any(
                     row.data["state"] != "cancelled" for row in task_rows
                 ):
                     raise BudgetRejected("work_order_already_attempted")
-                daily_rows = financial_rows(db, "reservation") if continued else rows
+                daily_rows = financial_rows(db, "reservation") if continued or on_demand else rows
+                if on_demand and any(row.data["state"] == "dispatched" for row in daily_rows):
+                    raise BudgetRejected("unreconciled_premium_request")
                 by_scope = [
                     (
                         "task",
@@ -496,7 +560,7 @@ class PremiumLedger:
                         auth.limits.daily,
                         [row for row in daily_rows if row.data["day"] == day],
                     ),
-                    ("total", auth.limits.total, rows),
+                    ("total", auth.limits.total, daily_rows if on_demand else rows),
                 ]
                 if request.track is not None:
                     by_scope.append(
@@ -532,6 +596,7 @@ class PremiumLedger:
                         "output_cap": request.output_cap,
                         "reasoning_cap": request.reasoning_cap,
                         "pricing_verified_at": pricing.verified_at.isoformat(),
+                        "approval": auth.approval,
                         "actual_usd": None,
                     },
                 )
@@ -566,6 +631,16 @@ class PremiumLedger:
                 row and auth and auth.expires_at > now and row.data["experiment"] == auth.experiment
             ):
                 raise BudgetRejected("premium_disabled")
+            if auth.experiment == ON_DEMAND_EXPERIMENT:
+                if row.data.get("approval") != auth.approval:
+                    raise BudgetRejected("conditional_review_not_authorized")
+                require_conditional_grant(
+                    db,
+                    auth,
+                    str(row.data["task"]),
+                    str(row.data["model"]),
+                    now,
+                )
             verified_at = datetime.fromisoformat(str(row.data["pricing_verified_at"]))
             if not now - timedelta(hours=24) <= verified_at <= now:
                 raise BudgetRejected("pricing_stale")

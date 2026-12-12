@@ -10,6 +10,7 @@ from agentcore.dashboard.read import ReadStore, like, object_of, today, utc_rang
 from agentcore.persistence.models import ModelCallRow
 from agentcore.platform.models import PlatformEventRow
 from agentcore.providers.catalog import ModelCatalog
+from agentcore.providers.premium_budget import premium_mode
 from agentcore.providers.quota import OPENROUTER_RPD, OPENROUTER_RPM, windows
 
 
@@ -209,7 +210,8 @@ class Usage:
                 )
             return {
                 "period": period.model_dump(mode="json"),
-                "policy": "FREE_ONLY",
+                "policy": premium_mode(db),
+                "ordinary_route": "FREE_ONLY",
                 "providers": rows,
                 "models": configured,
                 "history": timeline,

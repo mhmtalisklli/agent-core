@@ -214,11 +214,15 @@ test('learning and inference budget panels display persisted evidence without ac
   await expect(page.getByRole('cell', { name: /Tercih edilen/ })).toBeVisible()
   const budget = await request.get('/api/control/efficiency', { headers })
   expect(budget.ok()).toBeTruthy()
-  expect((await budget.json()).premium.premium_enabled).toBe(false)
+  const currentPolicy = (await budget.json()).premium
+  expect(currentPolicy.premium_enabled).toBe(false)
+  expect(currentPolicy.ordinary_route).toBe('FREE_ONLY')
   await page.goto('/#usage')
   await page.getByRole('tab', { name: 'Yapay zekâ verimliliği ve bütçe' }).click()
   await expect(page.getByRole('heading', { name: 'Ücretli araştırma bütçesi' })).toBeVisible()
-  await expect(page.getByText('Kapalı · Yalnız ücretsiz işlemler')).toBeVisible()
+  await expect(page.getByText(currentPolicy.mode === 'FREE_FIRST'
+    ? 'Gerekirse ayrı iş onayıyla'
+    : 'Açık onaylı plan yok', { exact: true })).toBeVisible()
   const denied = await request.post('/api/control/actions', {
     headers: { ...headers, Origin: new URL(page.url()).origin },
     data: { operation: 'stop_premium', target: 'premium', confirm: true, request_id: crypto.randomUUID() },

@@ -26,6 +26,7 @@ from agentcore.providers.efficiency import (
     task_usage,
 )
 from agentcore.providers.ollama import InvalidModelOutput
+from agentcore.providers.premium_budget import premium_mode
 from agentcore.providers.quota import (
     OPENROUTER_RPD,
     OPENROUTER_RPM,
@@ -658,7 +659,14 @@ class ModelRouter:
             ]
             return "\n".join(entries) or "Etkin model yok."
         if command == "modelstatus":
-            return f"Son inference sağlığı: {self.last_health}. Politika: FREE_ONLY."
+            with self.sessions() as db:
+                mode = premium_mode(db)
+            label = (
+                "önce ücretsiz, gerektiğinde onaylı ücretli inceleme"
+                if (mode == "FREE_FIRST")
+                else "yalnız ücretsiz rutin çıkarım"
+            )
+            return f"Son yapay zekâ bağlantısı {self.last_health}. Politika {label}."
         if command == "quota":
             now = datetime.now(UTC)
             lines = [
@@ -689,7 +697,7 @@ class ModelRouter:
                             )
                     if not latest:
                         lines.append(f"{name} · Sayısal hesap kotası API'den gözlenmedi.")
-            lines.append("Dış API harcama tavanı günlük ve aylık 0 USD.")
+            lines.append("Olağan çıkarım için günlük ve aylık dış API bütçesi 0 USD.")
             return "\n".join(lines)
         with self.sessions.begin() as session:
             rows = session.execute(

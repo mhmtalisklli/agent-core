@@ -345,7 +345,9 @@ function Efficiency({ data, refresh }: { data: RecordData; refresh: () => void }
     </Panel>}
     <Panel title="Ücretli araştırma bütçesi" subtitle="Günlük bütçe UTC gece yarısında ayrılır">
       <Facts items={[
-        ['Durum', premium.premium_enabled ? 'Etkin' : 'Kapalı · Yalnız ücretsiz işlemler'],
+        ['Politika', premium.mode === 'FREE_FIRST' ? 'Önce ücretsiz' : 'Yalnız ücretsiz rutin kullanım'],
+        ['Ücretli inceleme', premium.premium_enabled ? 'Onaylı plan açık' : premium.mode === 'FREE_FIRST'
+          ? 'Gerekirse ayrı iş onayıyla' : 'Açık onaylı plan yok'],
         ['Acil durdurma', premium.emergency_stop ? 'Etkin' : 'Beklemede'],
         ['Deney / günlük / görev sınırı', `${cash(limits.total)} / ${cash(limits.daily)} / ${cash(limits.task)}`],
         ['Gerçekleşen / ayrılan', `${cash(premium.actual_usd)} / ${cash(premium.reserved_usd)}`],
@@ -450,7 +452,7 @@ export function UsagePage({ detail, close }: PageProps) {
     { key: 'duration_ms', title: 'Gecikme', sortable: true, numeric: true, cell: row => row.duration_ms === null ? '—' : `${num(row.duration_ms)} ms` },
     { key: 'cost', title: 'Maliyet', numeric: true, cell: row => usd(row.cost_usd) },
   ]
-  return <><PageTitle title="API ve Kotalar" detail="Gerçek kullanım, sağlayıcı geçişleri ve ölçülen ücretsiz sınırlar" actions={<><Badge value="healthy">FREE_ONLY</Badge><Live asOf={ledger.asOf} stale={Boolean(ledger.error)} refresh={() => { ledger.refresh(); summary.refresh(); coverage.refresh(); efficiency.refresh() }} /></>} />
+  return <><PageTitle title="API ve Kotalar" detail="Gerçek kullanım, sağlayıcı geçişleri ve ölçülen ücretsiz sınırlar" actions={<><Badge value="healthy">{summary.data?.policy === 'FREE_FIRST' ? 'Önce ücretsiz' : 'FREE_ONLY'}</Badge><Live asOf={ledger.asOf} stale={Boolean(ledger.error)} refresh={() => { ledger.refresh(); summary.refresh(); coverage.refresh(); efficiency.refresh() }} /></>} />
     <Tabs active={view} change={setView} name="API kullanımı görünümü" items={[[ 'usage', 'Kota ve istekler'], ['efficiency', 'Yapay zekâ verimliliği ve bütçe']]} />
     {view === 'efficiency' ? <RemoteContent remote={efficiency}>{data => <Efficiency data={data} refresh={efficiency.refresh} />}</RemoteContent> : <>
     <div className="dashboard-stack"><div className="filters standalone wrap"><Select title="Sağlayıcı" all="Tümü" value={filters.values.provider} options={options(choices)} onChange={value => filters.set('provider', value)} />

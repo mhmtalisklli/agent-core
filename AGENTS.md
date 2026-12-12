@@ -45,7 +45,8 @@
 
 - Apply OWNER DIRECTIVE 019. Revisit obsolete architecture and agent instructions when reproducible
   evidence supports a change. Preserve independent evaluation and original forecasts.
-- Keep premium intelligence transfer separate from ordinary FREE_ONLY routing. Require a scoped,
-  explicitly authorized one-time plan and verified financial and privacy controls for paid work.
+- Prefer the free route for ordinary processing. Under the owner-selected FREE_FIRST policy,
+  allow a separate paid review only when a permitted free review is insufficient and the owner
+  explicitly authorizes the exact scope and quoted ceiling. Preserve financial and privacy controls.
 - Version accepted knowledge with provenance and applicability. Validate it through experiments
   and independent agent evaluation before replacing operational behavior.

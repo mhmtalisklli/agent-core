@@ -57,7 +57,7 @@ from agentcore.providers.base import ProviderError, ProviderRequest
 from agentcore.providers.catalog import ModelCatalog, ProviderRegistry
 from agentcore.providers.discovery import discover_openrouter
 from agentcore.providers.eligibility import revoke_attestation, save_attestation
-from agentcore.providers.premium_budget import BudgetRejected
+from agentcore.providers.premium_budget import BudgetRejected, premium_mode
 from agentcore.settings import Settings
 from agentcore.telegram.api import TelegramAPI, TelegramError, read_token, token_value
 from agentcore.telegram.pairing import PairingChallenge
@@ -329,14 +329,19 @@ def model_key(provider: str) -> None:
         store_profile(directory, profile, SecretStr(value))
     else:
         replace_private(directory / provider, value.encode("ascii"))
-    print("Key stored locally. Production routing remains FREE_ONLY.")
+    print("Key stored locally. Saving a key does not grant paid usage.")
 
 
 def model_status() -> None:
     settings = local_settings()
     catalog = ModelCatalog.load(settings.model_catalog)
     registry = ProviderRegistry()
-    print("Policy: FREE_ONLY; external budgets: 0 USD.")
+    engine = database_for(settings)
+    try:
+        with Session(engine) as db:
+            print(f"Policy: {premium_mode(db)}; ordinary inference budget: 0 USD.")
+    finally:
+        engine.dispose()
     for model in catalog.models:
         if not model.enabled:
             state = "disabled"
@@ -618,6 +623,8 @@ def main() -> None:
     elif command == "premium":
         # Only local premium settlement may change an existing platform event.
         owner_operation = arguments.action in {
+            "review",
+            "review-reconcile",
             "run",
             "reconcile",
             "continuation-run",

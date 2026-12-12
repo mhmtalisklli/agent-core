@@ -21,11 +21,13 @@ from sqlalchemy.orm import sessionmaker
 from agentcore.contracts import Payload
 from agentcore.local.control import private_open, replace_private
 from agentcore.local.openrouter_profiles import PREMIUM
-from agentcore.local.service import database_for
+from agentcore.local.service import database_for, scheduler_owner
 from agentcore.platform import transfer_continuation as continuation
 from agentcore.platform.events import EventKind, record
 from agentcore.platform.intelligence_transfer import Packet, Plan, Transfer, approve, prepare
 from agentcore.platform.models import PlatformEventRow
+from agentcore.platform.on_demand_review import OnDemandReview, Proposal, ReviewJob
+from agentcore.platform.specialists import model_router
 from agentcore.platform.transfer_continuation_execution import GRANT as CONTINUATION_GRANT
 from agentcore.platform.transfer_continuation_execution import Continuation
 from agentcore.platform.transfer_continuation_execution import approve as approve_continuation
@@ -36,6 +38,7 @@ from agentcore.providers.premium_budget import (
     financial_rows,
     lock,
     public_status,
+    set_premium_mode,
 )
 from agentcore.security.secret_files import same_key
 from agentcore.settings import Settings
@@ -45,6 +48,14 @@ def subcommands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -
     premium = commands.add_parser("premium").add_subparsers(dest="action", required=True)
     premium.add_parser("plan", help="Read endpoint metadata and prepare the one-time plan")
     premium.add_parser("status", help="Read the local premium accounting state")
+    policy = premium.add_parser("policy", help="Choose the local inference policy")
+    policy.add_argument("mode", choices=("FREE_ONLY", "FREE_FIRST"))
+    review = premium.add_parser("review", help="Try a free research review before any paid request")
+    review.add_argument("packet", type=Path)
+    review.add_argument("--model", required=True)
+    review.add_argument("--endpoint", required=True)
+    review.add_argument("--max-usd", required=True, type=Decimal)
+    premium.add_parser("review-reconcile", help="Read outstanding review cost receipts")
     premium.add_parser("check-key", help="Inspect premium key limits without inference")
     premium.add_parser("continuation-plan", help="Price the separate TASK-019.2 continuation")
     continuation_approval = premium.add_parser(
@@ -147,6 +158,35 @@ def handle(
     database = database_for(settings)
     sessions = sessionmaker(database)
     try:
+        if args.action == "policy":
+            with sessions.begin() as db:
+                set_premium_mode(db, args.mode)
+            print(f"Inference policy: {args.mode}. Paid requests require separate local approval.")
+            return
+        if args.action == "review":
+            if not sys.stdin.isatty() or not sys.stdout.isatty():
+                raise BudgetRejected("local_interactive_authorization_required")
+            if (owner := scheduler_owner(settings, database)) is None:
+                raise BudgetRejected("owner_identity_unavailable")
+            try:
+                with args.packet.open("rb") as stream:
+                    job = ReviewJob.model_validate_json(stream.read(24_001))
+            except (OSError, ValueError):
+                raise BudgetRejected("invalid_conditional_review_packet") from None
+            reviewer = OnDemandReview(sessions, model_router(settings, database), adapter)
+
+            def approve_review(plan: Proposal) -> None:
+                confirm(plan, plan.fingerprint(), settings, macos_owner=True)
+
+            answer = asyncio.run(
+                reviewer.run(owner, job, args.model, args.endpoint, args.max_usd, approve_review)
+            )
+            print(answer.model_dump_json(indent=2))
+            return
+        if args.action == "review-reconcile":
+            settled = asyncio.run(OnDemandReview(sessions, None, adapter).reconcile())
+            print(json.dumps({"reconciled": settled}))
+            return
         if args.action == "status":
             with sessions() as db:
                 print(json.dumps(public_status(db, datetime.now(UTC)), indent=2))
