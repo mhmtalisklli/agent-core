@@ -304,7 +304,7 @@ def serve(settings: Settings, control: Control) -> None:
     def ready() -> dict[str, bool]:
         return {
             "application_ready": not stop.is_set(),
-            "execution_ready": worker.ready.is_set(),
+            "execution_ready": all(worker.ready.is_set() for worker in workers),
             "communication_ready": not settings.telegram_enabled
             or bool(state["communication_ready"]),
             "scheduler_ready": bool(scheduler and scheduler.ready.is_set()),
@@ -317,8 +317,14 @@ def serve(settings: Settings, control: Control) -> None:
     if football and settings.football_public_analysis:
         football.research.router = router
     runs = runs_for(settings, database, specialists, football)
-    worker = Worker(settings, runs)
-    thread = Thread(target=worker.run, name="workflow-execution")
+    worker = Worker(settings, runs, lane="standard" if specialists else None)
+    workers = [worker]
+    if specialists:
+        workers.append(Worker(settings, runs, lane="critical"))
+    threads = [
+        Thread(target=execution_worker.run, name=f"workflow-execution-{execution_worker.lane}")
+        for execution_worker in workers
+    ]
     schedule_thread = None
     if specialists:
         scheduler = Scheduler(
@@ -327,6 +333,7 @@ def serve(settings: Settings, control: Control) -> None:
             partial(scheduler_owner, settings, database),
             poll_seconds=settings.scheduler_poll_seconds,
             cooldown_seconds=settings.scheduler_cooldown_seconds,
+            missing_output=football.daily_research.missing_output if football else None,
         )
         schedule_thread = Thread(target=scheduler.run, args=(stop,), name="platform-scheduler")
 
@@ -337,6 +344,11 @@ def serve(settings: Settings, control: Control) -> None:
             **ready(),
             "scheduler_tick_ms": scheduler.last_tick_ms if scheduler else None,
             "worker_heartbeat": worker.heartbeat_at.isoformat() if worker.heartbeat_at else None,
+            "critical_worker_heartbeat": (
+                workers[1].heartbeat_at.isoformat()
+                if len(workers) > 1 and workers[1].heartbeat_at
+                else None
+            ),
             "scheduler_heartbeat": scheduler.heartbeat_at.isoformat()
             if scheduler and scheduler.heartbeat_at
             else None,
@@ -346,7 +358,8 @@ def serve(settings: Settings, control: Control) -> None:
         signal.signal(signum, lambda *_: stop.set())
     try:
         with control.serve(stop, snapshot), serve_dashboard(settings, runs, scheduler, snapshot):
-            thread.start()
+            for thread in threads:
+                thread.start()
             if schedule_thread:
                 schedule_thread.start()
             try:
@@ -355,9 +368,11 @@ def serve(settings: Settings, control: Control) -> None:
                 )
             finally:
                 stop.set()
-                worker.stop.set()
+                for execution_worker in workers:
+                    execution_worker.stop.set()
                 if schedule_thread:
                     schedule_thread.join()
-                thread.join()
+                for thread in threads:
+                    thread.join()
     finally:
         database.dispose()

@@ -8,6 +8,7 @@ from sqlalchemy import func, select
 from agentcore.dashboard.read import ReadStore
 from agentcore.domains.football.daily.error_research import ANALYSIS, FINDING, TASK
 from agentcore.domains.football.daily.evaluation import Settlement, current_evaluations
+from agentcore.domains.football.daily.learning_summary import learning_summary
 from agentcore.domains.football.research.adaptive_study import PROTOCOL_REVISION, preferred_artifact
 from agentcore.domains.football.research.error_study import STUDY_REVISION
 from agentcore.domains.football.research.store import ResearchRow
@@ -72,6 +73,7 @@ def snapshot(store: ReadStore) -> dict[str, Any]:
                     "signed_error": task.get("signed_error"),
                     "hypotheses": task.get("hypotheses"),
                     "reviewed": bool(finding),
+                    "historical_recovery": bool(task.get("recovery_manifest")),
                     "significant": bool(task.get("significant_events")),
                     "experiment": experiment.get("status"),
                     "history": experiment.get("available_by_season"),
@@ -123,7 +125,19 @@ def snapshot(store: ReadStore) -> dict[str, Any]:
                     "changes": metrics.get("parameter_stability"),
                 }
             )
+        performance = db.scalar(
+            select(row.data["category_scorecards"])
+            .where(
+                row.kind == "daily_performance",
+                row.data["period"].astext == "day",
+                row.data["category_scorecards"].is_not(None),
+            )
+            .order_by(row.created_at.desc())
+            .limit(1)
+        )
         return {
+            "daily_summary": learning_summary(db, now),
+            "category_scorecards": performance or [],
             "analyses": counts.get(ANALYSIS, 0),
             "completed": completed,
             "pending": counts.get(TASK, 0) - completed,

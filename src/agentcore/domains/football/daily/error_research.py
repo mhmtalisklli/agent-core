@@ -68,6 +68,7 @@ class ErrorTask(Contract):
     relative_error: float | None = None
     significant_events: list[str] = []
     hypotheses: tuple[str, ...]
+    recovery_manifest: str | None = None
 
 
 def hypotheses(family: str) -> tuple[str, ...]:
@@ -181,6 +182,8 @@ def record_errors(
     db: Session,
     audited: list[tuple["DailyRun", "DailyMatch"]],
     now: datetime,
+    *,
+    recovery: bool = False,
 ) -> tuple[int, int]:
     if not audited:
         return 0, 0
@@ -194,7 +197,7 @@ def record_errors(
     existing = set(db.scalars(select(ResearchRow.key).where(ResearchRow.kind == ANALYSIS)))
     fitted: dict[str, ResearchModels] = {}
     records = tasks = 0
-    for row in current_evaluations(db, end=now, as_of=now):
+    for row in current_evaluations(db, end=now, as_of=now, recovery=recovery):
         forecast, fixture = row.data.get("forecast"), row.data.get("fixture")
         outcome = row.data.get("outcome")
         if not isinstance(forecast, str) or not isinstance(fixture, str):
@@ -207,7 +210,8 @@ def record_errors(
             or outcome.get("state") != "settled"
         ):
             continue
-        analysis = f"forecast-error:{row.key.removeprefix('forecast-evaluation:')}"
+        digest = row.key.rsplit(":", 1)[-1]
+        analysis = f"{'forecast-recovery-error' if recovery else 'forecast-error'}:{digest}"
         if analysis in existing:
             continue
         saved = Settlement.model_validate(row.data)
@@ -255,6 +259,7 @@ def record_errors(
                 if measurement.error is not None
                 else None,
                 hypotheses=hypotheses(category),
+                recovery_manifest=saved.recovery_manifest,
             )
             # Multiple thresholds of the same count share a historical investigation.
             identity = fingerprint([analysis, category])
@@ -285,6 +290,7 @@ def record_errors(
                 "input_review": reviews,
                 "outcome": saved.outcome.model_dump(mode="json"),
                 "interpretation": "individual_errors",
+                "recovery_manifest": saved.recovery_manifest,
             },
             now,
         )

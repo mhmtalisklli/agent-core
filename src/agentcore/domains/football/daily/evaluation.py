@@ -7,6 +7,7 @@ from json import dumps
 from math import exp, log
 from typing import TYPE_CHECKING, Literal
 
+from pydantic import Field
 from sqlalchemy import DateTime, Integer, cast, func, select
 from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.orm import Session
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
     from agentcore.domains.football.services import FootballService
 
 KIND = "forecast_evaluation"
+RECOVERY_KIND = "forecast_recovery_evaluation"
 type State = Literal["settled", "pending", "unavailable"]
 
 
@@ -85,6 +87,7 @@ class Settlement(Contract):
     kickoff: datetime | None
     outcome: Outcome
     evaluations: list[Evaluation]
+    recovery_manifest: str | None = Field(default=None, exclude_if=lambda value: value is None)
     fingerprint: str | None = None
     supersedes: str | None = None
     revision: int = 0
@@ -295,10 +298,11 @@ def current_evaluations(
     start: datetime | None = None,
     end: datetime | None = None,
     as_of: datetime | None = None,
+    recovery: bool = False,
 ) -> Iterable[ResearchRow]:
     key = ResearchRow.data["forecast"].astext
     identity = ResearchRow.data["fixture"].astext
-    query = select(ResearchRow).where(ResearchRow.kind == KIND)
+    query = select(ResearchRow).where(ResearchRow.kind == (RECOVERY_KIND if recovery else KIND))
     if fixture is not None:
         query = query.where(identity == fixture)
     if forecast is not None:
@@ -330,6 +334,8 @@ def record_evaluations(
     fixtures: dict[str, Fixture],
     conflicts: dict[str, datetime],
     now: datetime,
+    *,
+    recovery_manifest: str | None = None,
 ) -> int:
     if not audited:
         return 0
@@ -339,9 +345,10 @@ def record_evaluations(
     )
     latest = {
         (str(row.data.get("forecast")), str(row.data.get("fixture"))): row
-        for row in current_evaluations(db)
+        for row in current_evaluations(db, recovery=recovery_manifest is not None)
     }
     fallback = Registry.load()
+    prefix = "forecast-recovery-evaluation" if recovery_manifest else "forecast-evaluation"
     available_candidates = {
         item.candidate for _, match in audited for item in match.count_forecasts
     }
@@ -400,6 +407,7 @@ def record_evaluations(
             kickoff=match.kickoff,
             outcome=actual,
             evaluations=evaluations,
+            recovery_manifest=recovery_manifest,
         ).model_dump(mode="json", exclude={"revision"})
         stable = payload | {"outcome": actual.model_dump(mode="json", exclude={"statistics_at"})}
         fingerprint = sha256(
@@ -413,8 +421,8 @@ def record_evaluations(
             key = sha256(f"{parent}:{fingerprint}".encode()).hexdigest()
             ResearchStore.put(
                 db,
-                f"forecast-evaluation:{key}",
-                KIND,
+                f"{prefix}:{key}",
+                RECOVERY_KIND if recovery_manifest else KIND,
                 payload
                 | {
                     "fingerprint": fingerprint,

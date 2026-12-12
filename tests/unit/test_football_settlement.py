@@ -202,3 +202,35 @@ def test_summary_uses_first_separately_evaluated_snapshot_of_each_category():
     )
     assert "Maç sonucu 1/1 değerlendirildi." in lines
     assert any("Korner 10,00 (1 maç)" in line for line in lines)
+
+
+def test_expectation_exceedance_is_separate_from_frozen_threshold_accuracy():
+    from agentcore.domains.football.daily.evaluation_metrics import expectation_direction
+
+    actual = Outcome(score=(2, 1), counts={"yellow_cards": 4}, state="settled")
+    count = evaluate_value(
+        ForecastValue(
+            "yellow_cards",
+            Definition(family="yellow_cards", operation="count"),
+            "count",
+            "v1",
+            "data",
+            mean=3.3,
+        ),
+        actual,
+    )
+    threshold = evaluate_value(
+        ForecastValue(
+            "yellow_cards_at_least_5",
+            Definition(family="yellow_cards", operation="threshold", minimum=5),
+            "count",
+            "v1",
+            "data",
+            [0.3, 0.7],
+        ),
+        actual,
+    )
+    assert expectation_direction(count) == "above"
+    assert count.absolute_error == pytest.approx(0.7)
+    assert threshold.correct is False
+    assert expectation_direction(threshold) is None

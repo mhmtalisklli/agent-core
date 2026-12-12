@@ -142,8 +142,9 @@ cron = "45 7 * * *"
 missed = "skip"
 grace_seconds = 840
 max_duration_seconds = 150
+max_queue_seconds = 180
 notify_on_success = false
-priority = 25
+priority = 35
 max_attempts = 2
 retry_seconds = 20
 
@@ -157,6 +158,7 @@ priority = 40
 max_attempts = 2
 retry_seconds = 20
 notify_on_success = true
+max_queue_seconds = 120
 max_duration_seconds = 190
 
 [[schedules]]
@@ -170,6 +172,11 @@ workflow = "football_performance"
 cron = "20 8 * * *"
 input = { period = "day" }
 notify_on_success = true
+priority = 35
+max_queue_seconds = 180
+max_duration_seconds = 330
+max_attempts = 2
+retry_seconds = 30
 
 [[schedules]]
 id = "football_weekly_performance"

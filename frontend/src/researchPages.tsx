@@ -334,12 +334,46 @@ function Learning({ data }: { data: RecordData }) {
   const windowNames: Record<string, string> = { train: 'Eğitim', selection: 'Model seçimi',
     calibration: 'Kalibrasyon', held_out: 'Tarihsel sınama', unseen_to_parent: 'Her iki model için yeni',
     unseen_after_legacy: 'İlk kayıtta görülmemiş', wide_archive: 'Geniş arşiv' }
+  const summary = object(data.daily_summary)
+  const historical = object(summary.calibration_diagnostic)
+  const comparisons = object(historical.scores)
+  const [category, setCategory] = useState('result')
+  const cards = rows(data.category_scorecards)
+  const targets = [...new Set(cards.map(row => string(row.event)))]
+  const shown = cards.filter(row => row.event === category)
   return <div className="dashboard-stack">
     <Panel title="Gerçek tahmin hatalarından öğrenme"><Facts items={[
       ['İncelenen tahmin kaydı', num(data.analyses)],
       ['İncelemesi tamamlanan görev', num(data.completed)],
       ['İnceleme bekleyen görev', num(data.pending)],
     ]} /></Panel>
+    <Panel title="Son 24 saatte öğrenme"><Facts items={[
+      ['Değerlendirilen maç', num(summary.evaluated)],
+      ['Arşivden kurtarılan maç', num(summary.recovered)],
+      ['Ölçüm üreten tarihsel deney', num(summary.historical_measured)],
+      ['Adaptif / birleşik / kalibrasyon eğitimi',
+        `${num(summary.adaptive_training)} / ${num(summary.unified_training)} / ${num(summary.calibration_training)}`],
+      ['Kalibrasyon gölgesi', `${num(summary.shadow_settled)} / ${num(summary.shadow_issued)} sonuçlandı`],
+      ['TASK-022 öğretmen harcaması', `${string(summary.paid_task_usd, '0')} USD`],
+    ]} />
+      {Object.keys(comparisons).length > 0 && <p className="quiet">
+        Maç sonucu log loss, tarihsel {num(historical.test)} maçta
+        {' '}{num(object(object(comparisons.adaptive).result).log_loss, 4)}
+        {' → '}{num(object(object(comparisons.calibrated).result).log_loss, 4)}.
+      </p>}
+    </Panel>
+    {cards.length > 0 && <Panel title="Kayıtlı günlük kategori puanları">
+      <Select title="Kategori" value={category} options={targets.map(id => [id, researchName(id)])} onChange={setCategory} />
+      <Table rows={shown} rowKey={(row, index) => `${string(row.model)}:${index}`} columns={[
+        { key: 'model', title: 'Model', cell: row => <>{string(row.version)}<small className="cell-sub">{label(row.lane)}</small></> },
+        { key: 'count', title: 'Değerlendirilen / uygun', cell: row => `${num(object(row.current).count)} / ${num(object(row.current).eligible)}` },
+        { key: 'accuracy', title: 'Doğruluk', cell: row => percent(object(row.current).accuracy) },
+        { key: 'brier', title: 'Brier', cell: row => num(object(row.current).brier, 4) },
+        { key: 'mae', title: 'Ort. mutlak hata', cell: row => num(object(row.current).mae, 3) },
+        { key: 'bias', title: 'Yönlü sapma', cell: row => num(object(row.current).bias, 3) },
+        { key: 'exceedance', title: 'Beklentiyi aşma', cell: row => percent(object(row.current).expected_exceedance_rate) },
+      ]} />
+    </Panel>}
     <Panel title="Eğitim geçmişi ve model seçimi"><Table rows={rows(data.models)} rowKey={rowId} columns={[
       { key: 'version', title: 'Sürüm', cell: row => <>{string(row.version)}<small className="cell-sub">{dateTime(row.at)} · {short(row.id, 24)}</small></> },
       { key: 'state', title: 'Kullanım', cell: row => <>{row.state === 'preferred' ? 'Tercih edilen' : 'Deneysel aday'}<small className="cell-sub">{learningLabels[string(row.reason)] ?? 'İnceleme kaydı yok'}</small></> },
@@ -365,7 +399,7 @@ function Learning({ data }: { data: RecordData }) {
       { key: 'teams', title: 'Maç', cell: row => <LinkRow href={`${href('football', row.fixture)}&forecast=${encodeURIComponent(string(row.forecast))}`}>{Array.isArray(row.teams) ? row.teams.join(' – ') : 'Maç kaydı'}<small className="cell-sub">{dateTime(row.kickoff)}</small></LinkRow> },
       { key: 'category', title: 'İncelenen olay', cell: row => researchName(string(row.category)) },
       { key: 'measurement', title: 'Tahmin / gerçekleşen / fark', cell: row => `${num(row.expected, 2)} / ${num(row.actual)} / ${num(row.signed_error, 2)}` },
-      { key: 'status', title: 'İnceleme', cell: row => <>{row.reviewed ? (row.experiment === 'measured' ? 'Tarihsel deney ölçüldü' : 'Tarihsel etiket yetersiz') : 'Bekliyor'}{row.significant && <small className="cell-sub">Özgün tahminde belirgin sapma</small>}</> },
+      { key: 'status', title: 'İnceleme', cell: row => <>{row.reviewed ? (row.experiment === 'measured' ? 'Tarihsel deney ölçüldü' : 'Tarihsel etiket yetersiz') : 'Bekliyor'}{row.significant && <small className="cell-sub">Özgün tahminde belirgin sapma</small>}{row.historical_recovery && <small className="cell-sub">Arşivden kurtarılan değerlendirme</small>}</> },
       { key: 'hypotheses', title: 'Hipotez ve bulgular', cell: row => <details><summary>Ayrıntılar</summary>
         {(Array.isArray(row.hypotheses) ? row.hypotheses : []).map(value => <small className="cell-sub" key={string(value)}>{learningLabels[string(value)] ?? label(value)}</small>)}
         {Object.entries(object(row.history)).map(([season, count]) => <small className="cell-sub" key={season}>{season} · {num(count)} etiketli maç</small>)}

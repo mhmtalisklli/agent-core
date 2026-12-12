@@ -33,13 +33,17 @@ from agentcore.domains.football.research.unified_evidence import (
     statpal_counts,
 )
 from agentcore.domains.football.research.unified_model import (
+    CONVERSION_PROTOCOL,
+    CONVERSION_TARGETS,
     SPLITS,
     SUMS,
     VERSION,
+    Conversion,
     JointModel,
     TrainingRow,
     calibrate,
     coherence,
+    fit_conversion,
     simulate,
     train_model,
 )
@@ -171,10 +175,14 @@ class ScoreCard:
 
 
 def probabilities(
-    model: JointModel, row: TrainingRow, count: int = SAMPLE_SIZE
+    model: JointModel,
+    row: TrainingRow,
+    count: int = SAMPLE_SIZE,
+    *,
+    conversion: Conversion | None = None,
 ) -> tuple[dict[str, list[float]], int]:
     seed = int(digest([row.fixture, VERSION])[:16], 16)
-    forecast = simulate(model, row, count, seed)
+    forecast = simulate(model, row, count, seed, conversion=conversion)
     output: dict[str, list[float]] = {}
     for category, draws in forecast.items():
         histogram = np.bincount(draws, minlength={"result": 3, "both_score": 2}.get(category, 1))
@@ -205,6 +213,13 @@ def compare(
             "joint_statpal": licensed,
             "joint_statpal_without_extra_inputs": probabilities(enriched, row)[0],
         }
+        if first.conversion_samples:
+            for method in ("beta_binomial", "thinning"):
+                values, violations = probabilities(first, row, conversion=method)
+                bad.update({f"conversion_{method}": violations})
+                forecasts[f"conversion_{method}"] = {
+                    target: p for target, p in values.items() if target in CONVERSION_TARGETS
+                }
         if current:
             forecasts["adaptive_v4_saved"] = plain_forecast(original_features, first, current)
         if rolling:
@@ -388,7 +403,7 @@ def joint_study(
                 ],
             ]
         )
-        key = digest([VERSION, data_hash, trial.end_at().isoformat()])
+        key = digest([VERSION, CONVERSION_PROTOCOL, data_hash, trial.end_at().isoformat()])
         with sessions() as db:
             saved = db.get(StatPalObservationRow, key)
             if saved:
@@ -402,6 +417,7 @@ def joint_study(
         ordinary_model = calibrate(
             train_model(ordinary_arms[0], ordinary_arms[1]), ordinary_arms[2]
         )
+        ordinary_model = fit_conversion(ordinary_model, ordinary_arms[2])
         trial_model = calibrate(train_model(trial_arms[0], trial_arms[1]), trial_arms[2])
         heldout = [row for row in examples if row.fixture.source_date >= calibration_end]
         evaluation = compare(
@@ -420,6 +436,19 @@ def joint_study(
             "eligible_shared_fields": list[JsonValue](sorted(safe)),
             "observed_goals_exceed_sot": dict(illegal_goal_bound),
             "promotion": "research_only",
+            "conversion_protocol": CONVERSION_PROTOCOL,
+            "conversion_hypotheses": {
+                "beta_binomial": "premium:task-022-result:statistics",
+                "thinning": "premium:task-022-result:architecture",
+            },
+            "conversion_shapes": {
+                key: value for key, value in ordinary_model.conversion_shapes.items()
+            },
+            "conversion_calibration_samples": {
+                key: value for key, value in ordinary_model.conversion_samples.items()
+            },
+            "conversion_thinning_factor": 0.90,
+            "conversion_prospective_minimum": {"beta_binomial": 60, "thinning": 100},
             "family_selection": {k: head.family for k, head in trial_model.counts.items()},
         }
         report = evaluation | provenance

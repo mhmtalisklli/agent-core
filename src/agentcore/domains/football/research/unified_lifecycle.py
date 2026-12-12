@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import TypeAdapter
 from sqlalchemy import or_, select
+from sqlalchemy.orm import Session
 
 from agentcore.contracts import Payload
 from agentcore.domains.football.contracts import Fixture
@@ -29,7 +30,12 @@ from agentcore.domains.football.research.unified_evidence import (
     statpal_availability,
     statpal_counts,
 )
-from agentcore.domains.football.research.unified_model import VERSION, JointModel, TrainingRow
+from agentcore.domains.football.research.unified_model import (
+    CONVERSION_TARGETS,
+    VERSION,
+    JointModel,
+    TrainingRow,
+)
 from agentcore.domains.football.research.unified_study import (
     ARTIFACT,
     ScoreCard,
@@ -47,6 +53,7 @@ if TYPE_CHECKING:
 
 PROSPECT = "unified_shadow_forecast"
 SETTLEMENT = "unified_shadow_evaluation"
+CONVERSION_SETTLEMENT = "shot_conversion_evaluation"
 PAYLOAD_ADAPTER = TypeAdapter(Payload)
 
 
@@ -185,6 +192,14 @@ def capture(
             "joint_statpal": after,
             "refit_without_new_inputs": label_only,
         }
+        if plain.conversion_samples:
+            for method in ("beta_binomial", "thinning"):
+                variant, violations = probabilities(plain, baseline, 4096, conversion=method)
+                if violations:
+                    raise ValueError("Shot conversion violates numerical coherence")
+                distributions[f"conversion_{method}"] = {
+                    target: p for target, p in variant.items() if target in CONVERSION_TARGETS
+                }
         reference_targets = dict.fromkeys(before.keys() | after.keys(), 0)
         existing = TrainingRow(
             key, item.source_date, item.competition, common, reference_targets, rates(features)
@@ -250,6 +265,57 @@ def capture(
     }
 
 
+def settle_conversion(
+    db: Session, row: StatPalObservationRow, actual: Mapping[str, int], now: datetime
+) -> None:
+    forecasts = dictionary(row.payload.get("probabilities"))
+    arms = {
+        name: dictionary(forecasts.get(name))
+        for name in ("joint", "conversion_beta_binomial", "conversion_thinning")
+    }
+    if not all(arms.values()) or not row.retain_until or row.retain_until <= now:
+        return
+    measurements: dict[str, dict[str, Payload]] = {}
+    for target in CONVERSION_TARGETS & actual.keys():
+        vectors = {name: as_list(values.get(target)) for name, values in arms.items()}
+        if not all(vectors.values()):
+            continue
+        measurements[target] = {}
+        for arm, vector in vectors.items():
+            metric = ScoreCard()
+            metric.add(target, actual[target], vector)
+            measurements[target][arm] = metric.result(target)
+    if not measurements:
+        return
+    fixture = str(row.payload["fixture"])
+    cohort = digest([CONVERSION_SETTLEMENT, fixture, row.retain_until.isoformat()])
+    if (old := db.get(StatPalObservationRow, cohort)) and old.work != row.key:
+        return
+    result = PAYLOAD_ADAPTER.validate_python(
+        {
+            "fixture": fixture,
+            "forecast": row.key,
+            "artifact": row.payload["artifact"],
+            "observed": {target: actual[target] for target in measurements},
+            "measurements": measurements,
+        }
+    )
+    preserve(
+        db, cohort, row.key, CONVERSION_SETTLEMENT, row.competition, now, row.retain_until, result
+    )
+    revision = digest([cohort, result["observed"]])
+    preserve(
+        db,
+        revision,
+        cohort,
+        "shot_conversion_revision",
+        row.competition,
+        now,
+        row.retain_until,
+        result,
+    )
+
+
 def settle(
     football: "FootballService", groups: Mapping[str, list[Fixture]], trial: Trial, now: datetime
 ) -> Payload:
@@ -287,15 +353,6 @@ def settle(
                 continue
             if datetime.fromisoformat(str(row.payload["kickoff"])) != item.kickoff:
                 continue
-            cohort = digest([row.payload["forecast"], "outcome", key, trial.end_at().isoformat()])
-            if cohort in closed:
-                continue
-            original = db.get(store, cohort)
-            if original:
-                # Keep the original forecast even if the result is corrected later.
-                if original.payload.get("forecast") != row.key:
-                    continue
-            closed.add(cohort)
             score = label(item)
             assert score is not None
             actual = targets(*score)
@@ -314,6 +371,16 @@ def settle(
                 )
             if stats := pitch_counts(item, native.get(key, {}).get("stats", {})):
                 actual.update(stats.labels())
+            settle_conversion(db, row, actual, now)
+            cohort = digest([row.payload["forecast"], "outcome", key, trial.end_at().isoformat()])
+            if cohort in closed:
+                continue
+            original = db.get(store, cohort)
+            if original:
+                # Keep the original forecast even if the result is corrected later.
+                if original.payload.get("forecast") != row.key:
+                    continue
+            closed.add(cohort)
             revision = digest([cohort, sorted(actual.items())])
             if db.get(store, revision):
                 continue

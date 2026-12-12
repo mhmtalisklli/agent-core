@@ -344,6 +344,7 @@ async def advanced(
     from agentcore.domains.football.research.error_study import open_tasks, process_errors
     from agentcore.domains.football.research.factor_discovery import discover
     from agentcore.domains.football.research.factor_engine import archive_examples
+    from agentcore.domains.football.research.result_calibration import cycle as calibrate_results
     from agentcore.domains.football.research.unified_lifecycle import cycle as unified_cycle
 
     if request.research_only:
@@ -361,6 +362,7 @@ async def advanced(
             ingest_recent_outcomes(football, cutoff)
             record_settlements(football, datetime.now(UTC))
             current = datetime.now(UTC)
+            calibration = calibrate_results(football, current)
             groups = football.research.rows(Request(), current)
             archive = list(archive_examples(football, groups, current, adaptive=True))
             investigations = process_errors(football, groups, current, archive=archive)
@@ -371,7 +373,12 @@ async def advanced(
             if discoveries.get("registered"):
                 model = adaptive_study(football, groups, datetime.now(UTC), archive=archive)
             unified = unified_cycle(football, groups, current, archive=archive)
-            return model, discoveries, investigations, unified
+            return (
+                model,
+                discoveries,
+                investigations,
+                unified | {"result_calibration": calibration.get("state", "pending")},
+            )
 
         model, discoveries, investigations, unified = await to_thread(update)
         if model:
@@ -389,6 +396,11 @@ async def advanced(
                 if model
                 else "Kronolojik eğitim için doğrulanmış örnekler yetersiz.",
                 f"Birleşik deneysel öğrenme · {unified.get('state', 'pending')}.",
+                (
+                    "Maç sonucu kalibrasyon adayı gölge ölçümde."
+                    if unified.get("result_calibration") == "shadow"
+                    else "Maç sonucu kalibrasyonu için gözlem bekleniyor."
+                ),
             ],
         )
     fixtures = football.research.rows(Request(), cutoff)

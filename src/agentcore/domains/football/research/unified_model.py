@@ -17,6 +17,9 @@ from agentcore.domains.football.daily.advanced import nll
 from agentcore.domains.football.research.factor_models import Fitted, Point, fit
 
 VERSION = "football-unified-joint-v2"
+CONVERSION_PROTOCOL = "conditional-shot-conversion-v1"
+CONVERSION_TARGETS = frozenset(("home_shots_on_target", "away_shots_on_target", "shots_on_target"))
+type Conversion = Literal["beta_binomial", "thinning"]
 SIDES = ("home", "away")
 PRIMITIVES = (
     "home_goals",
@@ -87,6 +90,8 @@ class JointModel(Contract):
     counts: dict[str, CountHead]
     fractions: dict[str, Fraction]
     version: str = VERSION
+    conversion_shapes: dict[str, float] = Field(default_factory=dict, exclude_if=lambda v: not v)
+    conversion_samples: dict[str, int] = Field(default_factory=dict, exclude_if=lambda v: not v)
 
     @model_validator(mode="after")
     def check_components(self) -> "JointModel":
@@ -102,6 +107,14 @@ class JointModel(Contract):
             for value in split.competition.values()
         ):
             raise ValueError("Conditional probabilities must be bounded")
+        if any(
+            key not in CONVERSION_TARGETS
+            or key not in self.fractions
+            or not isfinite(value)
+            or value <= 0
+            for key, value in self.conversion_shapes.items()
+        ):
+            raise ValueError("Shot conversion requires a fitted bounded parent and finite shape")
         return self
 
 
@@ -241,7 +254,64 @@ def calibrate(model: JointModel, rows: Sequence[TrainingRow]) -> JointModel:
     return model.model_copy(update={"counts": counts})
 
 
-def simulate(model: JointModel, row: TrainingRow, sample_size: int, seed: int) -> dict[str, Draws]:
+def conversion_log_probability(trials: int, hits: int, rate: float, shape: float | None) -> float:
+    from math import lgamma, log, log1p
+
+    combinations = lgamma(trials + 1) - lgamma(hits + 1) - lgamma(trials - hits + 1)
+    if shape is None:
+        return combinations + hits * log(rate) + (trials - hits) * log1p(-rate)
+    alpha, beta = rate * shape, (1 - rate) * shape
+    return (
+        combinations
+        + lgamma(hits + alpha)
+        + lgamma(trials - hits + beta)
+        - lgamma(trials + shape)
+        - lgamma(alpha)
+        - lgamma(beta)
+        + lgamma(shape)
+    )
+
+
+def fit_conversion(model: JointModel, calibration: Sequence[TrainingRow]) -> JointModel:
+    # Keep the shot and goal parents fixed. Only estimate dispersion of nonindependent attempts.
+    shapes: dict[str, float] = {}
+    samples: dict[str, int] = {}
+    for target in ("home_shots_on_target", "away_shots_on_target"):
+        parent = SPLITS[target]
+        fraction = model.fractions.get(target)
+        if fraction is None:
+            continue
+        values = [
+            (row.targets[parent], row.targets[target], fraction.probability(row.competition))
+            for row in calibration
+            if target in row.targets
+            and parent in row.targets
+            and 0 <= row.targets[target] <= row.targets[parent]
+            and row.targets[parent] > 0
+        ]
+        samples[target] = len(values)
+        if len(values) < MIN_SUPPORTED:
+            continue
+        strength = max(
+            (None, 128.0, 64.0, 32.0, 16.0, 8.0),
+            key=lambda shape: sum(
+                conversion_log_probability(trials, hits, rate, shape)
+                for trials, hits, rate in values
+            ),
+        )
+        if strength is not None:
+            shapes[target] = strength
+    return model.model_copy(update={"conversion_shapes": shapes, "conversion_samples": samples})
+
+
+def simulate(
+    model: JointModel,
+    row: TrainingRow,
+    sample_size: int,
+    seed: int,
+    *,
+    conversion: Conversion | None = None,
+) -> dict[str, Draws]:
     """Sample parents before children, then derive every aggregate from the same draws."""
     draws: dict[str, Draws] = {}
     for index, target in enumerate(PRIMITIVES):
@@ -265,7 +335,14 @@ def simulate(model: JointModel, row: TrainingRow, sample_size: int, seed: int) -
         if parent not in draws or split is None:
             continue
         generator = np.random.default_rng([seed, index])
-        draws[child] = generator.binomial(draws[parent], split.probability(row.competition))
+        p = split.probability(row.competition)
+        if conversion == "beta_binomial" and (concentration := model.conversion_shapes.get(child)):
+            rate = generator.beta(p * concentration, (1 - p) * concentration, size=sample_size)
+            draws[child] = generator.binomial(draws[parent], rate)
+        else:
+            draws[child] = generator.binomial(draws[parent], p)
+        if conversion == "thinning" and child in CONVERSION_TARGETS:
+            draws[child] = generator.binomial(draws[child], 0.90)
         if child.startswith("first_half_"):
             draws[child.replace("first_half_", "second_half_", 1)] = draws[parent] - draws[child]
     for target, (left, right) in SUMS.items():

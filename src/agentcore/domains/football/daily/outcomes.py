@@ -258,14 +258,29 @@ def ingest_recent_outcomes(football: "FootballService", now: datetime) -> dict[s
     return {"updated": changed, "conflicts": len(conflicts), "examined": len(evidence)}
 
 
+def score_conflicts(db: Session, now: datetime) -> dict[str, datetime]:
+    return {
+        str(row.data["fixture"]): row.created_at
+        for row in db.scalars(
+            select(ResearchRow)
+            .where(ResearchRow.kind == "outcome_conflict", ResearchRow.created_at <= now)
+            .order_by(ResearchRow.created_at)
+        )
+        if row.data.get("reason")
+        in ("canonical_score_disagreement", "halftime_disagreement", "score_disagreement")
+    }
+
+
 def record_settlements(football: "FootballService", now: datetime) -> dict[str, int]:
     from agentcore.domains.football.daily.error_research import record_errors
     from agentcore.domains.football.daily.evaluation import record_evaluations
     from agentcore.domains.football.daily.forecast_reports import link_reports
+    from agentcore.domains.football.daily.historical_recovery import reconcile_recoveries
     from agentcore.domains.football.daily.learning_feedback import latest_feedback, record_feedback
     from agentcore.domains.football.daily.service import audited_matches, observed, settlement_state
     from agentcore.domains.football.research.events import actual_goal_event
     from agentcore.domains.football.research.goal_audit import loss
+    from agentcore.domains.football.research.result_calibration import record_shadow_settlements
 
     repo = football.repository
     with repo.sessions.begin() as db:
@@ -287,16 +302,7 @@ def record_settlements(football: "FootballService", now: datetime) -> dict[str, 
         }
         added = {"production": 0, "research": 0, "corrected_forecast_link": 0}
         official = official_settlements(db, now)
-        conflicts = {
-            str(row.data["fixture"]): row.created_at
-            for row in db.scalars(
-                select(ResearchRow)
-                .where(ResearchRow.kind == "outcome_conflict", ResearchRow.created_at <= now)
-                .order_by(ResearchRow.created_at)
-            )
-            if row.data.get("reason")
-            in ("canonical_score_disagreement", "halftime_disagreement", "score_disagreement")
-        }
+        conflicts = score_conflicts(db, now)
         seen: set[str] = set()
         for run, match in forecasts:
             item = fixtures.get(match.fixture)
@@ -388,4 +394,6 @@ def record_settlements(football: "FootballService", now: datetime) -> dict[str, 
             record_feedback(db, now)
         link_reports(db, audited, now)
         added["error_reviews"], added["error_tasks"] = record_errors(db, audited, now)
+        added.update(reconcile_recoveries(db, football, now, conflicts))
+        added["calibration_shadows"] = record_shadow_settlements(db, now)
     return added

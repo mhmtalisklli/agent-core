@@ -453,6 +453,11 @@ def main() -> None:
     football.add_parser("pitch-coverage")
     football.add_parser("pitch-reconcile")
     football.add_parser("sportsdb-probe")
+    recovery = football.add_parser(
+        "recover", help="Evaluate a sealed unaudited historical forecast"
+    )
+    recovery.add_argument("day")
+    recovery.add_argument("origin_run")
     statpal_subcommands(football)
     platform = commands.add_parser("schedule")
     platform.add_argument("action", choices=["list", "run", "pause", "resume"])
@@ -469,6 +474,7 @@ def main() -> None:
             "pitch-bulk",
             "pitch-coverage",
             "pitch-reconcile",
+            "recover",
             "statpal",
         }:
             settings = local_settings()
@@ -480,6 +486,17 @@ def main() -> None:
                     and arguments.competition not in service.enabled
                 ):
                     raise ValueError("Competition not provisioned")
+                if arguments.action == "recover":
+                    from datetime import date
+                    from uuid import UUID
+
+                    from agentcore.domains.football.daily.historical_recovery import recover
+
+                    output = recover(
+                        service, date.fromisoformat(arguments.day), UUID(arguments.origin_run)
+                    )
+                    print(json.dumps(output, ensure_ascii=False, indent=2))
+                    return
                 if arguments.action == "statpal":
                     try:
                         print(json.dumps(handle_statpal(service, arguments), ensure_ascii=False))

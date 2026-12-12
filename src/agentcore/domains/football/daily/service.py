@@ -8,7 +8,7 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from pydantic import AwareDatetime, Field, JsonValue
-from sqlalchemy import select, text
+from sqlalchemy import DateTime, cast, select, text
 from sqlalchemy.orm import Session
 
 from agentcore.contracts import AgentContext, Contract, Payload, WorkflowRun
@@ -70,7 +70,7 @@ from agentcore.domains.football.pitch_bulk import (
 )
 from agentcore.domains.football.pitch_bulk import coverage as pitch_coverage
 from agentcore.domains.football.providers import ProviderFault
-from agentcore.domains.football.repositories import identity
+from agentcore.domains.football.repositories import ObservationRow, identity
 from agentcore.domains.football.research.accountability import (
     FixtureReview,
     assess,
@@ -87,6 +87,7 @@ from agentcore.domains.football.research.service import Request, Research
 from agentcore.domains.football.research.store import ResearchRow, ResearchStore
 from agentcore.persistence.models import AttemptRow, RunRow
 from agentcore.platform.models import OccurrenceRow
+from agentcore.platform.scheduler import MissingOutput
 
 if TYPE_CHECKING:
     from agentcore.domains.football.services import FootballService
@@ -101,6 +102,7 @@ class DailyInput(Contract):
     period: Literal["day", "week", "month", "cumulative"] = "day"
     research_only: bool = False
     adaptive_only: bool = False
+    recover_missing: bool = False
 
 
 class DailyMatch(Contract):
@@ -465,6 +467,59 @@ class DailyResearch:
                     )
         return result
 
+    def missing_output(self, db: Session, now: datetime) -> MissingOutput | None:
+        day = now.astimezone(ISTANBUL).date()
+        start, end = window(day)
+        if start - timedelta(minutes=7) <= now < start:
+            preparation = db.scalar(
+                select(ResearchRow.key)
+                .where(
+                    ResearchRow.kind == "daily_preparation",
+                    ResearchRow.data["day"].astext == day.isoformat(),
+                    ResearchRow.created_at <= now,
+                )
+                .limit(1)
+            )
+            if preparation is None:
+                return MissingOutput(
+                    "football_daily_refresh",
+                    start - timedelta(minutes=15),
+                    {"day": day.isoformat()},
+                )
+        if now < start + timedelta(minutes=5):
+            return None
+        key = f"daily-v2:{day}"
+        row = db.get(ResearchRow, key)
+        if row is not None and db.scalar(
+            select(ResearchRow.key)
+            .where(
+                ResearchRow.kind == "daily_audit",
+                ResearchRow.data["record_key"].astext == key,
+            )
+            .limit(1)
+        ):
+            return None
+        eligible = self.football.repository.current(
+            ObservationRow.competition.in_(self.football.enabled),
+            ObservationRow.season == self.football.current,
+            ObservationRow.observed_at <= now,
+        )
+        kickoff_at = cast(ObservationRow.payload["kickoff"].astext, DateTime(timezone=True))
+        if (
+            db.scalar(
+                eligible.where(
+                    kickoff_at > now,
+                    kickoff_at < end,
+                    ObservationRow.payload["status"].astext.in_(("scheduled", "listed", "unknown")),
+                ).limit(1)
+            )
+            is None
+        ):
+            return None
+        return MissingOutput(
+            "football_daily_research", start, {"day": day.isoformat(), "recover_missing": True}
+        )
+
     async def prepare(self, context: AgentContext, request: DailyInput) -> DailyReport:
         context.require("football:prepare")
         at = datetime.now(UTC)
@@ -616,6 +671,10 @@ class DailyResearch:
         start, end = (now, now + timedelta(days=1)) if preview_key else window(day)
         if now < start:
             raise ValueError("Daily cutoff has not opened")
+        if request.recover_missing:
+            if preview_key or not start <= now < end or day != now.astimezone(ISTANBUL).date():
+                raise ValueError("Missing-output recovery requires the current pre-match window")
+            start = now
         key = preview_key or f"daily-v2:{day}"
         prep = self.preparation(day, start) if require_preparation else None
         fresh_value = prep.get("fresh") if prep else None
@@ -633,6 +692,8 @@ class DailyResearch:
             )
         if preview_key:
             limitations.append("İleriye dönük test · bilgi kesimi gerçek çalıştırma anıdır.")
+        if request.recover_missing:
+            limitations.append("Geciken günlük tahmin · bilgi kesimi gerçek çalıştırma anıdır.")
         with self.research.repository.sessions.begin() as db:
             db.execute(text("SELECT pg_advisory_xact_lock(913790440)"))
             saved = db.get(ResearchRow, key)
@@ -669,6 +730,7 @@ class DailyResearch:
                     and item.result is None
                     and item.status in {"scheduled", "listed", "unknown"}
                     and (cohort is None or (item.kickoff and identity(item) in cohort))
+                    and (not request.recover_missing or (item.kickoff and item.kickoff > now))
                     and (
                         start <= item.kickoff < end
                         if item.kickoff
@@ -789,7 +851,7 @@ class DailyResearch:
                 for match in rows
             ]
             created_at = max(now, clock()) if clock is not None else now
-            if cohort is not None:
+            if cohort is not None or request.recover_missing:
                 rows = [item for item in rows if item.kickoff and created_at < item.kickoff]
                 counts = dict.fromkeys(grouped, 0) | dict(
                     Counter(item.competition for item in rows)
@@ -1102,10 +1164,16 @@ class DailyResearch:
         context.require("football:daily")
         from agentcore.domains.football.daily.evaluation import Settlement, current_evaluations
         from agentcore.domains.football.daily.evaluation_metrics import (
+            category_scorecards,
+            match_evaluation_lines,
             revision_metrics,
             summary_lines,
         )
         from agentcore.domains.football.daily.forecast_reports import available_reports
+        from agentcore.domains.football.daily.learning_summary import (
+            learning_lines,
+            learning_summary,
+        )
         from agentcore.domains.football.daily.outcomes import (
             ingest_recent_outcomes,
             official_settlements,
@@ -1131,6 +1199,15 @@ class DailyResearch:
             snapshot_summary = summary_lines(
                 snapshots, available_reports(db) if request.period == "day" else []
             )
+            prior_period = []
+            if since and span:
+                prior_period = [
+                    Settlement.model_validate(row.data)
+                    for row in current_evaluations(
+                        db, start=since - timedelta(days=span), end=since
+                    )
+                ]
+            learning = learning_summary(db, now) if request.period == "day" else {}
             official = official_settlements(db, now)
             first: dict[str, tuple[DailyRun, DailyMatch]] = {}
             monitored = []
@@ -1257,6 +1334,8 @@ class DailyResearch:
             "multifactor_research": score_research(self.football, monitored, latest, now),
             "snapshot_summary": list[JsonValue](snapshot_summary),
             "snapshot_comparison": revision_comparison,
+            "category_scorecards": list[JsonValue](category_scorecards(snapshots, prior_period)),
+            "learning": learning,
             "simulation": simulation.model_dump(mode="json"),
         }
         with self.research.repository.sessions.begin() as db:
@@ -1288,7 +1367,20 @@ class DailyResearch:
             overview += " Gerçek sonuçla eşleşen değerlendirme henüz yok."
         overview += " Sentetik deneyler bu ölçüme dahil edilmedi."
         return DailyReport(
-            owner_messages=message_pages(snapshot_summary if snapshots else [overview]),
+            owner_messages=message_pages(
+                (snapshot_summary if snapshots else [overview])
+                + (["", *learning_lines(learning)] if learning else [])
+            ),
+            detail_messages=message_pages(
+                [
+                    *snapshot_summary,
+                    *match_evaluation_lines(
+                        snapshots, {key: row.opposition for key, (_, row) in first.items()}
+                    ),
+                ]
+            )
+            if request.period == "day"
+            else [],
             title=f"Futbol performansı · {request.period}",
             lines=[
                 f"Aday {eligible} · çekimser {abstained} · sonuç bekleyen {unresolved}",

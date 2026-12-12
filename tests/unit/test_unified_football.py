@@ -151,3 +151,26 @@ def test_lagged_statpal_replay_is_distinct_from_prospective_evidence():
     assert numeric == {"home.observed_corners": 5, "home.observed_statpal_shots_in_box": 6}
     assert leased == set(numeric)
     assert window.resolve(fixture, expiry, expiry, {"corners"}) == ({}, set())
+
+
+def test_shot_conversion_controls_leave_parent_and_goals_unchanged():
+    model = JointModel(
+        counts={key: head(key) for key in ("home_goals", "away_goals", "home_shots", "away_shots")},
+        fractions={
+            f"{side}_shots_on_target": Fraction(
+                pooled=0.38, competition={}, observations=90, strength=10
+            )
+            for side in ("home", "away")
+        },
+        conversion_shapes={"home_shots_on_target": 8, "away_shots_on_target": 8},
+    )
+    row = TrainingRow("example", KICKOFF.date(), "eng_pl", {}, {}, (1.45, 1.01))
+    fixed = simulate(model, row, 2048, 7)
+    for method in ("beta_binomial", "thinning"):
+        varied = simulate(model, row, 2048, 7, conversion=method)
+        for target in ("shots", "home_shots", "away_shots", "total_goals", "result"):
+            assert np.array_equal(fixed[target], varied[target])
+        assert not any(coherence(varied).values())
+        assert not np.array_equal(varied["shots_on_target"], fixed["shots_on_target"])
+    thinner = simulate(model, row, 2048, 7, conversion="thinning")
+    assert np.all(thinner["shots_on_target"] <= fixed["shots_on_target"])
